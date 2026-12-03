@@ -13,7 +13,7 @@ pub struct VVar {
     tsc0: u64,
     mult: u64,      // ns = ((tsc - tsc0) * mult) >> 32
     rt_offset: u64, // realtime = rt_offset + monotonic
-    coarse_ns: u64,
+    base_sec: u64,  // cached floor(monotonic / 1e9) for division-free fast path
 }
 
 #[inline(always)]
@@ -32,20 +32,28 @@ fn rdtsc() -> u64 {
 }
 
 #[inline(always)]
-fn read() -> (u64, u64) {
+fn read_mono() -> u64 {
+    let v = vvar();
+    // tsc0 and mult are boot-time constants; no seqlock needed for monotonic clocks.
+    let tsc = rdtsc();
+    let tsc0 = v.tsc0;
+    let mult = v.mult;
+    ((tsc.wrapping_sub(tsc0) as u128 * mult as u128) >> 32) as u64
+}
+
+#[inline(always)]
+fn read_rt() -> u64 {
     let v = vvar();
     loop {
         let s = unsafe { core::ptr::read_volatile(&v.seq) };
         if s & 1 != 0 { core::hint::spin_loop(); continue }
         compiler_fence(Ordering::Acquire);
         let tsc = rdtsc();
-        let tsc0 = unsafe { core::ptr::read_volatile(&v.tsc0) };
-        let mult = unsafe { core::ptr::read_volatile(&v.mult) };
         let rt = unsafe { core::ptr::read_volatile(&v.rt_offset) };
         compiler_fence(Ordering::Acquire);
         if unsafe { core::ptr::read_volatile(&v.seq) } == s {
-            let ns = ((tsc.wrapping_sub(tsc0) as u128 * mult as u128) >> 32) as u64;
-            return (ns, rt);
+            let ns = ((tsc.wrapping_sub(v.tsc0) as u128 * v.mult as u128) >> 32) as u64;
+            return rt.wrapping_add(ns);
         }
     }
 }
@@ -62,23 +70,55 @@ pub struct Timespec { sec: i64, nsec: i64 }
 #[repr(C)]
 pub struct Timeval { sec: i64, usec: i64 }
 
+#[cold]
+#[inline(never)]
+unsafe fn clock_gettime_slow(clk: i32, ts: *mut Timespec) -> i32 {
+    let ns = if clk == 1 || clk == 4 || clk == 6 || clk == 7 {
+        read_mono()
+    } else if clk == 0 || clk == 5 {
+        read_rt()
+    } else {
+        return (unsafe { syscall2(228, clk as u64, ts as u64) }) as i32;
+    };
+    let sec = ns / 1_000_000_000;
+    let nsec = ns - sec * 1_000_000_000;
+    unsafe { *ts = Timespec { sec: sec as i64, nsec: nsec as i64 } };
+    0
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn store_div(ns: u64, ts: *mut Timespec) -> i32 {
+    let s = ns / 1_000_000_000;
+    unsafe { *ts = Timespec { sec: s as i64, nsec: (ns - s * 1_000_000_000) as i64 } };
+    0
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __vdso_clock_gettime(clk: i32, ts: *mut Timespec) -> i32 {
-    let ns = match clk {
-        1 | 4 | 6 | 7 => read().0,                  // MONOTONIC, MONOTONIC_RAW, MONOTONIC_COARSE, BOOTTIME
-        0 | 5 => { let (n, rt) = read(); rt.wrapping_add(n) } // REALTIME, REALTIME_COARSE
-        _ => return (unsafe { syscall2(228, clk as u64, ts as u64) }) as i32,
-    };
-    unsafe { *ts = Timespec { sec: (ns / 1_000_000_000) as i64, nsec: (ns % 1_000_000_000) as i64 } };
-    0
+    if clk != 1 {
+        return unsafe { clock_gettime_slow(clk, ts) };
+    }
+    let v = vvar();
+    let sec = unsafe { core::ptr::read_volatile(&v.base_sec) };
+    let base_ns = sec.wrapping_mul(1_000_000_000);
+    let tsc = rdtsc();
+    let ns = ((tsc.wrapping_sub(v.tsc0) as u128 * v.mult as u128) >> 32) as u64;
+    let rem = ns.wrapping_sub(base_ns);
+    if rem < 1_000_000_000 {
+        unsafe { *ts = Timespec { sec: sec as i64, nsec: rem as i64 } };
+        return 0;
+    }
+    unsafe { store_div(ns, ts) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __vdso_gettimeofday(tv: *mut Timeval, tz: *mut u64) -> i32 {
     if !tv.is_null() {
-        let (n, rt) = read();
-        let ns = rt.wrapping_add(n);
-        unsafe { *tv = Timeval { sec: (ns / 1_000_000_000) as i64, usec: ((ns % 1_000_000_000) / 1000) as i64 } };
+        let ns = read_rt();
+        let sec = ns / 1_000_000_000;
+        let nsec = ns - sec * 1_000_000_000;
+        unsafe { *tv = Timeval { sec: sec as i64, usec: (nsec / 1000) as i64 } };
     }
     if !tz.is_null() { unsafe { *tz = 0 }; }
     0
@@ -86,8 +126,7 @@ pub unsafe extern "C" fn __vdso_gettimeofday(tv: *mut Timeval, tz: *mut u64) -> 
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __vdso_time(t: *mut i64) -> i64 {
-    let (n, rt) = read();
-    let s = (rt.wrapping_add(n) / 1_000_000_000) as i64;
+    let s = (read_rt() / 1_000_000_000) as i64;
     if !t.is_null() { unsafe { *t = s }; }
     s
 }

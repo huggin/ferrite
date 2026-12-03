@@ -26,7 +26,7 @@ pub fn sys_execve(f: &mut TrapFrame, dirfd: i32, path: u64, argv: u64, envp: u64
     let envp = uaccess::read_strv(envp)?;
     let p = if dirfd != crate::fs::AT_FDCWD && p.first() != Some(&b'/') {
         let fl = super::fs::file(dirfd)?;
-        if p.is_empty() && flags & 0x1000 != 0 { fl.path.clone() } else { crate::fs::join(&fl.path, &p) }
+        if p.is_empty() && flags & 0x1000 != 0 { fl.path.to_vec() } else { crate::fs::join(&fl.path, &p) }
     } else { p };
     task::exec::execve(f, &p, argv, envp)?;
     Ok(0)
@@ -264,7 +264,9 @@ pub fn sys_setresuid(r: u32, e: u32, s: u32) -> R {
     if c.euid != 0 {
         for v in [r, e, s] { if v != u32::MAX && v != c.uid && v != c.euid && v != c.suid { return Err(EPERM) } }
     }
-    if r != u32::MAX { c.uid = r } if e != u32::MAX { c.euid = e } if s != u32::MAX { c.suid = s }
+    if r != u32::MAX { c.uid = r }
+    if e != u32::MAX { c.euid = e; cur.proc.set_euid(e); }
+    if s != u32::MAX { c.suid = s }
     Ok(0)
 }
 pub fn sys_setresgid(r: u32, e: u32, s: u32) -> R {

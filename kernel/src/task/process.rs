@@ -38,6 +38,8 @@ pub struct Process {
     pub stop_wq: WaitQueue,
     /// Parent's pid, kept beside `inner.parent` for a lock-free getppid.
     ppid: core::sync::atomic::AtomicI32,
+    /// Effective uid, kept beside `inner.creds.euid` for lock-free root check in open.
+    euid: AtomicU32,
 }
 
 static PROCS: SpinLock<BTreeMap<i32, Weak<Process>>> = SpinLock::new(BTreeMap::new());
@@ -65,6 +67,7 @@ impl Process {
         let ppid = parent.upgrade().map(|p| p.pid).unwrap_or(0);
         let p = Arc::new(Process {
             pid, ppid: core::sync::atomic::AtomicI32::new(ppid),
+            euid: AtomicU32::new(0),
             inner: SpinLock::new(ProcInner {
                 parent, children: Vec::new(), threads: Vec::new(), pgid, sid, exit_status: None, exit_signal: 17,
                 group_exiting: None, creds: Creds::default(), stop_report: None, rlimits: default_rlimits(), cutime: 0, ctty: false,
@@ -81,6 +84,8 @@ impl Process {
     pub fn pgid(&self) -> i32 { self.inner.lock().pgid }
     pub fn sid(&self) -> i32 { self.inner.lock().sid }
     #[inline] pub fn ppid(&self) -> i32 { self.ppid.load(Ordering::Relaxed) }
+    #[inline] pub fn euid(&self) -> u32 { self.euid.load(Ordering::Relaxed) }
+    #[inline] pub fn set_euid(&self, v: u32) { self.euid.store(v, Ordering::Relaxed) }
     pub fn creds(&self) -> Creds { self.inner.lock().creds }
 }
 impl Drop for Process {
@@ -116,7 +121,12 @@ pub fn clone(f: &TrapFrame, a: CloneArgs) -> KResult<i32> {
     if fl & CLONE_SIGHAND != 0 && fl & CLONE_VM == 0 { return Err(EINVAL) }
     let tid = alloc_tid();
     let mm = if fl & CLONE_VM != 0 { cur.mm() } else { cur.mm().fork()? };
-    let files = if fl & CLONE_FILES != 0 { cur.files() } else { Arc::new(SpinLock::new(cur.files().lock().clone())) };
+    let files = if fl & CLONE_FILES != 0 {
+        cur.files_shared.store(true, Ordering::Release);
+        cur.files()
+    } else {
+        Arc::new(SpinLock::new(cur.files().lock().clone()))
+    };
     let fs = if fl & CLONE_FS != 0 { cur.fs.lock().clone() } else {
         let g = cur.fs.lock().clone(); let g = g.lock();
         Arc::new(SpinLock::new(FsCtx { cwd: g.cwd.clone(), cwd_path: g.cwd_path.clone(), umask: g.umask }))
@@ -130,12 +140,14 @@ pub fn clone(f: &TrapFrame, a: CloneArgs) -> KResult<i32> {
         {
             let mut ni = p.inner.lock();
             ni.creds = creds; ni.rlimits = rl; ni.exit_signal = a.exit_signal; ni.ctty = ctty;
+            p.set_euid(creds.euid);
         }
         *p.sigactions.lock() = *cur.proc.sigactions.lock();
         if let Some(par) = parent.upgrade() { par.inner.lock().children.push(p.clone()); }
         p
     };
     let t = Task::new(tid, proc.clone(), mm, files, fs);
+    if fl & CLONE_FILES != 0 { t.files_shared.store(true, Ordering::Release); }
     {
         let cs = cur.sig.lock();
         let mut ns = t.sig.lock();

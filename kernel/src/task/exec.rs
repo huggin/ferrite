@@ -198,6 +198,7 @@ fn exec_depth(f: &mut TrapFrame, path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<
     let mut ft = ft;
     ft.close_on_exec();
     drop(cur.set_files(Arc::new(crate::sync::SpinLock::new(ft))));
+    cur.files_shared.store(false, core::sync::atomic::Ordering::Release);
     // reset handled signals to default
     for a in cur.proc.sigactions.lock().iter_mut() {
         if a.handler != signal::SIG_IGN { *a = signal::SigAction::default(); }

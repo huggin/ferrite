@@ -138,6 +138,7 @@ fn reprogram(t: &mut Timers) {
 
 pub fn timer_irq() {
     let now = now();
+    crate::vdso::tick(now);
     TIMERS.lock().armed = u64::MAX;
     loop {
         let f = {

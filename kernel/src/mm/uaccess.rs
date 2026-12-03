@@ -24,6 +24,30 @@ uaccess_fixup:
     mov %rcx, %rax
     ret
 
+/* zero user memory: (dst, len) -> 0 ok / nonzero fault */
+.global uaccess_clear
+uaccess_clear:
+    xor %eax, %eax
+    stac
+.global uaccess_clear_s
+uaccess_clear_s:
+    cmp $1, %rsi
+    jne 1f
+    movb $0, (%rdi)
+    clac
+    ret
+1:  mov %rsi, %rcx
+    rep stosb
+.global uaccess_clear_e
+uaccess_clear_e:
+    clac
+    ret
+.global uaccess_clear_fixup
+uaccess_clear_fixup:
+    clac
+    mov $1, %eax
+    ret
+
 /* u32 compare-exchange on user memory: (ptr, expected, new) -> old in eax, rdx=0 ok / 1 fault */
 .global uaccess_cmpxchg32
 uaccess_cmpxchg32:
@@ -45,9 +69,13 @@ uaccess_cmpxchg_fixup:
 
 unsafe extern "C" {
     fn uaccess_copy(dst: *mut u8, src: *const u8, n: usize) -> usize;
+    fn uaccess_clear(dst: *mut u8, n: usize) -> usize;
     fn uaccess_cmpxchg32(p: *mut u32, expected: u32, new: u32) -> u128;
     static uaccess_insn: u8;
     static uaccess_fixup: u8;
+    static uaccess_clear_s: u8;
+    static uaccess_clear_e: u8;
+    static uaccess_clear_fixup: u8;
     static uaccess_cmpxchg_insn: u8;
     static uaccess_cmpxchg_fixup: u8;
 }
@@ -56,6 +84,9 @@ unsafe extern "C" {
 pub fn fixup_for(rip: u64) -> Option<u64> {
     unsafe {
         if rip == &uaccess_insn as *const u8 as u64 { return Some(&uaccess_fixup as *const u8 as u64) }
+        if rip >= &uaccess_clear_s as *const u8 as u64 && rip < &uaccess_clear_e as *const u8 as u64 {
+            return Some(&uaccess_clear_fixup as *const u8 as u64);
+        }
         if rip == &uaccess_cmpxchg_insn as *const u8 as u64 { return Some(&uaccess_cmpxchg_fixup as *const u8 as u64) }
     }
     None
@@ -81,16 +112,18 @@ pub fn copy_to_user(dst: u64, src: &[u8]) -> KResult<()> {
     if unsafe { uaccess_copy(dst as *mut u8, src.as_ptr(), src.len()) } != 0 { return Err(EFAULT) }
     Ok(())
 }
-/// Zero user memory.
-pub fn clear_user(dst: u64, mut len: usize) -> KResult<()> {
-    static ZERO: [u8; 4096] = [0; 4096];
-    let mut d = dst;
-    while len > 0 {
-        let n = len.min(4096);
-        copy_to_user(d, &ZERO[..n])?;
-        d += n as u64; len -= n;
-    }
+/// Zero user memory (caller already validated `check(dst, len)`).
+#[inline(always)]
+pub fn clear_user_checked(dst: u64, len: usize) -> KResult<()> {
+    if len == 0 { return Ok(()) }
+    if unsafe { uaccess_clear(dst as *mut u8, len) } != 0 { return Err(EFAULT) }
     Ok(())
+}
+/// Zero user memory.
+#[inline]
+pub fn clear_user(dst: u64, len: usize) -> KResult<()> {
+    check(dst, len)?;
+    clear_user_checked(dst, len)
 }
 
 pub fn read<T: Copy>(addr: u64) -> KResult<T> {
@@ -111,16 +144,32 @@ pub fn cmpxchg32(addr: u64, expected: u32, new: u32) -> KResult<u32> {
     Ok(r as u32)
 }
 
-/// Read a NUL-terminated string (without the NUL), at most `max` bytes.
-pub fn read_cstr(addr: u64, max: usize) -> KResult<Vec<u8>> {
-    // common case: short string within one page, one exact allocation
-    let mut buf = [0u8; 256];
-    let n = (4096 - (addr & 4095) as usize).min(buf.len());
-    copy_from_user(&mut buf[..n], addr)?;
-    if let Some(z) = buf[..n].iter().position(|&b| b == 0) { return Ok(buf[..z].to_vec()) }
+/// Read a NUL-terminated string into a caller-owned uninitialized stack buffer
+/// when <= 256 bytes, avoiding both heap allocation and stack copies.
+pub fn read_cstr_into<'a>(addr: u64, max: usize, storage: &'a mut core::mem::MaybeUninit<[u8; 256]>) -> KResult<alloc::borrow::Cow<'a, [u8]>> {
+    let buf: &'a mut [u8; 256] = unsafe { &mut *storage.as_mut_ptr() };
+    let to_page = 4096 - (addr & 4095) as usize;
+    let first = to_page.min(64);
+    copy_from_user(&mut buf[..first], addr)?;
+    if let Some(z) = buf[..first].iter().position(|&b| b == 0) {
+        return Ok(alloc::borrow::Cow::Borrowed(&buf[..z]));
+    }
+    if first < to_page && first < buf.len() {
+        let more = to_page.min(buf.len()) - first;
+        copy_from_user(&mut buf[first..first + more], addr + first as u64)?;
+        if let Some(z) = buf[first..first + more].iter().position(|&b| b == 0) {
+            return Ok(alloc::borrow::Cow::Borrowed(&buf[..first + z]));
+        }
+        let n = first + more;
+        return read_cstr_rest(addr + n as u64, &buf[..n], max).map(alloc::borrow::Cow::Owned);
+    }
+    read_cstr_rest(addr + first as u64, &buf[..first], max).map(alloc::borrow::Cow::Owned)
+}
+
+fn read_cstr_rest(mut a: u64, prefix: &[u8], max: usize) -> KResult<Vec<u8>> {
     let mut out = Vec::with_capacity(512);
-    out.extend_from_slice(&buf[..n]);
-    let mut a = addr + n as u64;
+    out.extend_from_slice(prefix);
+    let mut buf = [0u8; 256];
     loop {
         let to_page = 4096 - (a & 4095) as usize;
         let n = to_page.min(buf.len());
@@ -133,6 +182,12 @@ pub fn read_cstr(addr: u64, max: usize) -> KResult<Vec<u8>> {
         if out.len() > max { return Err(ENAMETOOLONG) }
         a += n as u64;
     }
+}
+
+/// Read a NUL-terminated string (without the NUL), at most `max` bytes.
+pub fn read_cstr(addr: u64, max: usize) -> KResult<Vec<u8>> {
+    let mut storage = core::mem::MaybeUninit::<[u8; 256]>::uninit();
+    Ok(read_cstr_into(addr, max, &mut storage)?.into_owned())
 }
 
 /// Read a NULL-terminated array of string pointers (argv/envp).

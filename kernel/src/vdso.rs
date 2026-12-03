@@ -7,7 +7,7 @@ use crate::mm::{frame, page_ptr, vm::{Mm, VmaName, MAP_SHARED, PROT_EXEC, PROT_R
 static IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vdso.so"));
 
 #[repr(C)]
-struct VVar { seq: u32, _pad: u32, tsc0: u64, mult: u64, rt_offset: u64, coarse_ns: u64 }
+struct VVar { seq: u32, _pad: u32, tsc0: u64, mult: u64, rt_offset: u64, base_sec: u64 }
 
 static mut VVAR_PFN: usize = 0;
 static mut IMAGE_PFNS: [usize; 4] = [0; 4];
@@ -42,6 +42,17 @@ pub fn update() {
     unsafe { core::ptr::write_volatile(&mut v.rt_offset, crate::time::boot_epoch_ns()) };
     fence(Ordering::Release);
     unsafe { core::ptr::write_volatile(&mut v.seq, v.seq.wrapping_add(1)) };
+}
+
+/// Refresh cached whole-second monotonic base so vDSO clock_gettime avoids division.
+#[inline]
+pub fn tick(now_ns: u64) {
+    if unsafe { VVAR_PFN } == 0 { return }
+    let sec = now_ns / 1_000_000_000;
+    let v = vvar();
+    if sec != v.base_sec {
+        unsafe { core::ptr::write_volatile(&mut v.base_sec, sec) };
+    }
 }
 
 /// Map vvar + vDSO into `mm`; returns the vDSO base for AT_SYSINFO_EHDR.

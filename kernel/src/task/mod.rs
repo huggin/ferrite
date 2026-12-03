@@ -81,6 +81,9 @@ pub struct Task {
     mm_ptr: AtomicPtr<Mm>,
     pub files: SpinLock<Arc<SpinLock<FdTable>>>,
     files_ptr: AtomicPtr<SpinLock<FdTable>>,
+    /// True if another thread shares this FdTable (CLONE_FILES); false lets
+    /// syscalls borrow &File lock-free like Linux's __fget_light.
+    pub files_shared: AtomicBool,
     /// Set whenever a signal may have become deliverable; lets the
     /// return-to-user path skip the signal lock in the common case.
     pub sig_hint: AtomicBool,
@@ -116,7 +119,7 @@ impl Task {
         let t = Arc::new(Task {
             tid, kstack, ctx_rsp: UnsafeCell::new(0), state: AtomicU32::new(State::New as u32),
             proc, mm: SpinLock::new(mm), pml4: AtomicU64::new(pml4), mm_ptr,
-            files: SpinLock::new(files), files_ptr, sig_hint: AtomicBool::new(false), fs: SpinLock::new(fs),
+            files: SpinLock::new(files), files_ptr, files_shared: AtomicBool::new(false), sig_hint: AtomicBool::new(false), fs: SpinLock::new(fs),
             sig: SpinLock::new(ThreadSig { mask: 0, pending: 0, info: [SigInfo::default(); 64], altstack: (0, 0, 2), saved_mask: None }),
             fpu: UnsafeCell::new(FpuArea::initial()),
             fs_base: AtomicU64::new(0), gs_base: AtomicU64::new(0),

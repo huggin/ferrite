@@ -14,6 +14,19 @@ pub const AT_EMPTY_PATH: u32 = 0x1000;
 
 pub fn file(fd: i32) -> KResult<Arc<File>> { current().fdt().lock().get(fd) }
 
+/// Borrow `&File` without locking or refcounting when the task's FdTable is
+/// unshared (Linux `__fget_light`); falls back to `file(fd)` for CLONE_FILES.
+#[inline(always)]
+fn with_file<T>(fd: i32, f: impl FnOnce(&File) -> KResult<T>) -> KResult<T> {
+    let cur = current();
+    if !cur.files_shared.load(core::sync::atomic::Ordering::Acquire) {
+        let tbl = unsafe { &*cur.fdt().data_ptr() };
+        return f(tbl.get_ref(fd)?);
+    }
+    let arc = cur.fdt().lock().get(fd)?;
+    f(&arc)
+}
+
 fn path_arg(p: u64) -> KResult<Vec<u8>> { read_cstr(p, 4096) }
 
 /// Lookup base for *at() calls.
@@ -21,7 +34,7 @@ pub fn start_at(dirfd: i32, path: &[u8]) -> KResult<Option<Start>> {
     if dirfd == AT_FDCWD || path.first() == Some(&b'/') { return Ok(None) }
     let f = file(dirfd)?;
     if !f.inode.is_dir() { return Err(ENOTDIR) }
-    Ok(Some(Start { inode: f.inode.clone(), path: f.path.clone() }))
+    Ok(Some(Start { inode: f.inode.clone(), path: f.path.to_vec() }))
 }
 
 /// Like `lookup_at` without the canonical path.
@@ -36,37 +49,38 @@ fn lookup_at(dirfd: i32, path: &[u8], flags: u32) -> KResult<(Arc<dyn Inode>, Ve
         if flags & AT_EMPTY_PATH == 0 { return Err(ENOENT) }
         if dirfd == AT_FDCWD { return Ok(current().cwd()) }
         let f = file(dirfd)?;
-        return Ok((f.inode.clone(), f.path.clone()));
+        return Ok((f.inode.clone(), f.path.to_vec()));
     }
     let start = start_at(dirfd, path)?;
     fs::resolve(start, path, flags & AT_SYMLINK_NOFOLLOW == 0)
 }
 
+#[inline(always)]
 pub fn sys_read(fd: i32, buf: u64, len: usize) -> R {
-    let f = file(fd)?;
     uaccess::check(buf, len)?;
-    if f.inode.is_dir() { return Err(EISDIR) }
-    Ok(f.read(&mut IoBuf::U(buf, len))? as i64)
+    with_file(fd, |f| Ok(f.read(&mut IoBuf::U(buf, len))? as i64))
 }
+#[inline(always)]
 pub fn sys_write(fd: i32, buf: u64, len: usize) -> R {
-    let f = file(fd)?;
     uaccess::check(buf, len)?;
-    Ok(f.write(&IoSrc::U(buf, len))? as i64)
+    with_file(fd, |f| Ok(f.write(&IoSrc::U(buf, len))? as i64))
 }
 pub fn sys_pread(fd: i32, buf: u64, len: usize, off: i64) -> R {
-    let f = file(fd)?;
     if off < 0 { return Err(EINVAL) }
-    if !f.inode.seekable() { return Err(ESPIPE) }
-    if !f.readable() { return Err(EBADF) }
-    if f.inode.is_dir() { return Err(EISDIR) }
-    Ok(f.inode.read_at(off as u64, &mut IoBuf::U(buf, len), Some(&f))? as i64)
+    with_file(fd, |f| {
+        if !f.inode.seekable() { return Err(ESPIPE) }
+        if !f.readable() { return Err(EBADF) }
+        if f.kind == S_IFDIR { return Err(EISDIR) }
+        Ok(f.inode.read_at(off as u64, &mut IoBuf::U(buf, len), Some(f))? as i64)
+    })
 }
 pub fn sys_pwrite(fd: i32, buf: u64, len: usize, off: i64) -> R {
-    let f = file(fd)?;
     if off < 0 { return Err(EINVAL) }
-    if !f.inode.seekable() { return Err(ESPIPE) }
-    if !f.writable() { return Err(EBADF) }
-    Ok(f.inode.write_at(off as u64, &IoSrc::U(buf, len), Some(&f))? as i64)
+    with_file(fd, |f| {
+        if !f.inode.seekable() { return Err(ESPIPE) }
+        if !f.writable() { return Err(EBADF) }
+        Ok(f.inode.write_at(off as u64, &IoSrc::U(buf, len), Some(f))? as i64)
+    })
 }
 
 fn iovecs(iov: u64, cnt: usize) -> KResult<Vec<(u64, usize)>> {
@@ -107,7 +121,8 @@ pub fn sys_writev(fd: i32, iov: u64, cnt: usize, off: Option<i64>) -> R {
 }
 
 pub fn sys_openat(dirfd: i32, path: u64, flags: u32, mode: u32) -> R {
-    let p = path_arg(path)?;
+    let mut storage = core::mem::MaybeUninit::<[u8; 256]>::uninit();
+    let p = uaccess::read_cstr_into(path, 4096, &mut storage)?;
     let f = open_path(dirfd, &p, flags, mode)?;
     let fd = current().fdt().lock().alloc(f, flags & O_CLOEXEC != 0)?;
     Ok(fd as i64)
@@ -117,38 +132,43 @@ pub fn open_path(dirfd: i32, p: &[u8], flags: u32, mode: u32) -> KResult<Arc<Fil
     if p.is_empty() { return Err(ENOENT) }
     let start = start_at(dirfd, p)?;
     let follow = flags & O_NOFOLLOW == 0;
-    let (inode, canon) = if flags & O_CREAT != 0 {
+    let (inode, canon): (Arc<dyn Inode>, SmallPath) = if flags & O_CREAT != 0 {
         let (dir, dpath, name) = fs::resolve_parent(start, p)?;
         if name == b"." || name == b".." || p.ends_with(b"/") { return Err(EISDIR) }
         match dir.lookup(&name) {
             Ok(i) => {
                 if flags & O_EXCL != 0 { return Err(EEXIST) }
-                if i.mode() & S_IFMT == S_IFLNK {
+                if i.kind() == S_IFLNK {
                     if !follow { return Err(ELOOP) }
-                    fs::resolve(Some(Start { inode: dir.clone(), path: dpath.clone() }), &name, true)?
-                } else { (i, fs::join(&dpath, &name)) }
+                    let (ti, tp) = fs::resolve(Some(Start { inode: dir.clone(), path: dpath.clone() }), &name, true)?;
+                    (ti, tp.into())
+                } else { (i, fs::join(&dpath, &name).into()) }
             }
             Err(ENOENT) => {
                 let um = task::current().umask();
-                (dir.create(&name, S_IFREG | (mode & 0o7777 & !um), 0)?, fs::join(&dpath, &name))
+                (dir.create(&name, S_IFREG | (mode & 0o7777 & !um), 0)?, fs::join(&dpath, &name).into())
             }
             Err(e) => return Err(e),
         }
     } else {
-        fs::resolve(start, p, follow)?
+        fs::resolve_small(start, p, follow)?
     };
-    let m = inode.mode() & S_IFMT;
+    let m = inode.kind();
     if m == S_IFLNK && flags & O_PATH == 0 { return Err(ELOOP) }
     if flags & O_DIRECTORY != 0 && m != S_IFDIR { return Err(ENOTDIR) }
     let acc = flags & O_ACCMODE;
     if m == S_IFDIR && (acc != O_RDONLY || flags & O_CREAT != 0) && flags & O_PATH == 0 { return Err(EISDIR) }
     if flags & O_PATH != 0 { return File::new(inode, flags, canon) }
-    // permission check (root bypasses all but needs no check)
-    let creds = current().proc.creds();
-    if creds.euid != 0 {
+    // permission check (root bypasses all, lock-free euid check)
+    if current().proc.euid() != 0 {
+        let creds = current().proc.creds();
         let st = inode.stat();
         let bits = if st.uid == creds.euid { st.mode >> 6 } else if st.gid == creds.egid { st.mode >> 3 } else { st.mode } & 7;
         if (acc != O_WRONLY && bits & 4 == 0) || (acc != O_RDONLY && bits & 2 == 0) { return Err(EACCES) }
+    }
+    if m == S_IFREG {
+        if flags & O_TRUNC != 0 && acc != O_RDONLY { inode.truncate(0)?; }
+        return File::new(inode, flags, canon);
     }
     // magic /proc/self/fd links reopen the same object
     if let Some(l) = inode.as_any().downcast_ref::<fs::proc::FdLink>() {
@@ -157,8 +177,7 @@ pub fn open_path(dirfd: i32, p: &[u8], flags: u32, mode: u32) -> KResult<Arc<Fil
     }
     let is_chr = m == S_IFCHR;
     let rdev = if is_chr { inode.stat().rdev } else { 0 };
-    let target = match inode.clone().open_target() { Some(r) => r?, None => inode.clone() };
-    if flags & O_TRUNC != 0 && acc != O_RDONLY && m == S_IFREG { target.truncate(0)?; }
+    let target = match inode.clone().open_target() { Some(r) => r?, None => inode };
     let f = File::new(target, flags, canon)?;
     // acquiring a controlling terminal (never via /dev/console, like Linux)
     if is_chr && rdev == ((4 << 8) | 64) && flags & O_NOCTTY == 0 {
@@ -315,17 +334,19 @@ fn put_stat(addr: u64, s: &Stat) -> KResult<()> {
     uaccess::write(addr, &k)
 }
 
-pub fn sys_fstat(fd: i32, buf: u64) -> R { let f = file(fd)?; put_stat(buf, &f.inode.stat())?; Ok(0) }
+pub fn sys_fstat(fd: i32, buf: u64) -> R { with_file(fd, |f| { put_stat(buf, &f.inode.stat())?; Ok(0) }) }
 
 pub fn sys_fstatat(dirfd: i32, path: u64, buf: u64, flags: u32) -> R {
-    let p = path_arg(path)?;
+    let mut storage = core::mem::MaybeUninit::<[u8; 256]>::uninit();
+    let p = uaccess::read_cstr_into(path, 4096, &mut storage)?;
     let i = inode_at(dirfd, &p, flags)?;
     put_stat(buf, &i.stat())?;
     Ok(0)
 }
 
 pub fn sys_statx(dirfd: i32, path: u64, flags: u32, _mask: u32, buf: u64) -> R {
-    let p = path_arg(path)?;
+    let mut storage = core::mem::MaybeUninit::<[u8; 256]>::uninit();
+    let p = uaccess::read_cstr_into(path, 4096, &mut storage)?;
     let i = inode_at(dirfd, &p, flags)?;
     let s = i.stat();
     let mut b = [0u8; 256];
@@ -408,7 +429,7 @@ fn set_cwd(i: Arc<dyn Inode>, p: Vec<u8>) -> R {
     Ok(0)
 }
 pub fn sys_chdir(path: u64) -> R { let p = path_arg(path)?; let (i, c) = fs::resolve(None, &p, true)?; set_cwd(i, c) }
-pub fn sys_fchdir(fd: i32) -> R { let f = file(fd)?; set_cwd(f.inode.clone(), f.path.clone()) }
+pub fn sys_fchdir(fd: i32) -> R { let f = file(fd)?; set_cwd(f.inode.clone(), f.path.to_vec()) }
 pub fn sys_chroot(path: u64) -> R { let p = path_arg(path)?; let (i, _) = fs::resolve(None, &p, true)?; if !i.is_dir() { return Err(ENOTDIR) } Ok(0) }
 
 pub fn sys_mkdirat(dirfd: i32, path: u64, mode: u32) -> R {

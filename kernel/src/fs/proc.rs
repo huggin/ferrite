@@ -193,7 +193,7 @@ impl Inode for FdLink {
     fn stat(&self) -> Stat { Stat { dev: 3, ino: self.ino, mode: S_IFLNK | 0o700, nlink: 1, blksize: 1024, ..Default::default() } }
     fn readlink(&self) -> KResult<Vec<u8>> {
         let f = &self.file;
-        if !f.path.is_empty() { return Ok(f.path.clone()) }
+        if !f.path.is_empty() { return Ok(f.path.to_vec()) }
         let st = f.inode.stat();
         Ok(match st.mode & S_IFMT { S_IFIFO => format!("pipe:[{}]", st.ino), S_IFSOCK => format!("socket:[{}]", st.ino), _ => format!("anon_inode:[{}]", st.ino) }.into_bytes())
     }

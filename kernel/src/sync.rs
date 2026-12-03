@@ -39,6 +39,7 @@ impl<T: ?Sized> SpinLock<T> {
     /// Caller guarantees exclusive access (e.g. panic path).
     pub unsafe fn force_unlock(&self) { self.locked.store(false, Ordering::Release) }
     pub fn get_mut(&mut self) -> &mut T { self.data.get_mut() }
+    #[inline] pub fn data_ptr(&self) -> *mut T { self.data.get() }
 }
 impl<T: ?Sized> Deref for SpinGuard<'_, T> { type Target = T; fn deref(&self) -> &T { unsafe { &*self.lock.data.get() } } }
 impl<T: ?Sized> DerefMut for SpinGuard<'_, T> { fn deref_mut(&mut self) -> &mut T { unsafe { &mut *self.lock.data.get() } } }
