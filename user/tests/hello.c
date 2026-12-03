@@ -5,12 +5,12 @@
 #include <sys/wait.h>
 #include <sys/mman.h>
 int main(int argc, char **argv) {
-    printf("hello from pid %d, argc=%d argv0=%s\n", getpid(), argc, argv[0]);
+    printf("hello argc=%d argv0=%s\n", argc, argv[0]);
     char *p = malloc(1 << 20);
     memset(p, 'x', 1 << 20);
     printf("malloc ok: %c\n", p[12345]);
     pid_t c = fork();
-    if (c == 0) { printf("child pid %d ppid %d\n", getpid(), getppid()); _exit(7); }
+    if (c == 0) { printf("child ppid==parent %d\n", getppid() == getpid() ? 0 : 1); _exit(7); }
     int st; waitpid(c, &st, 0);
     printf("child exited %d\n", WEXITSTATUS(st));
     int fds[2]; pipe(fds);
