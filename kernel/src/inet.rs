@@ -125,7 +125,11 @@ impl Device for Virt {
                     c.checksum.tcp = smoltcp::phy::Checksum::None;
                     c.checksum.udp = smoltcp::phy::Checksum::None;
                 }
-                if let Some(n) = d.tso_frame() { c.segmentation.tcpv4 = core::num::NonZeroUsize::new(n); }
+                if d.ipv4_csum() { c.checksum.ipv4 = smoltcp::phy::Checksum::None; }
+                if let Some(n) = d.tso_frame() {
+                    c.segmentation.tcpv4 = core::num::NonZeroUsize::new(n);
+                    if d.tso_v6() { c.segmentation.tcpv6 = core::num::NonZeroUsize::new(n); }
+                }
             }
             None => {
                 // loopback only: frames never leave memory
@@ -186,6 +190,7 @@ fn poll_locked(n: &mut Net, wake: &mut Vec<Arc<Sock>>) {
     // NAPI-style budget: a burst of frames per pass; leftovers stay pending
     for _ in 0..64 {
         let r = n.iface.poll(t, &mut n.dev, &mut n.set);
+        if let Some(d) = n.dev.0 { d.flush() }
         if r == smoltcp::iface::PollResult::None { break }
         changed = true;
         if !n.dev.has_rx() { break }

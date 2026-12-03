@@ -15,12 +15,15 @@ const F_CSUM: u64 = 1 << 0;
 const F_GUEST_CSUM: u64 = 1 << 1;
 const F_MAC: u64 = 1 << 5;
 const F_GUEST_TSO4: u64 = 1 << 7;
+const F_GUEST_TSO6: u64 = 1 << 8;
 const F_HOST_TSO4: u64 = 1 << 11;
+const F_HOST_TSO6: u64 = 1 << 12;
 const F_STATUS: u64 = 1 << 16;
 
 const HDR: usize = 12; // virtio_net_hdr with num_buffers (VERSION_1)
 const HDR_F_NEEDS_CSUM: u8 = 1;
 const GSO_TCPV4: u8 = 1;
+const GSO_TCPV6: u8 = 4;
 
 /// Largest Ethernet frame handed to `send` when TSO is on (fits a 64 KiB buffer).
 pub const TSO_FRAME: usize = 65536 - HDR;
@@ -39,6 +42,7 @@ pub struct NetDev {
     /// Host computes TCP/UDP checksums we leave partial; we trust its RX checksums.
     pub csum: bool,
     pub tso: bool,
+    pub tso6: bool,
     inner: SpinLock<Inner>,
     pub pending: AtomicBool,
     _t: Transport,
@@ -75,14 +79,18 @@ fn irq() {
     }
 }
 
-pub fn probe() {
+/// `virtio_net.guest_tso=0` on the command line turns off receive-side
+/// segment merging, so the stack sees MTU-sized frames as from a real NIC.
+pub fn probe(cmdline: &str) {
     let Some(pci) = crate::pci::devices().iter().find(|d| d.vendor == 0x1af4 && d.device == 0x1041).cloned() else { return };
     let Some(t) = Transport::new(pci.clone()) else { crate::println!("virtio-net: no modern interface"); return };
-    let want = F_VERSION_1 | F_MAC | F_STATUS | F_CSUM | F_GUEST_CSUM | F_HOST_TSO4 | F_GUEST_TSO4;
+    let mut want = F_VERSION_1 | F_MAC | F_STATUS | F_CSUM | F_GUEST_CSUM | F_HOST_TSO4 | F_GUEST_TSO4 | F_HOST_TSO6 | F_GUEST_TSO6;
+    if cmdline.split(' ').any(|a| a == "virtio_net.guest_tso=0") { want &= !(F_GUEST_TSO4 | F_GUEST_TSO6) }
     let Some(feat) = t.negotiate(want) else { crate::println!("virtio-net: feature negotiation failed"); return };
     let csum = feat & (F_CSUM | F_GUEST_CSUM) == F_CSUM | F_GUEST_CSUM;
     let tso = csum && feat & F_HOST_TSO4 != 0;
-    let gtso = feat & F_GUEST_TSO4 != 0;
+    let tso6 = tso && feat & F_HOST_TSO6 != 0;
+    let gtso = feat & (F_GUEST_TSO4 | F_GUEST_TSO6) != 0;
     let Some(vec) = crate::irq::alloc_msi(irq) else { return };
     // MSI-X entry 0 for both queues; config changes are not interrupt-driven
     if !pci.enable_msix(&[vec]) { crate::println!("virtio-net: no MSI-X"); return }
@@ -101,9 +109,9 @@ pub fn probe() {
     }
     t.ready();
     rx.kick();
-    crate::println!("virtio-net: {} mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} msi {} csum {} tso {} gtso {}",
-        pci.name(), mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], vec, csum, tso, gtso);
-    DEV.set(Arc::new(NetDev { mac, csum, tso, inner: SpinLock::new(Inner { rx, tx, rxb, txb }), pending: AtomicBool::new(false), _t: t }));
+    crate::println!("virtio-net: {} mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} msi {} csum {} tso {} tso6 {} gtso {}",
+        pci.name(), mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], vec, csum, tso, tso6, gtso);
+    DEV.set(Arc::new(NetDev { mac, csum, tso, tso6, inner: SpinLock::new(Inner { rx, tx, rxb, txb }), pending: AtomicBool::new(false), _t: t }));
     crate::nic::register(&**DEV.get());
 }
 
@@ -121,7 +129,7 @@ fn offload_header(hdr: &mut [u8], frame: &mut [u8], gso: Option<u16>) {
     hdr[6..8].copy_from_slice(&(x.l4 as u16).to_le_bytes());       // csum_start
     hdr[8..10].copy_from_slice(&(x.csum_off as u16).to_le_bytes()); // csum_offset
     if let (Some(mss), 6) = (gso, x.proto) {
-        hdr[1] = GSO_TCPV4;
+        hdr[1] = if x.v6 { GSO_TCPV6 } else { GSO_TCPV4 };
         hdr[2..4].copy_from_slice(&(x.hdr_len as u16).to_le_bytes()); // hdr_len
         hdr[4..6].copy_from_slice(&mss.to_le_bytes());                // gso_size
     }
@@ -175,6 +183,7 @@ impl crate::nic::Nic for NetDev {
     fn mac(&self) -> [u8; 6] { self.mac }
     fn csum(&self) -> bool { self.csum }
     fn tso_frame(&self) -> Option<usize> { if self.tso { Some(TSO_FRAME) } else { None } }
+    fn tso_v6(&self) -> bool { self.tso6 }
     fn recv(&self, f: &mut dyn FnMut(&[u8])) -> bool { NetDev::recv(self, f).is_some() }
     fn send(&self, len: usize, gso: Option<u16>, f: &mut dyn FnMut(&mut [u8])) -> bool { NetDev::send(self, len, gso, f).is_some() }
     fn can_send(&self) -> bool { let g = self.inner.lock(); g.tx.num_free > 0 || g.tx.has_used() }

@@ -3,7 +3,9 @@
 # The tap lives in its own network namespace (fbench, 10.99.0.1/24) with no
 # route anywhere else; the host-side netserver/iperf3 run inside it.
 # vCPU, vhost worker and server are pinned to separate P-cores.
-# Usage: netbench.sh [runs] [kernels]   e.g. netbench.sh 3 "ferrite linux"
+# Usage: netbench.sh [runs] [kernels]   e.g. netbench.sh 5 "ferrite linux linux-tuned"
+# linux-tuned boots with the same flags as bench-fair.sh (mitigations=off etc.).
+# Each guest also runs netperf over 127.0.0.1 (lo_* rows).
 set -e
 cd "$(dirname "$0")/.."
 RUNS=${1:-3}; KERNELS=${2:-"ferrite linux"}; T=${T:-4}
@@ -39,6 +41,9 @@ ${TESTS:-
 for t in TCP_RR TCP_CRR; do printf "%s=" \$t; netperf -H \$H -t \$t -l $T -P 0 -- -o THROUGHPUT,MEAN_LATENCY 2>&1 | tail -1; done
 for t in TCP_STREAM TCP_MAERTS; do printf "%s=" \$t; netperf -H \$H -t \$t -l $T -P 0 -- -o THROUGHPUT 2>&1 | tail -1; done
 printf "UDP_RR="; netperf -H \$H -t UDP_RR -l $T -P 0 -- -o THROUGHPUT,MEAN_LATENCY 2>&1 | tail -1
+ip link set lo up 2>/dev/null; netserver -L 127.0.0.1 >/dev/null 2>&1; sleep 0.5
+for t in TCP_RR TCP_CRR UDP_RR; do printf "lo_%s=" \$t; netperf -H 127.0.0.1 -t \$t -l $T -P 0 -- -o THROUGHPUT,MEAN_LATENCY 2>&1 | tail -1; done
+printf "lo_TCP_STREAM="; netperf -H 127.0.0.1 -t TCP_STREAM -l $T -P 0 -- -o THROUGHPUT 2>&1 | tail -1
 }
 echo "@@END"
 poweroff -f
@@ -47,7 +52,8 @@ BINS="curl $PWD/$TOOLS/netperf/src/netperf $PWD/$TOOLS/netperf/src/netserver $PW
 for run in $(seq 1 $RUNS); do
   for k in $KERNELS; do
     if [ $k = linux ]; then KERNEL=/boot/vmlinuz-linux; APPEND="console=ttyS0 quiet panic=-1 ip=10.99.0.2/24,10.99.0.1 $LINUX_ARGS"
-    else KERNEL=target/x86_64-unknown-none/release/ferrite; APPEND="ip=10.99.0.2/24,10.99.0.1"; fi
+    elif [ $k = linux-tuned ]; then KERNEL=/boot/vmlinuz-linux; APPEND="console=ttyS0 quiet panic=-1 ip=10.99.0.2/24,10.99.0.1 mitigations=off nokaslr audit=0 clocksource=tsc tsc=reliable nowatchdog nmi_watchdog=0 $LINUX_ARGS"
+    else KERNEL=target/x86_64-unknown-none/release/ferrite; APPEND="ip=10.99.0.2/24,10.99.0.1 $FERRITE_ARGS"; fi
     out=build/netbench/$k.$run.raw
     sudo ip netns exec $NS sudo -u $ME taskset -c $VCPU timeout -s KILL 120 qemu-system-x86_64 -machine q35 -enable-kvm -cpu host,+invtsc -smp 1 -m 1G \
       -display none -monitor none -serial file:$out -no-reboot \

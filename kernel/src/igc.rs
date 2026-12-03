@@ -295,6 +295,7 @@ const RX_DD: u32 = 1 << 0;
 const RX_EOP: u32 = 1 << 1;
 const RX_UDPCS: u32 = 1 << 4;
 const RX_L4I: u32 = 1 << 5;
+const RX_IPCS: u32 = 1 << 6;
 const RX_L4E: u32 = 1 << 29;
 const RX_IPE: u32 = 1 << 30;
 const RX_RXE: u32 = 1 << 31;
@@ -335,7 +336,7 @@ fn dma(bytes: usize) -> Option<(u64, u64)> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Ctx { iplen: u16, tcp: bool, tso: bool, l4len: u8, mss: u16 }
+struct Ctx { iplen: u16, ipv4: bool, tcp: bool, tso: bool, l4len: u8, mss: u16 }
 
 #[derive(Clone, Copy)]
 struct Pkt { last: u16, ndesc: u16, big: bool, slot: u16 }
@@ -355,6 +356,8 @@ struct TxQ {
     small: Vec<u64>, small_free: Vec<u16>,
     big: Vec<u64>, big_free: Vec<u16>,
     ctx: Option<Ctx>,
+    unflushed: usize,          // descriptors written since the last TDT write
+    since_reclaim: usize,      // sends since the last reclaim
 }
 unsafe impl Send for RxQ {}
 unsafe impl Send for TxQ {}
@@ -424,15 +427,7 @@ fn ipv4_fragment(frame: &[u8]) -> bool {
     frame.len() >= 34 && frame[12] == 0x08 && frame[13] == 0x00 && u16::from_be_bytes([frame[20], frame[21]]) & 0x3fff != 0
 }
 
-/// Software check of an IPv4 TCP/UDP checksum the card did not verify.
-fn l4_ok(frame: &[u8]) -> bool {
-    let Some(x) = crate::nic::l4(frame) else { return true };
-    let end = x.l4 + x.l4_len;
-    if end > frame.len() { return false }
-    if x.proto == 17 && frame[x.l4 + 6] == 0 && frame[x.l4 + 7] == 0 { return true } // no UDP checksum
-    let s = crate::nic::sum16(&frame[x.l4..end], crate::nic::pseudo(frame, x.proto, x.l4_len) as u32);
-    crate::nic::fold(s) == 0xffff
-}
+use crate::nic::l4_ok;
 
 impl Igc {
     fn setup(r: Regs, mac: [u8; 6], itr_us: u32) -> Option<Igc> {
@@ -454,7 +449,7 @@ impl Igc {
         let tx = TxQ {
             ring: tva as *mut u64, tail: 0, clean: 0, free: TXN - 1, pkts: alloc::vec![None; TXN],
             small_free: (0..NSMALL as u16).rev().collect(), small,
-            big_free: (0..NBIG as u16).rev().collect(), big, ctx: None,
+            big_free: (0..NBIG as u16).rev().collect(), big, ctx: None, unflushed: 0, since_reclaim: 0,
         };
         // TX queue 0, then the transmitter
         r.w(TXDCTL, 0); r.flush();
@@ -529,6 +524,11 @@ impl Igc {
         }
     }
     /// A completed RX descriptor is waiting (no side effects).
+    fn doorbell(&self, q: &mut TxQ) {
+        fence(Ordering::Release);
+        self.r.w(TDT, q.tail as u32);
+        q.unflushed = 0;
+    }
     fn has_rx_raw(&self) -> bool { let q = self.rx.lock(); q.staterr(q.next) & RX_DD != 0 }
     fn link_poll(&self) { if self.link_event.swap(false, Ordering::Relaxed) { self.link_change() } }
     /// Frames go to the wire (or loopback); otherwise they are discarded.
@@ -576,9 +576,12 @@ impl Nic for Igc {
             self.last_status.store(se, Ordering::Relaxed);
             // the buffer is ours until posted again below
             let frame = unsafe { core::slice::from_raw_parts(p2v(pa) as *const u8, len) };
-            // L4E can be a false positive (Linux re-verifies): check in software
-            let good = se & RX_EOP != 0 && se & (RX_RXE | RX_IPE) == 0 && !ipv4_fragment(frame)
-                && (se & (RX_L4I | RX_UDPCS) != 0 && se & RX_L4E == 0 || l4_ok(frame));
+            // the stack verifies no checksums (csum(), ipv4_csum()): the card's
+            // verdicts stand, and whatever it did not check, or flagged (IPE/L4E
+            // can be false positives; Linux re-verifies), is checked in software
+            let ip_good = se & RX_IPCS != 0 && se & RX_IPE == 0 || !crate::nic::ipv4_bad_header(frame);
+            let l4_good = se & (RX_L4I | RX_UDPCS) != 0 && se & RX_L4E == 0 || l4_ok(frame);
+            let good = se & RX_EOP != 0 && se & RX_RXE == 0 && !ipv4_fragment(frame) && ip_good && l4_good;
             if good { f(frame) }
             let mut q = self.rx.lock();
             q.post(i);
@@ -603,8 +606,14 @@ impl Nic for Igc {
         }
         let raw = self.raw.load(Ordering::Relaxed);
         let mut q = self.tx.lock();
-        q.reclaim();
         let big = len > SMALL;
+        // reclaim every 8th small send (completed descriptors are read 4 per
+        // cache line) and before every large one: freed slots are reused
+        // newest-first, so frames are built in cache-hot memory. Reclaiming
+        // only when the ring ran low cycled through all slots and made every
+        // copy a cache miss (1.1 ns/byte measured).
+        q.since_reclaim += 1;
+        if big || q.since_reclaim >= 8 || q.small_free.is_empty() { q.reclaim(); q.since_reclaim = 0 }
         let Some(slot) = (if big { q.big_free.pop() } else { q.small_free.pop() }) else { return false };
         let ndata = len.div_ceil(TXD_MAX).max(1);
         if q.free < ndata + 1 {
@@ -614,29 +623,37 @@ impl Nic for Igc {
         let pa = if big { q.big[slot as usize] } else { q.small[slot as usize] };
         let frame = unsafe { core::slice::from_raw_parts_mut(p2v(pa) as *mut u8, len) };
         f(frame);
-        // offload: context + options for IPv4 TCP/UDP
+        // offloads: IPv4 header checksum (IXSM), TCP/UDP checksum (TXSM) and
+        // TCP segmentation (TSE), for IPv4 and IPv6
         let mut olinfo = (len as u32) << 14;
         let mut cmd = TXD_DTYP_DATA | TXD_DEXT | TXD_IFCS;
         let mut want: Option<Ctx> = None;
+        let v4 = !raw && len >= 34 && frame[12] == 0x08 && frame[13] == 0x00;
+        let ihl = if v4 { ((frame[14] & 0xf) as u16) * 4 } else { 0 };
+        if v4 {
+            frame[24] = 0; frame[25] = 0; // the card writes the header checksum
+            olinfo |= POPTS_IXSM;
+            want = Some(Ctx { iplen: ihl, ipv4: true, tcp: false, tso: false, l4len: 0, mss: 0 });
+        }
         if let Some(x) = crate::nic::l4(frame).filter(|_| !raw) {
             let iplen = (x.l4 - x.l3) as u16;
             match (gso, x.proto) {
                 // segment whenever the payload exceeds the peer's MSS, whatever the frame size
                 (Some(mss), 6) if len - x.hdr_len > mss as usize => {
-                    // TSO: the card writes per-segment IP length/checksum and TCP checksum
-                    frame[16] = 0; frame[17] = 0; frame[24] = 0; frame[25] = 0;
+                    // the card writes each segment's IP length (and IPv4 checksum) and TCP checksum
+                    if x.v6 { frame[18] = 0; frame[19] = 0 } else { frame[16] = 0; frame[17] = 0 }
                     let p = crate::nic::pseudo(frame, 6, 0);
                     frame[x.l4 + 16..x.l4 + 18].copy_from_slice(&p.to_be_bytes());
                     let l4len = (x.hdr_len - x.l4) as u8;
-                    want = Some(Ctx { iplen, tcp: true, tso: true, l4len, mss });
+                    want = Some(Ctx { iplen, ipv4: !x.v6, tcp: true, tso: true, l4len, mss });
                     cmd |= TXD_TSE;
-                    olinfo = ((len - x.hdr_len) as u32) << 14 | POPTS_TXSM | POPTS_IXSM;
+                    olinfo = ((len - x.hdr_len) as u32) << 14 | POPTS_TXSM | if x.v6 { 0 } else { POPTS_IXSM };
                 }
                 _ => {
                     let p = crate::nic::pseudo(frame, x.proto, x.l4_len);
                     let at = x.l4 + x.csum_off;
                     frame[at..at + 2].copy_from_slice(&p.to_be_bytes());
-                    want = Some(Ctx { iplen, tcp: x.proto == 6, tso: false, l4len: 0, mss: 0 });
+                    want = Some(Ctx { iplen, ipv4: !x.v6, tcp: x.proto == 6, tso: false, l4len: 0, mss: 0 });
                     olinfo |= POPTS_TXSM;
                 }
             }
@@ -646,7 +663,7 @@ impl Nic for Igc {
         if let Some(c) = want {
             if q.ctx != Some(c) {
                 let macip = c.iplen as u32 | 14 << 9;
-                let tucmd = TXD_DTYP_CTXT | TXD_DEXT | if c.tso { TUCMD_IPV4 } else { 0 } | if c.tcp { TUCMD_L4T_TCP } else { 0 };
+                let tucmd = TXD_DTYP_CTXT | TXD_DEXT | if c.ipv4 { TUCMD_IPV4 } else { 0 } | if c.tcp { TUCMD_L4T_TCP } else { 0 };
                 let mss = (c.l4len as u32) << 8 | (c.mss as u32) << 16;
                 q.put(macip as u64, tucmd as u64 | (mss as u64) << 32);
                 q.ctx = Some(c);
@@ -664,10 +681,19 @@ impl Nic for Igc {
             off += n;
         }
         q.pkts[first] = Some(Pkt { last: last as u16, ndesc, big, slot });
-        fence(Ordering::Release);
-        self.r.w(TDT, q.tail as u32);
+        q.unflushed += ndesc as usize;
+        // the doorbell: batched; the stack calls flush() after each poll pass
+        if q.unflushed >= 32 { self.doorbell(&mut q) }
         true
     }
+
+    fn flush(&self) {
+        let mut q = self.tx.lock();
+        if q.unflushed > 0 { self.doorbell(&mut q) }
+    }
+
+    fn ipv4_csum(&self) -> bool { true }
+    fn tso_v6(&self) -> bool { true }
 
     fn has_rx(&self) -> bool {
         self.link_poll();
@@ -775,11 +801,33 @@ mod selftest {
 
     fn ip_ok(f: &[u8]) -> bool { f.len() >= 34 && crate::nic::fold(crate::nic::sum16(&f[14..34], 0)) == 0xffff }
 
+    /// IPv6 + TCP/UDP frame with `n` payload bytes (fd00::1 -> fd00::2).
+    fn ip6_frame(mac: [u8; 6], proto: u8, n: usize, rng: &mut Rng) -> Vec<u8> {
+        let l4h = if proto == 6 { 20 } else { 8 };
+        let mut b = Vec::with_capacity(54 + l4h + n);
+        eth(mac, 0x86dd, &mut b);
+        b.extend_from_slice(&[0x60, 0, 0, 0]);
+        b.extend_from_slice(&((l4h + n) as u16).to_be_bytes());
+        b.extend_from_slice(&[proto, 64]);
+        b.extend_from_slice(&[0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        b.extend_from_slice(&[0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        if proto == 6 {
+            b.extend_from_slice(&[0x30, 0x39, 0x00, 0x50, 0, 0, 0x10, 0, 0, 0, 0, 0, 0x50, 0x18, 0xff, 0xff, 0, 0, 0, 0]);
+        } else {
+            b.extend_from_slice(&[0x30, 0x39, 0x00, 0x35]);
+            b.extend_from_slice(&((8 + n) as u16).to_be_bytes());
+            b.extend_from_slice(&[0, 0]);
+        }
+        for _ in 0..n { b.push(rng.next()) }
+        b
+    }
+
     /// Send one frame and collect what comes back within `ms`, with each
     /// frame's descriptor status.
     fn roundtrip(d: &Igc, f: &[u8], gso: Option<u16>, want: usize, ms: u64) -> Vec<(Vec<u8>, u32)> {
         let mut got = Vec::new();
         if !d.send(f.len(), gso, &mut |b| b.copy_from_slice(f)) { return got }
+        d.flush();
         let end = crate::time::now() + ms * 1_000_000;
         while got.len() < want && crate::time::now() < end {
             let mut fr = None;
@@ -839,9 +887,31 @@ mod selftest {
             let at = f.len() - n;
             let bit = if proto == 6 { RX_L4I } else { RX_UDPCS };
             let ok = g.len() == 1 && g[0].0.len() == f.len().max(60) && ip_ok(&g[0].0) && l4_ok(&g[0].0)
-                && g[0].0[at..at + n] == f[at..] && g[0].1 & bit != 0 && g[0].1 & RX_L4E == 0;
-            check(&alloc::format!("{} checksum offload, {} byte payload, verified by the card", if proto == 6 { "TCP" } else { "UDP" }, n), ok);
+                && g[0].0[at..at + n] == f[at..] && g[0].1 & bit != 0 && g[0].1 & RX_L4E == 0 && g[0].1 & RX_IPCS != 0;
+            check(&alloc::format!("IPv4 {} + header checksum offload, {} byte payload, verified by the card", if proto == 6 { "TCP" } else { "UDP" }, n), ok);
         }
+        // IPv4 header checksum alone (an ICMP-like frame: protocol 1)
+        let mut f = ip_frame(mac, 17, 32, &mut rng);
+        f[23] = 1;
+        let g = roundtrip(d, &f, None, 1, 50);
+        check("IPv4 header checksum offload on a non-TCP/UDP frame", g.len() == 1 && ip_ok(&g[0].0) && g[0].1 & RX_IPCS != 0 && g[0].0[34..] == f[34..]);
+        // IPv6 TCP/UDP checksum offload
+        for (proto, n) in [(6u8, 1), (6, 1440), (17, 1), (17, 1452)] {
+            let f = ip6_frame(mac, proto, n, &mut rng);
+            let g = roundtrip(d, &f, None, 1, 50);
+            let at = f.len() - n;
+            let bit = if proto == 6 { RX_L4I } else { RX_UDPCS };
+            let ok = g.len() == 1 && g[0].0.len() == f.len().max(60) && crate::nic::l4_ok(&g[0].0)
+                && g[0].0[at..at + n] == f[at..] && g[0].1 & bit != 0 && g[0].1 & RX_L4E == 0;
+            check(&alloc::format!("IPv6 {} checksum offload, {} byte payload, verified by the card", if proto == 6 { "TCP" } else { "UDP" }, n), ok);
+        }
+        // a wrong IPv4 header checksum is flagged (IPE) and dropped
+        let mut bad = ip_frame(mac, 17, 20, &mut rng);
+        bad[24] ^= 0x55;
+        d.raw.store(true, Ordering::Relaxed);
+        let g = roundtrip(d, &bad, None, 1, 20);
+        d.raw.store(false, Ordering::Relaxed);
+        check("bad IPv4 header checksum flagged by the card and dropped", g.is_empty() && d.last_status.load(Ordering::Relaxed) & RX_IPE != 0);
         // 3. a frame with a wrong TCP checksum is flagged (L4E) and dropped, not delivered
         let mut bad = ip_frame(mac, 6, 100, &mut rng);
         bad[50] = 0xde; bad[51] = 0xad;
@@ -869,6 +939,21 @@ mod selftest {
         let f = ip_frame(mac, 6, 1460, &mut rng);
         let segs = roundtrip(d, &f, Some(1400), 2, 50);
         check("TSO of a 1514-byte frame at MSS 1400 -> 2 segments", segs.len() == 2 && segs.iter().all(|(s, _)| ip_ok(s) && l4_ok(s)) && segs[0].0.len() == 54 + 1400);
+        // IPv6 TSO: 64 KiB in MSS 1428 segments (1500 MTU - 40 - 20 - 12 options' worth)
+        let mss6 = 1428usize;
+        let n = TSO_FRAME - 74;
+        let f = ip6_frame(mac, 6, n, &mut rng);
+        let segs = roundtrip(d, &f, Some(mss6 as u16), n.div_ceil(mss6), 200);
+        let mut data = Vec::new();
+        let mut ok = segs.len() == n.div_ceil(mss6);
+        for (k, (s, st)) in segs.iter().enumerate() {
+            let seq = u32::from_be_bytes([s[58], s[59], s[60], s[61]]);
+            let plen = u16::from_be_bytes([s[18], s[19]]) as usize;
+            ok &= crate::nic::l4_ok(s) && plen == s.len() - 54 && seq.wrapping_sub(seq0) as usize == k * mss6 && st & RX_L4I != 0;
+            data.extend_from_slice(&s[74..]);
+        }
+        ok &= data[..] == f[74..];
+        check(&alloc::format!("IPv6 TSO {} bytes -> {} segments", n, segs.len()), ok);
         drain(d);
         // 6. interrupts: ping-pong one frame at a time, waiting for MSI-X each time
         for itr in [0u32, 4, 8, 12, 49] {
@@ -878,6 +963,7 @@ mod selftest {
             let mut done = 0;
             for _ in 0..2000 {
                 if !d.send(probe.len(), None, &mut |b| b.copy_from_slice(&probe)) { break }
+                d.flush();
                 let end = crate::time::now() + 5_000_000;
                 let mut got = false;
                 while !got && crate::time::now() < end {
@@ -903,12 +989,18 @@ mod selftest {
             let t0 = crate::time::now();
             while crate::time::now() - t0 < 300_000_000 {
                 // cycles inside the driver only: a frame's copy-in (memcpy) counts toward send
+                let burst = pkts;
                 while sent - got < 256 {
                     let c = tsc();
                     if !(d.can_send() && d.send(f.len(), gso, &mut |b| b.copy_from_slice(&f))) { break }
                     txc += tsc() - c;
                     pkts += 1;
                     sent += if gso.is_some() { (len - 54).div_ceil(mss) as u64 } else { 1 };
+                }
+                if pkts > burst {
+                    let c = tsc();
+                    d.flush();
+                    txc += tsc() - c;
                 }
                 loop {
                     let c = tsc();
@@ -919,9 +1011,10 @@ mod selftest {
             }
             let ns = crate::time::now() - t0;
             let khz = crate::time::tsc_khz();
-            crate::println!("igc selftest [{}]: {}: {} frames/s, {:.2} Gbit/s; driver CPU: send {} ns per call, receive {} ns per frame",
-                mode, name, got * 1_000_000_000 / ns, (bytes * 8) as f64 / ns as f64,
-                txc * 1_000_000 / khz / pkts.max(1), rxc * 1_000_000 / khz / got.max(1));
+            let (tx_ns, rx_ns) = (txc * 1_000_000 / khz / pkts.max(1), rxc * 1_000_000 / khz / got.max(1));
+            crate::println!("igc selftest [{}]: {}: {} frames/s, {:.2} Gbit/s; driver CPU: send {} ns per call, receive {} ns per frame (one-way capacity: send {:.2} M/s, receive {:.2} M/s)",
+                mode, name, got * 1_000_000_000 / ns, (bytes * 8) as f64 / ns as f64, tx_ns, rx_ns,
+                1000.0 / tx_ns.max(1) as f64, 1000.0 / rx_ns.max(1) as f64);
             drain(d);
         }
         loopback(r, None);
