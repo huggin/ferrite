@@ -11,11 +11,11 @@ use super::*;
 
 const PROC_MAGIC: u64 = 0x9fa0;
 
-type Gen = Box<dyn Fn() -> KResult<Vec<u8>> + Send + Sync>;
+pub type Gen = Box<dyn Fn() -> KResult<Vec<u8>> + Send + Sync>;
 
 pub struct ProcFile { ino: u64, mode: u32, generate: Gen }
 impl ProcFile {
-    fn new(mode: u32, generate: Gen) -> Arc<dyn Inode> { Arc::new(ProcFile { ino: alloc_ino(), mode, generate }) }
+    pub fn new(mode: u32, generate: Gen) -> Arc<dyn Inode> { Arc::new(ProcFile { ino: alloc_ino(), mode, generate }) }
 }
 impl Inode for ProcFile {
     fn stat(&self) -> Stat { Stat { dev: 3, ino: self.ino, mode: S_IFREG | self.mode, nlink: 1, blksize: 1024, ..Default::default() } }

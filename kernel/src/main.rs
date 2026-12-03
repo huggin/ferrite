@@ -14,6 +14,7 @@ mod fs;
 mod irq;
 mod mm;
 mod net;
+mod pci;
 #[cfg(feature = "nvidia")]
 mod nvidia;
 mod power;
@@ -65,6 +66,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     vdso::init();
     let (ioapic, cpus) = bootinfo::madt(bi.rsdp);
     irq::init(ioapic);
+    pci::init(bi.rsdp);
     let (np, nf) = mm::frame::stats();
     println!("ferrite: {} MiB RAM ({} MiB free), TSC {} MHz, {} CPU(s), cmdline '{}'",
         np * 4 / 1024, nf * 4 / 1024, time::tsc_khz() / 1000, cpus.len().max(1), bi.cmdline);
@@ -76,6 +78,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     fs::dev::init(&devdir);
     syscall::fs::set_devtmpfs(devdir.clone());
     sysfs::init();
+    pci::sysfs(&sysfs::root());
     if bi.initrd.1 > 0 {
         let data = unsafe { core::slice::from_raw_parts(mm::p2v(bi.initrd.0) as *const u8, bi.initrd.1 as usize) };
         match fs::cpio::unpack(data) {

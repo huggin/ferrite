@@ -24,7 +24,7 @@ pub struct BootInfo {
 pub fn parse_pvh(pa: u64) -> BootInfo {
     let si = unsafe { &*(p2v(pa) as *const StartInfo) };
     assert_eq!(si.magic, 0x336ec578, "bad PVH magic");
-    let mut bi = BootInfo { ram: [(0, 0); 32], nram: 0, initrd: (0, 0), cmdline: "", rsdp: si.rsdp_paddr };
+    let mut bi = BootInfo { ram: [(0, 0); 32], nram: 0, initrd: (0, 0), cmdline: "", rsdp: if si.rsdp_paddr != 0 { si.rsdp_paddr } else { scan_rsdp() } };
     if si.nr_modules > 0 {
         let m = unsafe { &*(p2v(si.modlist_paddr) as *const ModEntry) };
         bi.initrd = (m.paddr, m.size);
@@ -71,24 +71,24 @@ pub fn madt(rsdp: u64) -> (u64, Vec<u32>) {
     unsafe {
         let r = p2v(rsdp) as *const u8;
         let rev = *r.add(15);
-        let (sdt, entsz) = if rev >= 2 { (*(r.add(24) as *const u64), 8) } else { (*(r.add(16) as *const u32) as u64, 4) };
+        let (sdt, entsz) = if rev >= 2 { (core::ptr::read_unaligned(r.add(24) as *const u64), 8) } else { (core::ptr::read_unaligned(r.add(16) as *const u32) as u64, 4) };
         let h = p2v(sdt) as *const u8;
-        let len = *(h.add(4) as *const u32) as usize;
+        let len = core::ptr::read_unaligned(h.add(4) as *const u32) as usize;
         let n = (len - 36) / entsz;
         for i in 0..n {
-            let ent = if entsz == 8 { *(h.add(36 + i * 8) as *const u64) } else { *(h.add(36 + i * 4) as *const u32) as u64 };
+            let ent = if entsz == 8 { core::ptr::read_unaligned(h.add(36 + i * 8) as *const u64) } else { core::ptr::read_unaligned(h.add(36 + i * 4) as *const u32) as u64 };
             let t = p2v(ent) as *const u8;
             if core::slice::from_raw_parts(t, 4) != b"APIC" { continue }
-            let tl = *(t.add(4) as *const u32) as usize;
+            let tl = core::ptr::read_unaligned(t.add(4) as *const u32) as usize;
             let mut off = 44;
             while off + 2 <= tl {
                 let typ = *t.add(off);
                 let l = *t.add(off + 1) as usize;
                 if l == 0 { break }
                 match typ {
-                    0 => if *(t.add(off + 4) as *const u32) & 1 != 0 { cpus.push(*t.add(off + 3) as u32) },
-                    1 => ioapic = *(t.add(off + 4) as *const u32) as u64,
-                    9 => if *(t.add(off + 8) as *const u32) & 1 != 0 { cpus.push(*(t.add(off + 4) as *const u32)) },
+                    0 => if core::ptr::read_unaligned(t.add(off + 4) as *const u32) & 1 != 0 { cpus.push(*t.add(off + 3) as u32) },
+                    1 => ioapic = core::ptr::read_unaligned(t.add(off + 4) as *const u32) as u64,
+                    9 => if core::ptr::read_unaligned(t.add(off + 8) as *const u32) & 1 != 0 { cpus.push(core::ptr::read_unaligned(t.add(off + 4) as *const u32)) },
                     _ => {}
                 }
                 off += l;
@@ -96,4 +96,37 @@ pub fn madt(rsdp: u64) -> (u64, Vec<u32>) {
         }
     }
     (ioapic, cpus)
+}
+
+/// Find an ACPI table by signature through the RSDP's (X)SDT.
+pub fn acpi_table(rsdp: u64, sig: &[u8; 4]) -> Option<*const u8> {
+    if rsdp == 0 { return None }
+    unsafe {
+        let r = p2v(rsdp) as *const u8;
+        let rev = *r.add(15);
+        let (sdt, entsz) = if rev >= 2 { (core::ptr::read_unaligned(r.add(24) as *const u64), 8) } else { (core::ptr::read_unaligned(r.add(16) as *const u32) as u64, 4) };
+        let h = p2v(sdt) as *const u8;
+        let len = core::ptr::read_unaligned(h.add(4) as *const u32) as usize;
+        for i in 0..(len - 36) / entsz {
+            let ent = if entsz == 8 { core::ptr::read_unaligned(h.add(36 + i * 8) as *const u64) } else { core::ptr::read_unaligned(h.add(36 + i * 4) as *const u32) as u64 };
+            let t = p2v(ent) as *const u8;
+            if core::slice::from_raw_parts(t, 4) == sig { return Some(t) }
+        }
+    }
+    None
+}
+
+/// Legacy-free firmware passes the RSDP; under SeaBIOS/PVH it sits in the
+/// BIOS area on a 16-byte boundary.
+fn scan_rsdp() -> u64 {
+    let mut a = 0xE0000u64;
+    while a < 0x100000 {
+        let p = p2v(a) as *const u8;
+        if unsafe { core::slice::from_raw_parts(p, 8) } == b"RSD PTR " {
+            let sum = (0..20).fold(0u8, |s, i| s.wrapping_add(unsafe { *p.add(i) }));
+            if sum == 0 { return a }
+        }
+        a += 16;
+    }
+    0
 }
