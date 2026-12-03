@@ -74,13 +74,28 @@ pub fn open_chr(rdev: u64) -> KResult<Arc<dyn Inode>> {
     }
 }
 
+/// `/dev/console` alias wrapping `tty::console()` with its own (dev, ino, rdev=5:1)
+/// so `stat("/dev/console")` matches `fstat(open("/dev/console"))` (needed by `ttyname(3)`).
+struct ConsoleDev(u64);
+impl Inode for ConsoleDev {
+    fn stat(&self) -> Stat { Stat { dev: 5, ino: self.0, mode: S_IFCHR | 0o600, nlink: 1, rdev: mkdev(5, 1), blksize: 1024, ..Default::default() } }
+    fn kind(&self) -> u32 { S_IFCHR }
+    fn seekable(&self) -> bool { false }
+    fn read_at(&self, off: u64, buf: &mut IoBuf, f: Option<&File>) -> KResult<usize> { crate::tty::console().read_at(off, buf, f) }
+    fn write_at(&self, off: u64, src: &IoSrc, f: Option<&File>) -> KResult<usize> { crate::tty::console().write_at(off, src, f) }
+    fn ioctl(&self, f: &File, cmd: u32, arg: u64) -> KResult<i64> { crate::tty::console().ioctl(f, cmd, arg) }
+    fn poll(&self, f: &File) -> u32 { crate::tty::console().poll(f) }
+    fn wait_queue(&self) -> Option<&WaitQueue> { Some(crate::tty::console_wq()) }
+    fn as_any(&self) -> &dyn Any { self }
+}
+
 pub fn init(devdir: &Arc<TmpDir>) {
     MEMDEVS.set([0u8, 1, 2, 3, 4].map(|k| Arc::new(Mem { kind: k, ino: alloc_ino() }) as Arc<dyn Inode>));
     for (name, rdev) in [("null", mkdev(1, 3)), ("zero", mkdev(1, 5)), ("full", mkdev(1, 7)), ("random", mkdev(1, 8)),
-                         ("urandom", mkdev(1, 9)), ("tty", mkdev(5, 0)), ("console", mkdev(5, 1)), ("ttyS0", mkdev(4, 64))] {
-        let mode = if name == "console" { 0o600 } else { 0o666 };
-        let _ = devdir.create(name.as_bytes(), S_IFCHR | mode, rdev);
+                         ("urandom", mkdev(1, 9)), ("tty", mkdev(5, 0)), ("ttyS0", mkdev(4, 64))] {
+        let _ = devdir.create(name.as_bytes(), S_IFCHR | 0o666, rdev);
     }
+    devdir.insert(b"console", Arc::new(ConsoleDev(alloc_ino())));
     let _ = devdir.symlink(b"fd", b"/proc/self/fd");
     let _ = devdir.symlink(b"stdin", b"/proc/self/fd/0");
     let _ = devdir.symlink(b"stdout", b"/proc/self/fd/1");

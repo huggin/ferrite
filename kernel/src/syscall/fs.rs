@@ -213,9 +213,15 @@ pub fn open_path(dirfd: i32, p: &[u8], flags: u32, mode: u32) -> KResult<Arc<Fil
     Ok(f)
 }
 
-pub fn sys_close(fd: i32) -> R { current().fdt().lock().close(fd)?; Ok(0) }
+pub fn sys_close(fd: i32) -> R {
+    let e = current().fdt().lock().close(fd)?;
+    fs::locks::release_posix_on_close(current().pid(), e.file.inode_key());
+    drop(e);
+    Ok(0)
+}
 
 pub fn sys_close_range(first: u32, last: u32, flags: u32) -> R {
+    if first > last || flags & !6 != 0 { return Err(EINVAL) }
     let ft = current().files();
     let mut t = ft.lock();
     let end = (last as usize).min(t.fds.len().saturating_sub(1));
@@ -304,13 +310,49 @@ pub fn sys_fcntl(fd: i32, cmd: u32, arg: u64) -> R {
             Ok(0)
         }
         F_GETLK | F_OFD_GETLK => {
-            file(fd)?;
+            let f = file(fd)?;
             let mut l: [u8; 32] = uaccess::read(arg)?;
-            l[0..2].copy_from_slice(&2u16.to_ne_bytes()); // F_UNLCK
+            let ltype = u16::from_ne_bytes(l[0..2].try_into().unwrap());
+            let whence = u16::from_ne_bytes(l[2..4].try_into().unwrap());
+            let start = i64::from_ne_bytes(l[8..16].try_into().unwrap());
+            let len = i64::from_ne_bytes(l[16..24].try_into().unwrap());
+            let lpid = i32::from_ne_bytes(l[24..28].try_into().unwrap());
+            if !matches!(ltype, fs::locks::F_RDLCK | fs::locks::F_WRLCK) { return Err(EINVAL) }
+            if cmd == F_OFD_GETLK && lpid != 0 { return Err(EINVAL) }
+            let (s, e) = flock_range(&f, whence, start, len)?;
+            let owner = if cmd == F_OFD_GETLK { fs::locks::Owner::Ofd(f.file_id()) } else { fs::locks::Owner::Pid(current().pid()) };
+            if let Some((ct, cs, cl, cp)) = fs::locks::get_range_lock(f.inode_key(), owner, ltype == fs::locks::F_WRLCK, s, e) {
+                l[0..2].copy_from_slice(&ct.to_ne_bytes());
+                l[2..4].copy_from_slice(&0u16.to_ne_bytes());
+                l[8..16].copy_from_slice(&cs.to_ne_bytes());
+                l[16..24].copy_from_slice(&cl.to_ne_bytes());
+                l[24..28].copy_from_slice(&cp.to_ne_bytes());
+            } else {
+                l[0..2].copy_from_slice(&fs::locks::F_UNLCK.to_ne_bytes());
+            }
             uaccess::write(arg, &l)?;
             Ok(0)
         }
-        F_SETLK | F_SETLKW | F_OFD_SETLK | F_OFD_SETLKW => { file(fd)?; Ok(0) }
+        F_SETLK | F_SETLKW | F_OFD_SETLK | F_OFD_SETLKW => {
+            let f = file(fd)?;
+            let l: [u8; 32] = uaccess::read(arg)?;
+            let ltype = u16::from_ne_bytes(l[0..2].try_into().unwrap());
+            let whence = u16::from_ne_bytes(l[2..4].try_into().unwrap());
+            let start = i64::from_ne_bytes(l[8..16].try_into().unwrap());
+            let len = i64::from_ne_bytes(l[16..24].try_into().unwrap());
+            let lpid = i32::from_ne_bytes(l[24..28].try_into().unwrap());
+            if !matches!(ltype, fs::locks::F_RDLCK | fs::locks::F_WRLCK | fs::locks::F_UNLCK) { return Err(EINVAL) }
+            let ofd = matches!(cmd, F_OFD_SETLK | F_OFD_SETLKW);
+            if ofd && lpid != 0 { return Err(EINVAL) }
+            if ltype == fs::locks::F_RDLCK && !f.readable() { return Err(EBADF) }
+            if ltype == fs::locks::F_WRLCK && !f.writable() { return Err(EBADF) }
+            let (s, e) = flock_range(&f, whence, start, len)?;
+            let pid = current().pid();
+            let owner = if ofd { fs::locks::Owner::Ofd(f.file_id()) } else { fs::locks::Owner::Pid(pid) };
+            let blocking = matches!(cmd, F_SETLKW | F_OFD_SETLKW);
+            fs::locks::set_range_lock(f.inode_key(), owner, if ofd { -1 } else { pid }, ltype, s, e, blocking)?;
+            Ok(0)
+        }
         F_SETOWN | F_GETOWN => { file(fd)?; Ok(0) }
         F_GETPIPE_SZ | F_SETPIPE_SZ => {
             let f = file(fd)?;
@@ -323,7 +365,34 @@ pub fn sys_fcntl(fd: i32, cmd: u32, arg: u64) -> R {
     }
 }
 
-pub fn sys_flock(fd: i32, _op: u32) -> R { file(fd)?; Ok(0) }
+fn flock_range(f: &File, whence: u16, start: i64, len: i64) -> KResult<(u64, u64)> {
+    let base: i64 = match whence {
+        0 => 0,
+        1 => *f.pos.lock() as i64,
+        2 => f.inode.stat().size as i64,
+        _ => return Err(EINVAL),
+    };
+    let mut s = base.checked_add(start).ok_or(EINVAL)?;
+    let e = if len == 0 {
+        u64::MAX
+    } else if len > 0 {
+        if s < 0 { return Err(EINVAL) }
+        (s as u64).saturating_add(len as u64 - 1)
+    } else {
+        let end = s - 1;
+        s = s.checked_add(len).ok_or(EINVAL)?;
+        if s < 0 || end < 0 { return Err(EINVAL) }
+        end as u64
+    };
+    if s < 0 { return Err(EINVAL) }
+    Ok((s as u64, e))
+}
+
+pub fn sys_flock(fd: i32, op: u32) -> R {
+    let f = file(fd)?;
+    fs::locks::do_flock(f.inode_key(), f.file_id(), op)?;
+    Ok(0)
+}
 
 pub fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> R {
     let f = file(fd)?;

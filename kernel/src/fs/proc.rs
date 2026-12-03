@@ -41,10 +41,41 @@ impl Inode for ProcLink {
 }
 fn link(generate: Box<dyn Fn() -> KResult<Vec<u8>> + Send + Sync>) -> Arc<dyn Inode> { Arc::new(ProcLink { ino: alloc_ino(), generate }) }
 
+/// Writable `/proc/<pid>/comm`.
+struct ProcComm { ino: u64, pid: i32 }
+impl Inode for ProcComm {
+    fn stat(&self) -> Stat { Stat { dev: 3, ino: self.ino, mode: S_IFREG | 0o644, nlink: 1, blksize: 1024, ..Default::default() } }
+    fn read_at(&self, off: u64, buf: &mut IoBuf, _f: Option<&File>) -> KResult<usize> {
+        let t = proc_task(self.pid).ok_or(ESRCH)?;
+        let c = *t.comm.lock();
+        let n = c.iter().position(|&b| b == 0).unwrap_or(16);
+        let mut v = c[..n].to_vec();
+        v.push(b'\n');
+        if off >= v.len() as u64 { return Ok(0) }
+        let k = buf.len().min(v.len() - off as usize);
+        buf.put(0, &v[off as usize..off as usize + k])?;
+        Ok(k)
+    }
+    fn write_at(&self, _off: u64, src: &IoSrc, _f: Option<&File>) -> KResult<usize> {
+        let t = proc_task(self.pid).ok_or(ESRCH)?;
+        let n = src.len().min(64);
+        let mut tmp = [0u8; 64];
+        src.get(0, &mut tmp[..n])?;
+        let end = tmp[..n].iter().position(|&b| b == b'\n' || b == 0).unwrap_or(n).min(15);
+        let mut c = [0u8; 16];
+        c[..end].copy_from_slice(&tmp[..end]);
+        *t.comm.lock() = c;
+        Ok(src.len())
+    }
+    fn truncate(&self, _l: u64) -> KResult<()> { Ok(()) }
+    fn as_any(&self) -> &dyn Any { self }
+    fn fs_magic(&self) -> u64 { PROC_MAGIC }
+}
+
 /// A directory whose entries are computed.
 pub struct ProcDir { ino: u64, kind: DirKind, parent: Option<Arc<dyn Inode>> }
 #[derive(Clone)]
-enum DirKind { Root, Pid(i32), Fd(i32), Sys(&'static [&'static str]) }
+enum DirKind { Root, Pid(i32), Fd(i32), FdInfo(i32), Task(i32), Sys(&'static [&'static str]) }
 
 impl ProcDir {
     fn names(&self) -> Vec<Vec<u8>> {
@@ -55,13 +86,17 @@ impl ProcDir {
                 for p in process::all_procs() { v.push(format!("{}", p.pid).into_bytes()); }
                 v
             }
-            DirKind::Pid(_) => ["stat", "status", "cmdline", "comm", "exe", "cwd", "root", "fd", "maps", "environ", "statm", "mounts", "task", "cgroup", "limits", "oom_score_adj"]
+            DirKind::Pid(_) => ["stat", "status", "cmdline", "comm", "exe", "cwd", "root", "fd", "fdinfo", "maps", "environ", "statm", "mounts", "task", "cgroup", "limits", "oom_score_adj"]
                 .iter().map(|s| s.as_bytes().to_vec()).collect(),
-            DirKind::Fd(pid) => {
+            DirKind::Fd(pid) | DirKind::FdInfo(pid) => {
                 let Some(t) = proc_task(*pid) else { return Vec::new() };
                 let f = t.files();
                 let tab = f.lock();
                 tab.fds.iter().enumerate().filter(|(_, e)| e.is_some()).map(|(i, _)| format!("{}", i).into_bytes()).collect()
+            }
+            DirKind::Task(pid) => {
+                let Some(p) = process::find_proc(*pid) else { return Vec::new() };
+                p.inner.lock().threads.iter().map(|t| format!("{}", t.tid).into_bytes()).collect()
             }
             DirKind::Sys(list) => list.iter().map(|s| s.as_bytes().to_vec()).collect(),
         }
@@ -80,6 +115,7 @@ fn dir(kind: DirKind, parent: Arc<dyn Inode>) -> Arc<dyn Inode> { Arc::new(ProcD
 impl Inode for ProcDir {
     fn stat(&self) -> Stat { Stat { dev: 3, ino: self.ino, mode: S_IFDIR | 0o555, nlink: 2, blksize: 1024, ..Default::default() } }
     fn parent(&self) -> Option<Arc<dyn Inode>> { self.parent.clone() }
+    fn create(&self, _name: &[u8], _mode: u32, _rdev: u64) -> KResult<Arc<dyn Inode>> { Err(ENOENT) }
     fn lookup(&self, name: &[u8]) -> KResult<Arc<dyn Inode>> {
         let me = self.me();
         let s = core::str::from_utf8(name).map_err(|_| ENOENT)?;
@@ -117,15 +153,22 @@ impl Inode for ProcDir {
                 Ok(match s {
                     "stat" => ProcFile::new(0o444, Box::new(move || pid_stat(pid))),
                     "status" => ProcFile::new(0o444, Box::new(move || pid_status(pid))),
-                    "statm" => ProcFile::new(0o444, Box::new(|| Ok(b"0 0 0 0 0 0 0\n".to_vec()))),
+                    "statm" => ProcFile::new(0o444, Box::new(move || {
+                        let t = proc_task(pid).ok_or(ESRCH)?;
+                        let (vs, rss) = t.mm().mem_stats();
+                        let rss = rss.max(1);
+                        let vs = vs.max(rss);
+                        Ok(format!("{} {} 0 0 0 0 0\n", vs, rss).into_bytes())
+                    })),
                     "cmdline" => ProcFile::new(0o444, Box::new(move || { let t = proc_task(pid).ok_or(ESRCH)?; let mm = t.mm(); let (a, b) = mm.inner.lock().arg; Ok(mm.read_bytes(a, (b - a) as usize)) })),
                     "environ" => ProcFile::new(0o400, Box::new(move || { let t = proc_task(pid).ok_or(ESRCH)?; let mm = t.mm(); let (a, b) = mm.inner.lock().env; Ok(mm.read_bytes(a, (b - a) as usize)) })),
-                    "comm" => ProcFile::new(0o644, Box::new(move || { let t = proc_task(pid).ok_or(ESRCH)?; let c = *t.comm.lock(); let n = c.iter().position(|&b| b == 0).unwrap_or(16); let mut v = c[..n].to_vec(); v.push(b'\n'); Ok(v) })),
+                    "comm" => Arc::new(ProcComm { ino: alloc_ino(), pid }),
                     "exe" => link(Box::new(move || { let t = proc_task(pid).ok_or(ESRCH)?; let p = t.mm().inner.lock().exe_path.clone(); Ok(p) })),
                     "cwd" => link(Box::new(move || { let t = proc_task(pid).ok_or(ESRCH)?; Ok(t.cwd().1) })),
                     "root" => link(Box::new(|| Ok(b"/".to_vec()))),
                     "fd" => dir(DirKind::Fd(pid), me),
-                    "task" => dir(DirKind::Sys(&[]), me),
+                    "fdinfo" => dir(DirKind::FdInfo(pid), me),
+                    "task" => dir(DirKind::Task(pid), me),
                     "maps" => ProcFile::new(0o444, Box::new(move || maps(pid))),
                     "mounts" => ProcFile::new(0o444, Box::new(|| Ok(super::mounts_text()))),
                     "cgroup" => ProcFile::new(0o444, Box::new(|| Ok(b"0::/\n".to_vec()))),
@@ -139,6 +182,26 @@ impl Inode for ProcDir {
                 let t = proc_task(*pid).ok_or(ENOENT)?;
                 let file = t.files().lock().get(fd).map_err(|_| ENOENT)?;
                 Ok(Arc::new(FdLink { ino: alloc_ino(), file }))
+            }
+            DirKind::FdInfo(pid) => {
+                let fd: i32 = s.parse().map_err(|_| ENOENT)?;
+                let pid = *pid;
+                let t = proc_task(pid).ok_or(ENOENT)?;
+                t.files().lock().get(fd).map_err(|_| ENOENT)?;
+                Ok(ProcFile::new(0o400, Box::new(move || {
+                    let t = proc_task(pid).ok_or(ENOENT)?;
+                    let f = t.files().lock().get(fd).map_err(|_| ENOENT)?;
+                    let pos = *f.pos.lock();
+                    let fl = f.flags() | 0o100000;
+                    let ino = f.inode.stat().ino;
+                    Ok(format!("pos:\t{}\nflags:\t0{:o}\nmnt_id:\t0\nino:\t{}\n", pos, fl, ino).into_bytes())
+                })))
+            }
+            DirKind::Task(pid) => {
+                let tid: i32 = s.parse().map_err(|_| ENOENT)?;
+                let t = task::find_task(tid).ok_or(ENOENT)?;
+                if t.proc.pid != *pid { return Err(ENOENT) }
+                Ok(dir(DirKind::Pid(tid), me))
             }
             DirKind::Sys(list) => {
                 if !list.iter().any(|x| x.as_bytes() == name) { return Err(ENOENT) }
@@ -244,9 +307,18 @@ fn pid_status(pid: i32) -> KResult<Vec<u8>> {
     let st = match &t { Some(t) => match state_char(t) { 'R' => "R (running)", 'S' => "S (sleeping)", 'T' => "T (stopped)", _ => "Z (zombie)" }, None => "Z (zombie)" };
     let c = p.creds();
     let (mask, pend) = t.as_ref().map(|t| { let s = t.sig.lock(); (s.mask, s.pending) }).unwrap_or((0, 0));
-    Ok(format!("Name:\t{}\nUmask:\t0022\nState:\t{}\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t0\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t\nThreads:\t{}\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t0000000000000000\nSigCgt:\t0000000000000000\nCapInh:\t0000000000000000\nCapPrm:\t000001ffffffffff\nCapEff:\t000001ffffffffff\nCapBnd:\t000001ffffffffff\nCpus_allowed:\t1\nCpus_allowed_list:\t0\nvoluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n",
-        comm, st, pid, pid, p.ppid(), c.uid, c.euid, c.suid, c.euid, c.gid, c.egid, c.sgid, c.egid, p.inner.lock().threads.len().max(1), pend,
-        p.shared_pending.load(core::sync::atomic::Ordering::Relaxed), mask).into_bytes())
+    let (vsize_kb, rss_kb) = t.as_ref().map(|t| { let (v, r) = t.mm().mem_stats(); (v * 4, r * 4) }).unwrap_or((0, 0));
+    let (mut sig_ign, mut sig_cgt) = (0u64, 0u64);
+    {
+        let acts = p.sigactions.lock();
+        for i in 0..64 {
+            if acts[i].handler == crate::task::signal::SIG_IGN { sig_ign |= 1u64 << i; }
+            else if acts[i].handler > 1 { sig_cgt |= 1u64 << i; }
+        }
+    }
+    Ok(format!("Name:\t{}\nUmask:\t0022\nState:\t{}\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t0\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t\nVmSize:\t{:8} kB\nVmRSS:\t{:8} kB\nThreads:\t{}\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t0000000000000000\nCapPrm:\t000001ffffffffff\nCapEff:\t000001ffffffffff\nCapBnd:\t000001ffffffffff\nCpus_allowed:\t1\nCpus_allowed_list:\t0\nvoluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n",
+        comm, st, pid, pid, p.ppid(), c.uid, c.euid, c.suid, c.euid, c.gid, c.egid, c.sgid, c.egid, vsize_kb, rss_kb, p.inner.lock().threads.len().max(1), pend,
+        p.shared_pending.load(core::sync::atomic::Ordering::Relaxed), mask, sig_ign, sig_cgt).into_bytes())
 }
 
 fn maps(pid: i32) -> KResult<Vec<u8>> {

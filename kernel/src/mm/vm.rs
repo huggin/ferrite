@@ -362,6 +362,32 @@ impl Mm {
         Ok(())
     }
 
+    /// Return `(vsize_pages, rss_pages)` for `/proc/pid/status`, `statm`, and `getrusage`.
+    pub fn mem_stats(&self) -> (usize, usize) {
+        let inner = self.inner.lock();
+        let vsize: usize = inner.vmas.values().map(|v| ((v.end - v.start) / 4096) as usize).sum();
+        let mut rss = 0usize;
+        let l4 = table(self.pml4);
+        for i4 in 0..256 {
+            if l4[i4] & P == 0 { continue }
+            let l3 = table(l4[i4] & ADDR_MASK);
+            for i3 in 0..512 {
+                if l3[i3] & P == 0 { continue }
+                let l2 = table(l3[i3] & ADDR_MASK);
+                for i2 in 0..512 {
+                    let e2 = l2[i2];
+                    if e2 & P == 0 { continue }
+                    if e2 & PS != 0 { rss += 512; continue }
+                    let l1 = table(e2 & ADDR_MASK);
+                    for i1 in 0..512 {
+                        if l1[i1] & P != 0 { rss += 1; }
+                    }
+                }
+            }
+        }
+        (vsize, rss)
+    }
+
     /// Read bytes from this address space (for /proc/pid/cmdline etc).
     pub fn read_bytes(&self, mut addr: u64, len: usize) -> Vec<u8> {
         let mut out = Vec::new();

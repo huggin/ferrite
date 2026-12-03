@@ -225,6 +225,7 @@ pub fn exit_thread(status: i32) -> ! {
 pub static KERNEL_MM: crate::sync::Once<Arc<Mm>> = crate::sync::Once::new();
 
 fn exit_process(proc: &Arc<Process>, status: i32) {
+    crate::fs::locks::release_all_posix(proc.pid);
     let status = proc.inner.lock().group_exiting.unwrap_or(status);
     // reparent children to init
     let init = find_proc(1);

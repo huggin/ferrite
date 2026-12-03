@@ -4,6 +4,7 @@ pub mod cpio;
 pub mod dev;
 pub mod pipe;
 pub mod proc;
+pub mod locks;
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
@@ -205,6 +206,8 @@ pub struct File {
 }
 
 impl File {
+    #[inline] pub fn inode_key(&self) -> usize { Arc::as_ptr(&self.inode) as *const u8 as usize }
+    #[inline] pub fn file_id(&self) -> usize { self as *const File as usize }
     pub fn new(inode: Arc<dyn Inode>, flags: u32, path: impl Into<SmallPath>) -> KResult<Arc<File>> {
         inode.on_open(flags)?;
         let kind = inode.kind();
@@ -239,7 +242,10 @@ impl File {
     }
 }
 impl Drop for File {
-    fn drop(&mut self) { self.inode.on_close(self.flags()); }
+    fn drop(&mut self) {
+        locks::release_file(self.file_id(), self.inode_key());
+        self.inode.on_close(self.flags());
+    }
 }
 
 #[derive(Clone)]

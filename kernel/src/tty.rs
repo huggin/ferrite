@@ -56,6 +56,7 @@ pub fn init() {
     crate::irq::route(4);
 }
 pub fn console() -> Arc<dyn Inode> { CONSOLE.get().clone() }
+pub fn console_wq() -> &'static WaitQueue { &CONSOLE.get().wq }
 pub fn open_ctty() -> KResult<Arc<dyn Inode>> {
     let cur = task::current();
     if cur.proc.inner.lock().ctty { Ok(console()) } else { Err(ENXIO) }
@@ -214,7 +215,26 @@ impl Inode for Tty {
             TIOCGWINSZ => { let w = self.ld.lock().winsize; uaccess::write(arg, &w)?; Ok(0) }
             TIOCSWINSZ => { let w: [u16; 4] = uaccess::read(arg)?; self.ld.lock().winsize = w; Ok(0) }
             TIOCGPGRP => { uaccess::write(arg, &self.fg_pgrp.load(Ordering::Relaxed))?; Ok(0) }
-            TIOCSPGRP => { let pg: i32 = uaccess::read(arg)?; self.fg_pgrp.store(pg, Ordering::Relaxed); Ok(0) }
+            TIOCSPGRP => {
+                let pg: i32 = uaccess::read(arg)?;
+                if pg <= 0 { return Err(EINVAL) }
+                let cur = task::current();
+                let cur_pg = cur.proc.pgid();
+                let cur_sid = cur.proc.sid();
+                let fg = self.fg_pgrp.load(Ordering::Relaxed);
+                if cur.proc.inner.lock().ctty && self.sid.load(Ordering::Relaxed) == cur_sid && fg > 0 && cur_pg != fg {
+                    let ignored = cur.proc.sigactions.lock()[(signal::SIGTTOU - 1) as usize].handler == signal::SIG_IGN;
+                    let blocked = cur.sig.lock().mask & signal::bit(signal::SIGTTOU) != 0;
+                    if !ignored && !blocked {
+                        let _ = signal::kill(-cur_pg, signal::SIGTTOU);
+                        return Err(ERESTARTSYS);
+                    }
+                }
+                let exists = task::process::all_procs().iter().any(|p| p.pgid() == pg && p.sid() == cur_sid);
+                if !exists { return Err(ESRCH) }
+                self.fg_pgrp.store(pg, Ordering::Relaxed);
+                Ok(0)
+            }
             TIOCGSID => { uaccess::write(arg, &self.sid.load(Ordering::Relaxed))?; Ok(0) }
             TIOCSCTTY => {
                 let cur = task::current();
