@@ -9,7 +9,7 @@ if [ "$K" = linux ]; then
 else
   KERNEL=${FERRITE:-target/x86_64-unknown-none/debug/ferrite}; APPEND="$*"
 fi
-exec timeout -s KILL $TIMEOUT qemu-system-x86_64 -machine q35 -enable-kvm -cpu host,+invtsc -smp 1 -m 1G \
+exec timeout -s KILL $TIMEOUT qemu-system-x86_64 -machine q35 -enable-kvm -cpu host,+invtsc -smp 1 -m ${MEM:-1G} \
   -display none -monitor none -serial stdio -no-reboot \
   -device isa-debug-exit,iobase=0xf4,iosize=4 \
   -kernel "$KERNEL" -initrd "$RD" -append "$APPEND"
