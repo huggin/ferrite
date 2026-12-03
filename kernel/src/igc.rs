@@ -790,17 +790,31 @@ mod selftest {
         // 4. speed: keep up to 256 frames in flight for 300 ms
         for (name, len, gso) in [("64 B frames", 60usize, None), ("1514 B frames", 1514, None), ("TSO 64 KiB", TSO_FRAME, Some(mss as u16))] {
             let f = if gso.is_some() { ip_frame(mac, 6, len - 54, &mut rng) } else { let mut f = Vec::new(); eth(mac, 0x88b5, &mut f); f.resize(len, 0x5a); f };
-            let (mut sent, mut got, mut bytes) = (0u64, 0u64, 0u64);
+            let (mut sent, mut got, mut bytes, mut pkts) = (0u64, 0u64, 0u64, 0u64);
+            let (mut txc, mut rxc) = (0u64, 0u64);
+            let tsc = crate::arch::cpu::rdtsc;
             let t0 = crate::time::now();
-            let tsc0 = crate::arch::cpu::rdtsc();
             while crate::time::now() - t0 < 300_000_000 {
-                while sent - got < 256 && d.can_send() && d.send(f.len(), gso, &mut |b| b.copy_from_slice(&f)) { sent += if gso.is_some() { (len - 54).div_ceil(mss) as u64 } else { 1 } }
-                while d.recv(&mut |b| bytes += b.len() as u64) { got += 1 }
+                // cycles inside the driver only: a frame's copy-in (memcpy) counts toward send
+                while sent - got < 256 {
+                    let c = tsc();
+                    if !(d.can_send() && d.send(f.len(), gso, &mut |b| b.copy_from_slice(&f))) { break }
+                    txc += tsc() - c;
+                    pkts += 1;
+                    sent += if gso.is_some() { (len - 54).div_ceil(mss) as u64 } else { 1 };
+                }
+                loop {
+                    let c = tsc();
+                    if !d.recv(&mut |b| bytes += b.len() as u64) { break }
+                    rxc += tsc() - c;
+                    got += 1;
+                }
             }
             let ns = crate::time::now() - t0;
-            let cyc = crate::arch::cpu::rdtsc() - tsc0;
-            crate::println!("igc selftest [{}]: {}: {} frames/s, {:.2} Gbit/s received, {} TSC cycles per received frame",
-                mode, name, got * 1_000_000_000 / ns, (bytes * 8) as f64 / ns as f64, cyc / got.max(1));
+            let khz = crate::time::tsc_khz();
+            crate::println!("igc selftest [{}]: {}: {} frames/s, {:.2} Gbit/s; driver CPU: send {} ns per call, receive {} ns per frame",
+                mode, name, got * 1_000_000_000 / ns, (bytes * 8) as f64 / ns as f64,
+                txc * 1_000_000 / khz / pkts.max(1), rxc * 1_000_000 / khz / got.max(1));
             drain(d);
         }
         let _ = vec![0u8; 0];
