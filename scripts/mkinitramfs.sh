@@ -23,6 +23,23 @@ if [ -n "$FULL" ]; then
     while read -r l; do [ -e "$ROOT/usr/lib/$(basename "$l")" ] || cp -L "$l" "$ROOT"/usr/lib/; done
   for t in user/py/*.py; do cp "$t" "$ROOT"/tests/py_$(basename "$t" .py); chmod +x "$ROOT"/tests/py_$(basename "$t" .py); done
 fi
+# BINS="zsh curl ...": host binaries with their shared-library closure
+add_libs() { ldd "$1" 2>/dev/null | awk '/=> \//{print $3}' | while read -r l; do [ -e "$ROOT/usr/lib/$(basename "$l")" ] || cp -L "$l" "$ROOT"/usr/lib/; done; }
+for b in $BINS; do
+  p=$(command -v "$b"); cp -L "$p" "$ROOT"/usr/bin/; add_libs "$p"
+  case $b in
+    zsh) V=$(ls /usr/lib/zsh); mkdir -p "$ROOT"/usr/lib/zsh; cp -a /usr/lib/zsh/$V "$ROOT"/usr/lib/zsh/
+         for so in /usr/lib/zsh/$V/zsh/*.so /usr/lib/zsh/$V/zsh/*/*.so; do add_libs "$so"; done
+         mkdir -p "$ROOT"/usr/share/terminfo/l "$ROOT"/usr/share/terminfo/v "$ROOT"/usr/share/terminfo/x
+         cp /usr/share/terminfo/l/linux "$ROOT"/usr/share/terminfo/l/; cp /usr/share/terminfo/v/vt100 "$ROOT"/usr/share/terminfo/v/
+         cp /usr/share/terminfo/x/xterm-256color "$ROOT"/usr/share/terminfo/x/ ;;
+    curl) mkdir -p "$ROOT"/etc/ssl/certs; cp -L /etc/ssl/certs/ca-certificates.crt "$ROOT"/etc/ssl/certs/
+          printf 'nameserver 10.0.2.3\n' > "$ROOT"/etc/resolv.conf
+          printf '127.0.0.1 localhost\n::1 localhost\n' > "$ROOT"/etc/hosts
+          printf 'hosts: files dns\n' > "$ROOT"/etc/nsswitch.conf
+          for l in /usr/lib/libnss_dns.so.2 /usr/lib/libnss_files.so.2 /usr/lib/libresolv.so.2; do [ -e "$l" ] && cp -L "$l" "$ROOT"/usr/lib/; done ;;
+  esac
+done
 echo "root:x:0:0:root:/root:/bin/sh" > "$ROOT"/etc/passwd
 echo "root:x:0:" > "$ROOT"/etc/group
 if [ -n "$INIT" ]; then cp "$INIT" "$ROOT"/init; chmod +x "$ROOT"/init; fi
