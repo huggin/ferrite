@@ -1,0 +1,1336 @@
+1360133 execve("./t2", ["./t2"], 0x7ffd4b8de508 /* 93 vars */) = 0
+1360133 newfstatat(AT_FDCWD, "/etc/ld.so.cache", {st_mode=S_IFREG|0644, st_size=234171, ...}, 0) = 0
+1360133 openat(AT_FDCWD, "/etc/ld.so.cache", O_RDONLY|O_CLOEXEC) = 3
+1360133 fstat(3, {st_mode=S_IFREG|0644, st_size=234171, ...}) = 0
+1360133 mmap(NULL, 234171, PROT_READ, MAP_PRIVATE, 3, 0) = 0x7f6e6a937000
+1360133 close(3)                        = 0
+1360133 brk(NULL)                       = 0x560be4c24000
+1360133 mmap(NULL, 8192, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = 0x7f6e6a935000
+1360133 openat(AT_FDCWD, "/tmp/scratch/cu/shim.so", O_RDONLY|O_CLOEXEC) = 3
+1360133 read(3, "\177ELF\2\1\1\0\0\0\0\0\0\0\0\0\3\0>\0\1\0\0\0\0\0\0\0\0\0\0\0"..., 1024) = 1024
+1360133 fstat(3, {st_mode=S_IFREG|0755, st_size=15704, ...}) = 0
+1360133 mmap(NULL, 16456, PROT_READ, MAP_PRIVATE|MAP_DENYWRITE, 3, 0) = 0x7f6e6a930000
+1360133 mmap(0x7f6e6a931000, 4096, PROT_READ|PROT_EXEC, MAP_PRIVATE|MAP_FIXED|MAP_DENYWRITE, 3, 0x1000) = 0x7f6e6a931000
+1360133 mmap(0x7f6e6a932000, 4096, PROT_READ, MAP_PRIVATE|MAP_FIXED|MAP_DENYWRITE, 3, 0x2000) = 0x7f6e6a932000
+1360133 mmap(0x7f6e6a933000, 8192, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_FIXED|MAP_DENYWRITE, 3, 0x2000) = 0x7f6e6a933000
+1360133 close(3)                        = 0
+1360133 access("/etc/ld.so.preload", R_OK) = -1 ENOENT (No such file or directory)
+1360133 newfstatat(AT_FDCWD, "/etc/ld.so.cache", {st_mode=S_IFREG|0644, st_size=234171, ...}, 0) = 0
+1360133 openat(AT_FDCWD, "/usr/lib/libstdc++.so.6", O_RDONLY|O_CLOEXEC) = 3
+1360133 read(3, "\177ELF\2\1\1\3\0\0\0\0\0\0\0\0\3\0>\0\1\0\0\0\0\0\0\0\0\0\0\0"..., 1024) = 1024
+1360133 fstat(3, {st_mode=S_IFREG|0755, st_size=2939928, ...}) = 0
+1360133 mmap(NULL, 2958016, PROT_READ, MAP_PRIVATE|MAP_DENYWRITE, 3, 0) = 0x7f6e6a600000
+1360133 mmap(0x7f6e6a69a000, 1585152, PROT_READ|PROT_EXEC, MAP_PRIVATE|MAP_FIXED|MAP_DENYWRITE, 3, 0x9a000) = 0x7f6e6a69a000
+1360133 mmap(0x7f6e6a81d000, 655360, PROT_READ, MAP_PRIVATE|MAP_FIXED|MAP_DENYWRITE, 3, 0x21d000) = 0x7f6e6a81d000
+1360133 mmap(0x7f6e6a8bd000, 73728, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_FIXED|MAP_DENYWRITE, 3, 0x2bc000) = 0x7f6e6a8bd000
+1360133 mmap(0x7f6e6a8cf000, 12992, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_FIXED|MAP_ANONYMOUS, -1, 0) = 0x7f6e6a8cf000
+1360133 close(3)                        = 0
+1360133 newfstatat(AT_FDCWD, "/etc/ld.so.cache", {st_mode=S_IFREG|0644, st_size=234171, ...}, 0) = 0
+1360133 openat(AT_FDCWD, "/usr/lib/libm.so.6", O_RDONLY|O_CLOEXEC) = 3
+1360133 read(3, "\177ELF\2\1\1\3\0\0\0\0\0\0\0\0\3\0>\0\1\0\0\0\0\0\0\0\0\0\0\0"..., 1024) = 1024
+1360133 fstat(3, {st_mode=S_IFREG|0755, st_size=1268336, ...}) = 0
+1360133 mmap(NULL, 1270088, PROT_READ, MAP_PRIVATE|MAP_DENYWRITE, 3, 0) = 0x7f6e6a4c9000
+1360133 mmap(0x7f6e6a4d9000, 638976, PROT_READ|PROT_EXEC, MAP_PRIVATE|MAP_FIXED|MAP_DENYWRITE, 3, 0x10000) = 0x7f6e6a4d9000
+1360133 mmap(0x7f6e6a575000, 561152, PROT_READ, MAP_PRIVATE|MAP_FIXED|MAP_DENYWRITE, 3, 0xac000) = 0x7f6e6a575000
+1360133 mmap(0x7f6e6a5fe000, 8192, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_FIXED|MAP_DENYWRITE, 3, 0x134000) = 0x7f6e6a5fe000
+1360133 close(3)                        = 0
+1360133 newfstatat(AT_FDCWD, "/etc/ld.so.cache", {st_mode=S_IFREG|0644, st_size=234171, ...}, 0) = 0
+1360133 openat(AT_FDCWD, "/usr/lib/libgcc_s.so.1", O_RDONLY|O_CLOEXEC) = 3
+1360133 read(3, "\177ELF\2\1\1\0\0\0\0\0\0\0\0\0\3\0>\0\1\0\0\0\0\0\0\0\0\0\0\0"..., 1024) = 1024
+1360133 fstat(3, {st_mode=S_IFREG|0644, st_size=182512, ...}) = 0
+1360133 mmap(NULL, 180712, PROT_READ, MAP_PRIVATE|MAP_DENYWRITE, 3, 0) = 0x7f6e6a903000
+1360133 mmap(0x7f6e6a907000, 143360, PROT_READ|PROT_EXEC, MAP_PRIVATE|MAP_FIXED|MAP_DENYWRITE, 3, 0x4000) = 0x7f6e6a907000
+1360133 mmap(0x7f6e6a92a000, 16384, PROT_READ, MAP_PRIVATE|MAP_FIXED|MAP_DENYWRITE, 3, 0x27000) = 0x7f6e6a92a000
+1360133 mmap(0x7f6e6a92e000, 8192, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_FIXED|MAP_DENYWRITE, 3, 0x2b000) = 0x7f6e6a92e000
+1360133 close(3)                        = 0
+1360133 newfstatat(AT_FDCWD, "/etc/ld.so.cache", {st_mode=S_IFREG|0644, st_size=234171, ...}, 0) = 0
+1360133 openat(AT_FDCWD, "/usr/lib/libc.so.6", O_RDONLY|O_CLOEXEC) = 3
+1360133 read(3, "\177ELF\2\1\1\3\0\0\0\0\0\0\0\0\3\0>\0\1\0\0\0\300y\2\0\0\0\0\0"..., 1024) = 1024
+1360133 fstat(3, {st_mode=S_IFREG|0755, st_size=2215072, ...}) = 0
+1360133 mmap(NULL, 2239312, PROT_READ, MAP_PRIVATE|MAP_DENYWRITE, 3, 0) = 0x7f6e6a200000
+1360133 mmap(0x7f6e6a224000, 1552384, PROT_READ|PROT_EXEC, MAP_PRIVATE|MAP_FIXED|MAP_DENYWRITE, 3, 0x24000) = 0x7f6e6a224000
+1360133 mmap(0x7f6e6a39f000, 483328, PROT_READ, MAP_PRIVATE|MAP_FIXED|MAP_DENYWRITE, 3, 0x19f000) = 0x7f6e6a39f000
+1360133 mmap(0x7f6e6a415000, 24576, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_FIXED|MAP_DENYWRITE, 3, 0x214000) = 0x7f6e6a415000
+1360133 mmap(0x7f6e6a41b000, 31568, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_FIXED|MAP_ANONYMOUS, -1, 0) = 0x7f6e6a41b000
+1360133 close(3)                        = 0
+1360133 mmap(NULL, 8192, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = 0x7f6e6a901000
+1360133 mmap(NULL, 20480, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = 0x7f6e6a8fc000
+1360133 arch_prctl(ARCH_SET_FS, 0x7f6e6a8fe000) = 0
+1360133 set_tid_address(0x7f6e6a8fe628) = 1360133
+1360133 set_robust_list(0x7f6e6a8fe2e0, 24) = 0
+1360133 rseq({cpu_id_start=0, cpu_id=RSEQ_CPU_ID_UNINITIALIZED, rseq_cs=NULL, flags=0, node_id=0, mm_cid=0, slice_ctrl={request=0, granted=0, __reserved=0}, __reserved=0}, 33, 0, 0x53053053) = 0
+1360133 getrandom("\xf9\x1d\x1e\xfe\x40\x71\x63\x99\x21\xfb\xad\xbd\x42\x45\x42\xa0", 16, GRND_NONBLOCK) = 16
+1360133 mprotect(0x7f6e6a415000, 16384, PROT_READ) = 0
+1360133 mprotect(0x7f6e6a92e000, 4096, PROT_READ) = 0
+1360133 mprotect(0x7f6e6a5fe000, 4096, PROT_READ) = 0
+1360133 mmap(NULL, 8192, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = 0x7f6e6a8fa000
+1360133 mprotect(0x7f6e6a8bd000, 69632, PROT_READ) = 0
+1360133 mprotect(0x7f6e6a933000, 4096, PROT_READ) = 0
+1360133 mprotect(0x560bce9b6000, 20480, PROT_READ) = 0
+1360133 mprotect(0x7f6e6a9b6000, 8192, PROT_READ) = 0
+1360133 prlimit64(0, RLIMIT_STACK, NULL, {rlim_cur=8192*1024, rlim_max=RLIM64_INFINITY}) = 0
+1360133 getrandom("\x0f\xbf\xfc\xa6\xf2\xc4\x90\x6b", 8, GRND_NONBLOCK) = 8
+1360133 futex(0x7f6e6a8cf6bc, FUTEX_WAKE_PRIVATE, 2147483647) = 0
+1360133 brk(NULL)                       = 0x560be4c24000
+1360133 brk(0x560be4c57000)             = 0x560be4c57000
+1360133 futex(0x560bce9bc524, FUTEX_WAKE_PRIVATE, 2147483647) = 0
+1360133 mmap(NULL, 67112960, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = 0x7f6e661ff000
+1360133 newfstatat(AT_FDCWD, "/etc/ld.so.cache", {st_mode=S_IFREG|0644, st_size=234171, ...}, 0) = 0
+1360133 openat(AT_FDCWD, "/usr/lib/libcuda.so.1", O_RDONLY|O_CLOEXEC) = 3
+1360133 read(3, "\177ELF\2\1\1\0\0\0\0\0\0\0\0\0\3\0>\0\1\0\0\0\0\377\34\0\0\0\0\0"..., 1024) = 1024
+1360133 fstat(3, {st_mode=S_IFREG|0755, st_size=100993416, ...}) = 0
+1360133 mmap(NULL, 101475224, PROT_READ, MAP_PRIVATE|MAP_DENYWRITE, 3, 0) = 0x7f6e60000000
+1360133 mmap(0x7f6e601cf000, 24895488, PROT_READ|PROT_EXEC, MAP_PRIVATE|MAP_FIXED|MAP_DENYWRITE, 3, 0x1cf000) = 0x7f6e601cf000
+1360133 mmap(0x7f6e6198d000, 72531968, PROT_READ, MAP_PRIVATE|MAP_FIXED|MAP_DENYWRITE, 3, 0x198d000) = 0x7f6e6198d000
+1360133 mmap(0x7f6e65eb9000, 1675264, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_FIXED|MAP_DENYWRITE, 3, 0x5eb8000) = 0x7f6e65eb9000
+1360133 mmap(0x7f6e66052000, 476056, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_FIXED|MAP_ANONYMOUS, -1, 0) = 0x7f6e66052000
+1360133 close(3)                        = 0
+1360133 newfstatat(AT_FDCWD, "/etc/ld.so.cache", {st_mode=S_IFREG|0644, st_size=234171, ...}, 0) = 0
+1360133 openat(AT_FDCWD, "/usr/lib/libpthread.so.0", O_RDONLY|O_CLOEXEC) = 3
+1360133 read(3, "\177ELF\2\1\1\0\0\0\0\0\0\0\0\0\3\0>\0\1\0\0\0\0\0\0\0\0\0\0\0"..., 1024) = 1024
+1360133 fstat(3, {st_mode=S_IFREG|0755, st_size=14360, ...}) = 0
+1360133 mmap(NULL, 16400, PROT_READ, MAP_PRIVATE|MAP_DENYWRITE, 3, 0) = 0x7f6e6a8f5000
+1360133 mmap(0x7f6e6a8f6000, 4096, PROT_READ|PROT_EXEC, MAP_PRIVATE|MAP_FIXED|MAP_DENYWRITE, 3, 0x1000) = 0x7f6e6a8f6000
+1360133 mmap(0x7f6e6a8f7000, 4096, PROT_READ, MAP_PRIVATE|MAP_FIXED|MAP_DENYWRITE, 3, 0x2000) = 0x7f6e6a8f7000
+1360133 mmap(0x7f6e6a8f8000, 8192, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_FIXED|MAP_DENYWRITE, 3, 0x2000) = 0x7f6e6a8f8000
+1360133 close(3)                        = 0
+1360133 newfstatat(AT_FDCWD, "/etc/ld.so.cache", {st_mode=S_IFREG|0644, st_size=234171, ...}, 0) = 0
+1360133 openat(AT_FDCWD, "/usr/lib/libdl.so.2", O_RDONLY|O_CLOEXEC) = 3
+1360133 read(3, "\177ELF\2\1\1\0\0\0\0\0\0\0\0\0\3\0>\0\1\0\0\0\0\0\0\0\0\0\0\0"..., 1024) = 1024
+1360133 fstat(3, {st_mode=S_IFREG|0755, st_size=14352, ...}) = 0
+1360133 mmap(NULL, 16400, PROT_READ, MAP_PRIVATE|MAP_DENYWRITE, 3, 0) = 0x7f6e6a8f0000
+1360133 mmap(0x7f6e6a8f1000, 4096, PROT_READ|PROT_EXEC, MAP_PRIVATE|MAP_FIXED|MAP_DENYWRITE, 3, 0x1000) = 0x7f6e6a8f1000
+1360133 mmap(0x7f6e6a8f2000, 4096, PROT_READ, MAP_PRIVATE|MAP_FIXED|MAP_DENYWRITE, 3, 0x2000) = 0x7f6e6a8f2000
+1360133 mmap(0x7f6e6a8f3000, 8192, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_FIXED|MAP_DENYWRITE, 3, 0x2000) = 0x7f6e6a8f3000
+1360133 close(3)                        = 0
+1360133 newfstatat(AT_FDCWD, "/etc/ld.so.cache", {st_mode=S_IFREG|0644, st_size=234171, ...}, 0) = 0
+1360133 openat(AT_FDCWD, "/usr/lib/librt.so.1", O_RDONLY|O_CLOEXEC) = 3
+1360133 read(3, "\177ELF\2\1\1\0\0\0\0\0\0\0\0\0\3\0>\0\1\0\0\0\0\0\0\0\0\0\0\0"..., 1024) = 1024
+1360133 fstat(3, {st_mode=S_IFREG|0755, st_size=14424, ...}) = 0
+1360133 mmap(NULL, 16400, PROT_READ, MAP_PRIVATE|MAP_DENYWRITE, 3, 0) = 0x7f6e6a8eb000
+1360133 mmap(0x7f6e6a8ec000, 4096, PROT_READ|PROT_EXEC, MAP_PRIVATE|MAP_FIXED|MAP_DENYWRITE, 3, 0x1000) = 0x7f6e6a8ec000
+1360133 mmap(0x7f6e6a8ed000, 4096, PROT_READ, MAP_PRIVATE|MAP_FIXED|MAP_DENYWRITE, 3, 0x2000) = 0x7f6e6a8ed000
+1360133 mmap(0x7f6e6a8ee000, 8192, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_FIXED|MAP_DENYWRITE, 3, 0x2000) = 0x7f6e6a8ee000
+1360133 close(3)                        = 0
+1360133 mprotect(0x7f6e6a8ee000, 4096, PROT_READ) = 0
+1360133 mprotect(0x7f6e6a8f3000, 4096, PROT_READ) = 0
+1360133 mprotect(0x7f6e6a8f8000, 4096, PROT_READ) = 0
+1360133 mprotect(0x7f6e65eb9000, 1650688, PROT_READ) = 0
+1360133 sched_get_priority_max(SCHED_RR) = 99
+1360133 sched_get_priority_min(SCHED_RR) = 1
+1360133 getpid()                        = 1360133
+1360133 openat(AT_FDCWD, "/sys/devices/system/cpu/online", O_RDONLY|O_CLOEXEC) = 3
+1360133 read(3, "0-23\n", 1024)         = 5
+1360133 close(3)                        = 0
+1360133 openat(AT_FDCWD, "/sys/devices/system/cpu/online", O_RDONLY|O_CLOEXEC) = 3
+1360133 read(3, "0-23\n", 1024)         = 5
+1360133 close(3)                        = 0
+1360133 mmap(NULL, 135168, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = 0x7f6e6a4a8000
+1360133 sched_getaffinity(1360133, 8, [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23]) = 8
+1360133 munmap(0x7f6e6a4a8000, 135168)  = 0
+1360133 openat(AT_FDCWD, "/proc/sys/vm/mmap_min_addr", O_RDONLY) = 3
+1360133 fstat(3, {st_mode=S_IFREG|0644, st_size=0, ...}) = 0
+1360133 read(3, "65536\n", 1024)        = 6
+1360133 lseek(3, 0, SEEK_CUR)           = 6
+1360133 lseek(3, 5, SEEK_SET)           = 5
+1360133 close(3)                        = 0
+1360133 openat(AT_FDCWD, "/proc/cpuinfo", O_RDONLY) = 3
+1360133 fstat(3, {st_mode=S_IFREG|0444, st_size=0, ...}) = 0
+1360133 read(3, "processor\t: 0\nvendor_id\t: Genuin"..., 1024) = 1024
+1360133 read(3, "etect user_shstk avx_vnni dtherm"..., 1024) = 1024
+1360133 lseek(3, 0, SEEK_CUR)           = 2048
+1360133 lseek(3, 1729, SEEK_SET)        = 1729
+1360133 close(3)                        = 0
+1360133 openat(AT_FDCWD, "/proc/self/maps", O_RDONLY) = 3
+1360133 fstat(3, {st_mode=S_IFREG|0444, st_size=0, ...}) = 0
+1360133 read(3, "560bce8f9000-560bce902000 r--p 0"..., 1024) = 1024
+1360133 read(3, "ib/libcuda.so.620.73.04\n7f6e65eb"..., 1024) = 1024
+1360133 read(3, "e6a575000-7f6e6a5fe000 r--p 000a"..., 1024) = 1024
+1360133 read(3, "8ed000-7f6e6a8ee000 r--p 0000200"..., 1024) = 1024
+1360133 read(3, "ad.so.0\n7f6e6a8f8000-7f6e6a8f900"..., 1024) = 1024
+1360133 read(3, "00 00:1f 80200607               "..., 1024) = 1024
+1360133 read(3, "ux-x86-64.so.2\n7f6e6a9b6000-7f6e"..., 1024) = 435
+1360133 close(3)                        = 0
+1360133 openat(AT_FDCWD, "/sys/devices/system/cpu/online", O_RDONLY|O_CLOEXEC) = 3
+1360133 read(3, "0-23\n", 1024)         = 5
+1360133 close(3)                        = 0
+1360133 getpid()                        = 1360133
+1360133 getpid()                        = 1360133
+1360133 eventfd2(0, EFD_CLOEXEC|EFD_NONBLOCK) = 3
+1360133 fcntl(3, F_SETFL, O_RDONLY|O_NONBLOCK) = 0
+1360133 rt_sigaction(SIGRT_1, {sa_handler=0x7f6e6a295620, sa_mask=[], sa_flags=SA_RESTORER|SA_ONSTACK|SA_RESTART|SA_SIGINFO, sa_restorer=0x7f6e6a23e6f0}, NULL, 8) = 0
+1360133 rt_sigprocmask(SIG_UNBLOCK, [RTMIN RT_1], NULL, 8) = 0
+1360133 mmap(NULL, 8392704, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_STACK, -1, 0) = 0x7f6e5f7ff000
+1360133 madvise(0x7f6e5f7ff000, 4096, MADV_GUARD_INSTALL) = 0
+1360133 rt_sigprocmask(SIG_BLOCK, ~[], [], 8) = 0
+1360133 clone3({flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM|CLONE_SETTLS|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID, child_tid=0x7f6e5ffff628, parent_tid=0x7f6e5ffff2d0, exit_signal=0, stack=0x7f6e5f7ff000, stack_size=0x7fd940, tls=0x7f6e5ffff000} => {parent_tid=[1360134]}, 88) = 1360134
+1360133 rt_sigprocmask(SIG_SETMASK, [], NULL, 8) = 0
+1360133 pipe2( <unfinished ...>
+1360134 rseq({cpu_id_start=0, cpu_id=RSEQ_CPU_ID_UNINITIALIZED, rseq_cs=NULL, flags=0, node_id=0, mm_cid=0, slice_ctrl={request=0, granted=0, __reserved=0}, __reserved=0}, 33, 0, 0x53053053 <unfinished ...>
+1360133 <... pipe2 resumed>[4, 5], O_CLOEXEC) = 0
+1360134 <... rseq resumed>)             = 0
+1360133 pipe2( <unfinished ...>
+1360134 set_robust_list(0x7f6e5ffff2e0, 24 <unfinished ...>
+1360133 <... pipe2 resumed>[6, 7], O_CLOEXEC) = 0
+1360134 <... set_robust_list resumed>)  = 0
+1360133 futex(0x560be4c4ae20, FUTEX_WAIT_BITSET_PRIVATE|FUTEX_CLOCK_REALTIME, 0, NULL, FUTEX_BITSET_MATCH_ANY <unfinished ...>
+1360134 rt_sigprocmask(SIG_SETMASK, [], NULL, 8) = 0
+1360134 gettid()                        = 1360134
+1360134 futex(0x560be4c4ae20, FUTEX_WAKE_PRIVATE, 2147483647 <unfinished ...>
+1360133 <... futex resumed>)            = 0
+1360134 <... futex resumed>)            = 1
+1360133 futex(0x560be4c4add8, FUTEX_WAKE_PRIVATE, 1) = 0
+1360134 mmap(NULL, 134217728, PROT_NONE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0 <unfinished ...>
+1360133 openat(AT_FDCWD, "/proc/self/task/1360134/comm", O_WRONLY|O_CREAT|O_TRUNC, 0666 <unfinished ...>
+1360134 <... mmap resumed>)             = 0x7f6e57600000
+1360133 <... openat resumed>)           = 8
+1360134 munmap(0x7f6e57600000, 10485760 <unfinished ...>
+1360133 fstat(8, {st_mode=S_IFREG|0644, st_size=0, ...}) = 0
+1360134 <... munmap resumed>)           = 0
+1360133 write(8, "cuda00001400006", 15 <unfinished ...>
+1360134 munmap(0x7f6e5c000000, 56623104 <unfinished ...>
+1360133 <... write resumed>)            = 15
+1360133 close(8 <unfinished ...>
+1360134 <... munmap resumed>)           = 0
+1360133 <... close resumed>)            = 0
+1360134 mprotect(0x7f6e58000000, 135168, PROT_READ|PROT_WRITE <unfinished ...>
+1360133 write(3, "\1\0\0\0\0\0\0\0", 8) = 8
+1360134 <... mprotect resumed>)         = 0
+1360133 openat(AT_FDCWD, "/dev/shm/cuda_injection_path_shm", O_RDONLY|O_NOFOLLOW|O_CLOEXEC <unfinished ...>
+1360134 poll([{fd=3, events=POLLIN}], 1, -1 <unfinished ...>
+1360133 <... openat resumed>)           = -1 ENOENT (No such file or directory)
+1360134 <... poll resumed>)             = 1 ([{fd=3, revents=POLLIN}])
+1360134 read(3 <unfinished ...>
+1360133 openat(AT_FDCWD, "/home/user/.nv/nvidia-application-profile-globals-rc", O_RDONLY <unfinished ...>
+1360134 <... read resumed>, "\1\0\0\0\0\0\0\0", 8) = 8
+1360133 <... openat resumed>)           = -1 ENOENT (No such file or directory)
+1360134 poll([{fd=3, events=POLLIN}, {fd=4, events=POLLIN}], 2, -1 <unfinished ...>
+1360133 openat(AT_FDCWD, "/home/user/.nv/nvidia-application-profiles-rc", O_RDONLY) = -1 ENOENT (No such file or directory)
+1360133 openat(AT_FDCWD, "/home/user/.nv/nvidia-application-profiles-rc.d", O_RDONLY) = -1 ENOENT (No such file or directory)
+1360133 openat(AT_FDCWD, "/etc/nvidia/nvidia-application-profiles-rc", O_RDONLY) = -1 ENOENT (No such file or directory)
+1360133 openat(AT_FDCWD, "/etc/nvidia/nvidia-application-profiles-rc.d/", O_RDONLY) = -1 ENOENT (No such file or directory)
+1360133 openat(AT_FDCWD, "/usr/share/nvidia/nvidia-application-profiles-620.73.04-rc", O_RDONLY) = 8
+1360133 fstat(8, {st_mode=S_IFREG|0644, st_size=21675, ...}) = 0
+1360133 fstat(8, {st_mode=S_IFREG|0644, st_size=21675, ...}) = 0
+1360133 read(8, "# Application profiles for the N"..., 20480) = 20480
+1360133 read(8, "VidMem Reuse\" },\n        { \"patt"..., 4096) = 1195
+1360133 brk(0x560be4c7b000)             = 0x560be4c7b000
+1360133 brk(0x560be4c9c000)             = 0x560be4c9c000
+1360133 close(8)                        = 0
+1360133 openat(AT_FDCWD, "/usr/share/nvidia/nvidia-application-profiles-rc", O_RDONLY) = -1 ENOENT (No such file or directory)
+1360133 getpid()                        = 1360133
+1360133 readlink("/proc/1360133/exe", "/tmp/scratch/"..., 4095) = 48
+1360133 openat(AT_FDCWD, "/proc/self/cmdline", O_RDONLY) = 8
+1360133 fstat(8, {st_mode=S_IFREG|0444, st_size=0, ...}) = 0
+1360133 read(8, "./t2\0", 4096)         = 5
+1360133 read(8, "", 3072)               = 0
+1360133 close(8)                        = 0
+1360133 getpid()                        = 1360133
+1360133 geteuid()                       = 1000
+1360133 socket(AF_UNIX, SOCK_SEQPACKET|SOCK_CLOEXEC, 0) = 8
+1360133 setsockopt(8, SOL_SOCKET, SO_PASSCRED, [1], 4) = 0
+1360133 connect(8, {sa_family=AF_UNIX, sun_path="/run/nvidia-mps/control"}, 26) = -1 ENOENT (No such file or directory)
+1360133 close(8)                        = 0
+1360133 socket(AF_UNIX, SOCK_SEQPACKET|SOCK_CLOEXEC, 0) = 8
+1360133 setsockopt(8, SOL_SOCKET, SO_PASSCRED, [1], 4) = 0
+1360133 connect(8, {sa_family=AF_UNIX, sun_path="/tmp/nvidia-mps/control"}, 26) = -1 ENOENT (No such file or directory)
+1360133 close(8)                        = 0
+1360133 readlink("/proc", 0x7ffea00c8450, 1023) = -1 EINVAL (Invalid argument)
+1360133 readlink("/proc/self", "1360133", 1023) = 7
+1360133 readlink("/proc/1360133", 0x7ffea00c8450, 1023) = -1 EINVAL (Invalid argument)
+1360133 readlink("/proc/1360133/exe", "/tmp/scratch/"..., 1023) = 48
+1360133 readlink("/tmp", 0x7ffea00c8450, 1023) = -1 EINVAL (Invalid argument)
+1360133 readlink("/tmp", 0x7ffea00c8450, 1023) = -1 EINVAL (Invalid argument)
+1360133 readlink("/tmp/scratch", 0x7ffea00c8450, 1023) = -1 EINVAL (Invalid argument)
+1360133 readlink("/tmp/scratch", 0x7ffea00c8450, 1023) = -1 EINVAL (Invalid argument)
+1360133 readlink("/tmp/scratch", 0x7ffea00c8450, 1023) = -1 EINVAL (Invalid argument)
+1360133 readlink("/tmp/scratch/cu", 0x7ffea00c8450, 1023) = -1 EINVAL (Invalid argument)
+1360133 readlink("/tmp/scratch/cu/t2", 0x7ffea00c8450, 1023) = -1 EINVAL (Invalid argument)
+1360133 brk(0x560be4cca000)             = 0x560be4cca000
+1360133 access("/sys/module/nvidia/initstate", R_OK) = 0
+1360133 openat(AT_FDCWD, "/proc/driver/nvidia/params", O_RDONLY) = 8
+1360133 fstat(8, {st_mode=S_IFREG|0444, st_size=0, ...}) = 0
+1360133 read(8, "ResmanDebugLevel: 4294967295\nRmL"..., 1024) = 1024
+1360133 lseek(8, 0, SEEK_CUR)           = 1024
+1360133 lseek(8, 148, SEEK_SET)         = 148
+1360133 close(8)                        = 0
+1360133 stat("/dev/nvidiactl", {st_mode=S_IFCHR|0666, st_rdev=makedev(0xc3, 0xff), ...}) = 0
+1360133 stat("/dev/nvidiactl", {st_mode=S_IFCHR|0666, st_rdev=makedev(0xc3, 0xff), ...}) = 0
+1360133 unlink("/dev/char/195:255")     = -1 EACCES (Permission denied)
+1360133 symlink("../nvidiactl", "/dev/char/195:255") = -1 EEXIST (File exists)
+1360133 stat("/dev/char/195:255", {st_mode=S_IFCHR|0666, st_rdev=makedev(0xc3, 0xff), ...}) = 0
+1360133 openat(AT_FDCWD, "/dev/nvidiactl", O_RDWR) = 8
+1360133 fcntl(8, F_SETFD, FD_CLOEXEC)   = 0
+1360133 openat(AT_FDCWD, "/sys/devices/system/memory/block_size_bytes", O_RDONLY) = 9
+1360133 read(9, "80000000\n", 99)       = 9
+1360133 close(9)                        = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0xd6, 0x8), 0x7ffea00c8f40) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0xc8, 0x900), 0x7f6e660be060) = 0
+1360133 stat("/proc/driver/nvidia/gpus/0000:01:00.0/numa_status", 0x7ffea00c8eb0) = -1 ENOENT (No such file or directory)
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c9090) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c7fa0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x29, 0x10), 0x7ffea00c9080) = 0
+1360133 close(8)                        = 0
+1360133 access("/sys/module/nvidia/initstate", R_OK) = 0
+1360133 openat(AT_FDCWD, "/proc/driver/nvidia/params", O_RDONLY) = 8
+1360133 fstat(8, {st_mode=S_IFREG|0444, st_size=0, ...}) = 0
+1360133 read(8, "ResmanDebugLevel: 4294967295\nRmL"..., 1024) = 1024
+1360133 lseek(8, 0, SEEK_CUR)           = 1024
+1360133 lseek(8, 148, SEEK_SET)         = 148
+1360133 close(8)                        = 0
+1360133 stat("/dev/nvidiactl", {st_mode=S_IFCHR|0666, st_rdev=makedev(0xc3, 0xff), ...}) = 0
+1360133 stat("/dev/nvidiactl", {st_mode=S_IFCHR|0666, st_rdev=makedev(0xc3, 0xff), ...}) = 0
+1360133 unlink("/dev/char/195:255")     = -1 EACCES (Permission denied)
+1360133 symlink("../nvidiactl", "/dev/char/195:255") = -1 EEXIST (File exists)
+1360133 stat("/dev/char/195:255", {st_mode=S_IFCHR|0666, st_rdev=makedev(0xc3, 0xff), ...}) = 0
+1360133 openat(AT_FDCWD, "/dev/nvidiactl", O_RDWR) = 8
+1360133 fcntl(8, F_SETFD, FD_CLOEXEC)   = 0
+1360133 openat(AT_FDCWD, "/sys/devices/system/memory/block_size_bytes", O_RDONLY) = 9
+1360133 read(9, "80000000\n", 99)       = 9
+1360133 close(9)                        = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0xd6, 0x8), 0x7ffea00c9500) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0xc8, 0x900), 0x7f6e660be060) = 0
+1360133 stat("/proc/driver/nvidia/gpus/0000:01:00.0/numa_status", 0x7ffea00c9470) = -1 ENOENT (No such file or directory)
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c9650) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c8520) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c8520) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c95c0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c8530) = 0
+1360133 openat(AT_FDCWD, "/sys/devices/system/cpu/online", O_RDONLY|O_CLOEXEC) = 9
+1360133 read(9, "0-23\n", 1024)         = 5
+1360133 close(9)                        = 0
+1360133 openat(AT_FDCWD, "/proc/self/status", O_RDONLY) = 9
+1360133 fstat(9, {st_mode=S_IFREG|0444, st_size=0, ...}) = 0
+1360133 read(9, "Name:\tt2\nUmask:\t0022\nState:\tR (r"..., 1024) = 1024
+1360133 read(9, "nerable\nSpeculationIndirectBranc"..., 1024) = 242
+1360133 lseek(9, 0, SEEK_CUR)           = 1266
+1360133 lseek(9, 1135, SEEK_SET)        = 1135
+1360133 close(9)                        = 0
+1360133 openat(AT_FDCWD, "/sys/devices/system/node", O_RDONLY|O_NONBLOCK|O_CLOEXEC|O_DIRECTORY) = 9
+1360133 fstat(9, {st_mode=S_IFDIR|0755, st_size=0, ...}) = 0
+1360133 getdents64(9, 0x560be4c4cee0 /* 11 entries */, 32768) = 360
+1360133 openat(AT_FDCWD, "/sys/devices/system/node/node0/cpumap", O_RDONLY) = 10
+1360133 fstat(10, {st_mode=S_IFREG|0444, st_size=4096, ...}) = 0
+1360133 read(10, "ffffff\n", 4096)      = 7
+1360133 close(10)                       = 0
+1360133 getdents64(9, 0x560be4c4cee0 /* 0 entries */, 32768) = 0
+1360133 close(9)                        = 0
+1360133 futex(0x7f6e66067c50, FUTEX_WAKE_PRIVATE, 2147483647) = 0
+1360133 get_mempolicy([MPOL_DEFAULT], [0000000000000000], 4, NULL, 0) = 0
+1360133 access("/sys/module/nvidia_uvm/initstate", R_OK) = 0
+1360133 openat(AT_FDCWD, "/proc/devices", O_RDONLY) = 9
+1360133 fstat(9, {st_mode=S_IFREG|0444, st_size=0, ...}) = 0
+1360133 read(9, "Character devices:\n  1 mem\n  4 /"..., 1024) = 854
+1360133 lseek(9, 0, SEEK_CUR)           = 854
+1360133 lseek(9, 374, SEEK_SET)         = 374
+1360133 close(9)                        = 0
+1360133 stat("/dev/nvidia-uvm", {st_mode=S_IFCHR|0666, st_rdev=makedev(0xed, 0), ...}) = 0
+1360133 stat("/dev/nvidia-uvm", {st_mode=S_IFCHR|0666, st_rdev=makedev(0xed, 0), ...}) = 0
+1360133 unlink("/dev/char/237:0")       = -1 EACCES (Permission denied)
+1360133 symlink("../nvidia-uvm", "/dev/char/237:0") = -1 EEXIST (File exists)
+1360133 stat("/dev/char/237:0", {st_mode=S_IFCHR|0666, st_rdev=makedev(0xed, 0), ...}) = 0
+1360133 stat("/dev/nvidia-uvm-tools", {st_mode=S_IFCHR|0666, st_rdev=makedev(0xed, 0x1), ...}) = 0
+1360133 stat("/dev/nvidia-uvm-tools", {st_mode=S_IFCHR|0666, st_rdev=makedev(0xed, 0x1), ...}) = 0
+1360133 unlink("/dev/char/237:1")       = -1 EACCES (Permission denied)
+1360133 symlink("../nvidia-uvm-tools", "/dev/char/237:1") = -1 EEXIST (File exists)
+1360133 stat("/dev/char/237:1", {st_mode=S_IFCHR|0666, st_rdev=makedev(0xed, 0x1), ...}) = 0
+1360133 openat(AT_FDCWD, "/dev/null", O_RDWR|O_CLOEXEC) = 9
+1360133 openat(AT_FDCWD, "/dev/null", O_RDWR|O_CLOEXEC) = 10
+1360133 close(10)                       = 0
+1360133 close(9)                        = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c6690) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c5f40) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c6650) = 0
+1360133 openat(AT_FDCWD, "/proc/driver/nvidia/params", O_RDONLY) = 9
+1360133 fstat(9, {st_mode=S_IFREG|0444, st_size=0, ...}) = 0
+1360133 read(9, "ResmanDebugLevel: 4294967295\nRmL"..., 1024) = 1024
+1360133 lseek(9, 0, SEEK_CUR)           = 1024
+1360133 lseek(9, 148, SEEK_SET)         = 148
+1360133 close(9)                        = 0
+1360133 stat("/dev/nvidia0", {st_mode=S_IFCHR|0666, st_rdev=makedev(0xc3, 0), ...}) = 0
+1360133 stat("/dev/nvidia0", {st_mode=S_IFCHR|0666, st_rdev=makedev(0xc3, 0), ...}) = 0
+1360133 unlink("/dev/char/195:0")       = -1 EACCES (Permission denied)
+1360133 symlink("../nvidia0", "/dev/char/195:0") = -1 EEXIST (File exists)
+1360133 stat("/dev/char/195:0", {st_mode=S_IFCHR|0666, st_rdev=makedev(0xc3, 0), ...}) = 0
+1360133 openat(AT_FDCWD, "/dev/nvidia0", O_RDWR|O_CLOEXEC) = 9
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c6810) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c5c10) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c6800) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x29, 0x10), 0x7ffea00c78a0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c6690) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c6690) = 0
+1360133 openat(AT_FDCWD, "/proc/driver/nvidia/params", O_RDONLY) = 10
+1360133 fstat(10, {st_mode=S_IFREG|0444, st_size=0, ...}) = 0
+1360133 read(10, "ResmanDebugLevel: 4294967295\nRmL"..., 1024) = 1024
+1360133 lseek(10, 0, SEEK_CUR)          = 1024
+1360133 lseek(10, 148, SEEK_SET)        = 148
+1360133 close(10)                       = 0
+1360133 stat("/dev/nvidia0", {st_mode=S_IFCHR|0666, st_rdev=makedev(0xc3, 0), ...}) = 0
+1360133 stat("/dev/nvidia0", {st_mode=S_IFCHR|0666, st_rdev=makedev(0xc3, 0), ...}) = 0
+1360133 unlink("/dev/char/195:0")       = -1 EACCES (Permission denied)
+1360133 symlink("../nvidia0", "/dev/char/195:0") = -1 EEXIST (File exists)
+1360133 stat("/dev/char/195:0", {st_mode=S_IFCHR|0666, st_rdev=makedev(0xc3, 0), ...}) = 0
+1360133 openat(AT_FDCWD, "/dev/nvidia0", O_RDWR|O_CLOEXEC) = 10
+1360133 ioctl(10, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0xc9, 0x4), 0x7ffea00c7810) = 0
+1360133 ioctl(10, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0xd7, 0x230), 0x7ffea00c7590) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c66b0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c78e0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c6810) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c64e0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c6810) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c66f0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c65f0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c65f0) = 0
+1360133 openat(AT_FDCWD, "/proc/driver/nvidia/params", O_RDONLY) = 11
+1360133 fstat(11, {st_mode=S_IFREG|0444, st_size=0, ...}) = 0
+1360133 read(11, "ResmanDebugLevel: 4294967295\nRmL"..., 1024) = 1024
+1360133 lseek(11, 0, SEEK_CUR)          = 1024
+1360133 lseek(11, 148, SEEK_SET)        = 148
+1360133 close(11)                       = 0
+1360133 stat("/dev/nvidia0", {st_mode=S_IFCHR|0666, st_rdev=makedev(0xc3, 0), ...}) = 0
+1360133 stat("/dev/nvidia0", {st_mode=S_IFCHR|0666, st_rdev=makedev(0xc3, 0), ...}) = 0
+1360133 unlink("/dev/char/195:0")       = -1 EACCES (Permission denied)
+1360133 symlink("../nvidia0", "/dev/char/195:0") = -1 EEXIST (File exists)
+1360133 stat("/dev/char/195:0", {st_mode=S_IFCHR|0666, st_rdev=makedev(0xc3, 0), ...}) = 0
+1360133 openat(AT_FDCWD, "/dev/nvidia0", O_RDWR|O_CLOEXEC) = 11
+1360133 ioctl(11, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0xc9, 0x4), 0x7ffea00c7770) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c78a0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c78a0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c6410) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c63c0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c6710) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c5770) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c4c60) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c5350) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c64d0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c61b0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c61b0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c61b0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c61b0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c61b0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c5db0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c60d0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c6370) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c64d0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c64d0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c62a0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c6250) = 0
+1360133 openat(AT_FDCWD, "/dev/nvidia0", O_RDWR|O_CLOEXEC) = 12
+1360133 ioctl(12, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0xc9, 0x4), 0x7ffea00c7460) = 0
+1360133 ioctl(12, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0xce, 0x10), 0x7ffea00c7450) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c6180) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c63a0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c63a0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c63a0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c63a0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c63a0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c63a0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c63a0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c63a0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c63a0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c63a0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c63a0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c63a0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c6390) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c6310) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c63b0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c63b0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c63b0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c63b0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c63a0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c6110) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c2590) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c4650) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c6500) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c6100) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c7500) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c6340) = 0
+1360133 openat(AT_FDCWD, "/dev/nvidia0", O_RDWR|O_CLOEXEC) = 13
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x4e, 0x38), 0x7ffea00c7500) = 0
+1360133 mmap(NULL, 65536, PROT_WRITE, MAP_SHARED, 13, 0) = 0x7f6e6a8db000
+1360133 close(13)                       = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c7500) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c6340) = 0
+1360133 openat(AT_FDCWD, "/dev/nvidia0", O_RDWR|O_CLOEXEC) = 13
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x4e, 0x38), 0x7ffea00c7500) = 0
+1360133 mmap(NULL, 65536, PROT_WRITE, MAP_SHARED, 13, 0) = 0x7f6e6a4b9000
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x5e, 0x28), 0x7ffea00c74d0) = 0
+1360133 close(13)                       = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c7560) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c63d0) = 0
+1360133 openat(AT_FDCWD, "/dev/nvidiactl", O_RDWR|O_CLOEXEC) = 13
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x4e, 0x38), 0x7ffea00c7590) = 0
+1360133 mmap(NULL, 4096, PROT_READ, MAP_SHARED, 13, 0) = 0x7f6e6a8da000
+1360133 close(13)                       = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c64b0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c7530) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c7530) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c64f0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c64e0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c6430) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c6530) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c63f0) = 0
+1360133 openat(AT_FDCWD, "/sys/bus/pci/devices/0000:01:00.0/numa_node", O_RDONLY) = 13
+1360133 fstat(13, {st_mode=S_IFREG|0644, st_size=4096, ...}) = 0
+1360133 read(13, "-1\n", 4096)          = 3
+1360133 close(13)                       = 0
+1360133 mmap(NULL, 8657043456, PROT_NONE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = 0x7f6c54000000
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c7a60) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c7a60) = 0
+1360133 mmap(NULL, 2699264, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = 0x7f6e5f56c000
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c6a30) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c6a30) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c7340) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c06e0) = 0
+1360133 mmap(NULL, 1183744, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = 0x7f6e660de000
+1360133 mkdir("/home", 0700)            = -1 EEXIST (File exists)
+1360133 mkdir("/home/user", 0700)        = -1 EEXIST (File exists)
+1360133 mkdir("/home/user/.nv", 0700)    = -1 EEXIST (File exists)
+1360133 mkdir("/home/user/.nv/ComputeCache", 0700) = -1 EEXIST (File exists)
+1360133 mkdir("/home/user/.nv/ComputeCache", 0700) = -1 EEXIST (File exists)
+1360133 openat(AT_FDCWD, "/home/user/.nv/ComputeCache/.metadata", O_RDWR|O_CREAT, 0644) = 13
+1360133 ftruncate(13, 8)                = 0
+1360133 mmap(NULL, 8, PROT_READ|PROT_WRITE, MAP_SHARED, 13, 0) = 0x7f6e6a8d9000
+1360133 openat(AT_FDCWD, "/home/user/.nv/ComputeCache/.gclock", O_WRONLY|O_CREAT|O_APPEND, 0666) = 14
+1360133 lseek(14, 0, SEEK_END)          = 0
+1360133 futex(0x7f6e660af878, FUTEX_WAKE_PRIVATE, 2147483647) = 0
+1360133 sysinfo({uptime=521017, loads=[146528, 169440, 154720], totalram=134831910912, freeram=2453430272, sharedram=398553088, bufferram=504721408, totalswap=34359734272, freeswap=24462802944, procs=6772, totalhigh=0, freehigh=0, mem_unit=1}) = 0
+1360133 uname({sysname="Linux", nodename="archlinux", ...}) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c93f0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c93f0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c6f50) = 0
+1360133 openat(AT_FDCWD, "/proc/self/cgroup", O_RDONLY) = 15
+1360133 fstat(15, {st_mode=S_IFREG|0444, st_size=0, ...}) = 0
+1360133 read(15, "0::/user.slice/user-1000.slice/u"..., 1024) = 113
+1360133 openat(AT_FDCWD, "/sys/fs/cgroup", O_RDONLY) = 16
+1360133 openat(16, "user.slice/user-1000.slice/user@1000.service/app.slice/tmux-spawn-4278ae8e-b056-4163-a34e-b0e81d683ef6.scope", O_RDONLY) = 17
+1360133 close(16)                       = 0
+1360133 close(15)                       = 0
+1360133 openat(AT_FDCWD, "/sys/fs/cgroup", O_RDONLY) = 15
+1360133 fstat(17, {st_mode=S_IFDIR|0755, st_size=0, ...}) = 0
+1360133 fstat(15, {st_mode=S_IFDIR|0555, st_size=0, ...}) = 0
+1360133 close(15)                       = 0
+1360133 faccessat2(17, "dmem.max", F_OK, AT_EACCESS) = -1 ENOENT (No such file or directory)
+1360133 openat(17, "..", O_RDONLY)      = 15
+1360133 close(17)                       = 0
+1360133 openat(AT_FDCWD, "/sys/fs/cgroup", O_RDONLY) = 16
+1360133 fstat(15, {st_mode=S_IFDIR|0755, st_size=0, ...}) = 0
+1360133 fstat(16, {st_mode=S_IFDIR|0555, st_size=0, ...}) = 0
+1360133 close(16)                       = 0
+1360133 faccessat2(15, "dmem.max", F_OK, AT_EACCESS) = -1 ENOENT (No such file or directory)
+1360133 openat(15, "..", O_RDONLY)      = 16
+1360133 close(15)                       = 0
+1360133 openat(AT_FDCWD, "/sys/fs/cgroup", O_RDONLY) = 15
+1360133 fstat(16, {st_mode=S_IFDIR|0755, st_size=0, ...}) = 0
+1360133 fstat(15, {st_mode=S_IFDIR|0555, st_size=0, ...}) = 0
+1360133 close(15)                       = 0
+1360133 faccessat2(16, "dmem.max", F_OK, AT_EACCESS) = -1 ENOENT (No such file or directory)
+1360133 openat(16, "..", O_RDONLY)      = 15
+1360133 close(16)                       = 0
+1360133 openat(AT_FDCWD, "/sys/fs/cgroup", O_RDONLY) = 16
+1360133 fstat(15, {st_mode=S_IFDIR|0755, st_size=0, ...}) = 0
+1360133 fstat(16, {st_mode=S_IFDIR|0555, st_size=0, ...}) = 0
+1360133 close(16)                       = 0
+1360133 faccessat2(15, "dmem.max", F_OK, AT_EACCESS) = -1 ENOENT (No such file or directory)
+1360133 openat(15, "..", O_RDONLY)      = 16
+1360133 close(15)                       = 0
+1360133 openat(AT_FDCWD, "/sys/fs/cgroup", O_RDONLY) = 15
+1360133 fstat(16, {st_mode=S_IFDIR|0755, st_size=0, ...}) = 0
+1360133 fstat(15, {st_mode=S_IFDIR|0555, st_size=0, ...}) = 0
+1360133 close(15)                       = 0
+1360133 faccessat2(16, "dmem.max", F_OK, AT_EACCESS) = 0
+1360133 openat(AT_FDCWD, "/sys/fs/cgroup", O_RDONLY) = 15
+1360133 fstat(16, {st_mode=S_IFDIR|0755, st_size=0, ...}) = 0
+1360133 fstat(15, {st_mode=S_IFDIR|0555, st_size=0, ...}) = 0
+1360133 close(15)                       = 0
+1360133 openat(16, "dmem.max", O_RDONLY) = 15
+1360133 fcntl(15, F_GETFL)              = 0x8000 (flags O_RDONLY|O_LARGEFILE)
+1360133 fstat(15, {st_mode=S_IFREG|0644, st_size=0, ...}) = 0
+1360133 read(15, "nvidia/00000000:01:00.0/vidmem m"..., 4096) = 35
+1360133 read(15, "", 4096)              = 0
+1360133 close(15)                       = 0
+1360133 openat(16, "dmem.min", O_RDONLY) = 15
+1360133 fcntl(15, F_GETFL)              = 0x8000 (flags O_RDONLY|O_LARGEFILE)
+1360133 fstat(15, {st_mode=S_IFREG|0644, st_size=0, ...}) = 0
+1360133 read(15, "nvidia/00000000:01:00.0/vidmem 0"..., 4096) = 33
+1360133 read(15, "", 4096)              = 0
+1360133 close(15)                       = 0
+1360133 openat(16, "dmem.current", O_RDONLY) = 15
+1360133 fcntl(15, F_GETFL)              = 0x8000 (flags O_RDONLY|O_LARGEFILE)
+1360133 fstat(15, {st_mode=S_IFREG|0444, st_size=0, ...}) = 0
+1360133 read(15, "nvidia/00000000:01:00.0/vidmem 2"..., 4096) = 43
+1360133 read(15, "", 4096)              = 0
+1360133 close(15)                       = 0
+1360133 close(16)                       = 0
+1360133 sysinfo({uptime=521017, loads=[146528, 169440, 154720], totalram=134831910912, freeram=2453430272, sharedram=398553088, bufferram=504721408, totalswap=34359734272, freeswap=24462802944, procs=6772, totalhigh=0, freehigh=0, mem_unit=1}) = 0
+1360133 prlimit64(0, RLIMIT_AS, NULL, {rlim_cur=RLIM64_INFINITY, rlim_max=RLIM64_INFINITY}) = 0
+1360133 mmap(0x200000000, 98784247808, PROT_NONE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = 0x200000000
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c9370) = 0
+1360133 mmap(0x1900000000, 38654705664, PROT_NONE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = 0x1900000000
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c9370) = 0
+1360133 openat(AT_FDCWD, "/sys/devices/system/cpu/online", O_RDONLY|O_CLOEXEC) = 15
+1360133 read(15, "0-23\n", 1024)        = 5
+1360133 close(15)                       = 0
+1360133 openat(AT_FDCWD, "/sys/devices/system/cpu/online", O_RDONLY|O_CLOEXEC) = 15
+1360133 read(15, "0-23\n", 1024)        = 5
+1360133 close(15)                       = 0
+1360133 sched_getaffinity(1360133, 8, [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23]) = 8
+1360133 openat(AT_FDCWD, "/proc/sys/vm/mmap_min_addr", O_RDONLY) = 15
+1360133 fstat(15, {st_mode=S_IFREG|0644, st_size=0, ...}) = 0
+1360133 read(15, "65536\n", 1024)       = 6
+1360133 lseek(15, 0, SEEK_CUR)          = 6
+1360133 lseek(15, 5, SEEK_SET)          = 5
+1360133 close(15)                       = 0
+1360133 openat(AT_FDCWD, "/proc/cpuinfo", O_RDONLY) = 15
+1360133 fstat(15, {st_mode=S_IFREG|0444, st_size=0, ...}) = 0
+1360133 read(15, "processor\t: 0\nvendor_id\t: Genuin"..., 1024) = 1024
+1360133 read(15, "etect user_shstk avx_vnni dtherm"..., 1024) = 1024
+1360133 lseek(15, 0, SEEK_CUR)          = 2048
+1360133 lseek(15, 1729, SEEK_SET)       = 1729
+1360133 close(15)                       = 0
+1360133 openat(AT_FDCWD, "/proc/self/maps", O_RDONLY) = 15
+1360133 fstat(15, {st_mode=S_IFREG|0444, st_size=0, ...}) = 0
+1360133 read(15, "200000000-2200000000 ---p 000000"..., 1024) = 1024
+1360133 read(15, " 0 \n7f6e60000000-7f6e601cf000 r-"..., 1024) = 1024
+1360133 read(15, " 00:1f 76471897                 "..., 1024) = 1024
+1360133 read(15, "   /usr/lib/libstdc++.so.6.0.36\n"..., 1024) = 1024
+1360133 read(15, "\n7f6e6a8f1000-7f6e6a8f2000 r-xp "..., 1024) = 1024
+1360133 read(15, "e6a92a000 r-xp 00004000 00:1f 34"..., 1024) = 1024
+1360133 read(15, "7000 rw-p 00000000 00:00 0 \n7f6e"..., 1024) = 1024
+1360133 read(15, "00-ffffffffff601000 --xp 0000000"..., 1024) = 70
+1360133 close(15)                       = 0
+1360133 newfstatat(AT_FDCWD, "/etc/ld.so.cache", {st_mode=S_IFREG|0644, st_size=234171, ...}, 0) = 0
+1360133 openat(AT_FDCWD, "/usr/lib/glibc-hwcaps/x86-64-v3/libnvcuextend.so.620.73.04", O_RDONLY|O_CLOEXEC) = -1 ENOENT (No such file or directory)
+1360133 newfstatat(AT_FDCWD, "/usr/lib/glibc-hwcaps/x86-64-v3/", 0x7ffea00c8880, 0) = -1 ENOENT (No such file or directory)
+1360133 openat(AT_FDCWD, "/usr/lib/glibc-hwcaps/x86-64-v2/libnvcuextend.so.620.73.04", O_RDONLY|O_CLOEXEC) = -1 ENOENT (No such file or directory)
+1360133 newfstatat(AT_FDCWD, "/usr/lib/glibc-hwcaps/x86-64-v2/", 0x7ffea00c8880, 0) = -1 ENOENT (No such file or directory)
+1360133 openat(AT_FDCWD, "/usr/lib/libnvcuextend.so.620.73.04", O_RDONLY|O_CLOEXEC) = -1 ENOENT (No such file or directory)
+1360133 newfstatat(AT_FDCWD, "/usr/lib/", {st_mode=S_IFDIR|0755, st_size=235210, ...}, 0) = 0
+1360133 getpid()                        = 1360133
+1360133 timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC|TFD_NONBLOCK) = 15
+1360133 socket(AF_UNIX, SOCK_SEQPACKET|SOCK_CLOEXEC|SOCK_NONBLOCK, 0) = 16
+1360133 connect(16, {sa_family=AF_UNIX, sun_path="/run/nvidia/nsight-perf/router.provider/.sock"}, 48) = -1 ENOENT (No such file or directory)
+1360133 close(16)                       = 0
+1360133 close(15)                       = 0
+1360133 geteuid()                       = 1000
+1360133 timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC|TFD_NONBLOCK) = 15
+1360133 socket(AF_UNIX, SOCK_SEQPACKET|SOCK_CLOEXEC|SOCK_NONBLOCK, 0) = 16
+1360133 connect(16, {sa_family=AF_UNIX, sun_path="/run/user/1000/nvidia/nsight-perf/router.provider/.sock"}, 58) = -1 ENOENT (No such file or directory)
+1360133 close(16)                       = 0
+1360133 close(15)                       = 0
+1360133 futex(0x7f6e66053af8, FUTEX_WAKE_PRIVATE, 2147483647) = 0
+1360133 futex(0x7f6e660af870, FUTEX_WAKE_PRIVATE, 2147483647) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c8950) = 0
+1360133 openat(AT_FDCWD, "/proc/self/cgroup", O_RDONLY) = 15
+1360133 fstat(15, {st_mode=S_IFREG|0444, st_size=0, ...}) = 0
+1360133 read(15, "0::/user.slice/user-1000.slice/u"..., 1024) = 113
+1360133 openat(AT_FDCWD, "/sys/fs/cgroup", O_RDONLY) = 16
+1360133 openat(16, "user.slice/user-1000.slice/user@1000.service/app.slice/tmux-spawn-4278ae8e-b056-4163-a34e-b0e81d683ef6.scope", O_RDONLY) = 17
+1360133 close(16)                       = 0
+1360133 close(15)                       = 0
+1360133 openat(AT_FDCWD, "/sys/fs/cgroup", O_RDONLY) = 15
+1360133 fstat(17, {st_mode=S_IFDIR|0755, st_size=0, ...}) = 0
+1360133 fstat(15, {st_mode=S_IFDIR|0555, st_size=0, ...}) = 0
+1360133 close(15)                       = 0
+1360133 faccessat2(17, "dmem.max", F_OK, AT_EACCESS) = -1 ENOENT (No such file or directory)
+1360133 openat(17, "..", O_RDONLY)      = 15
+1360133 close(17)                       = 0
+1360133 openat(AT_FDCWD, "/sys/fs/cgroup", O_RDONLY) = 16
+1360133 fstat(15, {st_mode=S_IFDIR|0755, st_size=0, ...}) = 0
+1360133 fstat(16, {st_mode=S_IFDIR|0555, st_size=0, ...}) = 0
+1360133 close(16)                       = 0
+1360133 faccessat2(15, "dmem.max", F_OK, AT_EACCESS) = -1 ENOENT (No such file or directory)
+1360133 openat(15, "..", O_RDONLY)      = 16
+1360133 close(15)                       = 0
+1360133 openat(AT_FDCWD, "/sys/fs/cgroup", O_RDONLY) = 15
+1360133 fstat(16, {st_mode=S_IFDIR|0755, st_size=0, ...}) = 0
+1360133 fstat(15, {st_mode=S_IFDIR|0555, st_size=0, ...}) = 0
+1360133 close(15)                       = 0
+1360133 faccessat2(16, "dmem.max", F_OK, AT_EACCESS) = -1 ENOENT (No such file or directory)
+1360133 openat(16, "..", O_RDONLY)      = 15
+1360133 close(16)                       = 0
+1360133 openat(AT_FDCWD, "/sys/fs/cgroup", O_RDONLY) = 16
+1360133 fstat(15, {st_mode=S_IFDIR|0755, st_size=0, ...}) = 0
+1360133 fstat(16, {st_mode=S_IFDIR|0555, st_size=0, ...}) = 0
+1360133 close(16)                       = 0
+1360133 faccessat2(15, "dmem.max", F_OK, AT_EACCESS) = -1 ENOENT (No such file or directory)
+1360133 openat(15, "..", O_RDONLY)      = 16
+1360133 close(15)                       = 0
+1360133 openat(AT_FDCWD, "/sys/fs/cgroup", O_RDONLY) = 15
+1360133 fstat(16, {st_mode=S_IFDIR|0755, st_size=0, ...}) = 0
+1360133 fstat(15, {st_mode=S_IFDIR|0555, st_size=0, ...}) = 0
+1360133 close(15)                       = 0
+1360133 faccessat2(16, "dmem.max", F_OK, AT_EACCESS) = 0
+1360133 openat(AT_FDCWD, "/sys/fs/cgroup", O_RDONLY) = 15
+1360133 fstat(16, {st_mode=S_IFDIR|0755, st_size=0, ...}) = 0
+1360133 fstat(15, {st_mode=S_IFDIR|0555, st_size=0, ...}) = 0
+1360133 close(15)                       = 0
+1360133 openat(16, "dmem.max", O_RDONLY) = 15
+1360133 fcntl(15, F_GETFL)              = 0x8000 (flags O_RDONLY|O_LARGEFILE)
+1360133 fstat(15, {st_mode=S_IFREG|0644, st_size=0, ...}) = 0
+1360133 read(15, "nvidia/00000000:01:00.0/vidmem m"..., 4096) = 35
+1360133 read(15, "", 4096)              = 0
+1360133 close(15)                       = 0
+1360133 openat(16, "dmem.min", O_RDONLY) = 15
+1360133 fcntl(15, F_GETFL)              = 0x8000 (flags O_RDONLY|O_LARGEFILE)
+1360133 fstat(15, {st_mode=S_IFREG|0644, st_size=0, ...}) = 0
+1360133 read(15, "nvidia/00000000:01:00.0/vidmem 0"..., 4096) = 33
+1360133 read(15, "", 4096)              = 0
+1360133 close(15)                       = 0
+1360133 openat(16, "dmem.current", O_RDONLY) = 15
+1360133 fcntl(15, F_GETFL)              = 0x8000 (flags O_RDONLY|O_LARGEFILE)
+1360133 fstat(15, {st_mode=S_IFREG|0444, st_size=0, ...}) = 0
+1360133 read(15, "nvidia/00000000:01:00.0/vidmem 2"..., 4096) = 43
+1360133 read(15, "", 4096)              = 0
+1360133 close(15)                       = 0
+1360133 close(16)                       = 0
+1360133 getpid()                        = 1360133
+1360133 getpid()                        = 1360133
+1360133 futex(0x560bce9bc530, FUTEX_WAKE_PRIVATE, 2147483647) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c81b0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c81c0) = 0
+1360133 mmap(NULL, 8392704, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_STACK, -1, 0) = 0x7f6e5ed6b000
+1360133 madvise(0x7f6e5ed6b000, 4096, MADV_GUARD_INSTALL) = 0
+1360133 rt_sigprocmask(SIG_BLOCK, ~[], [], 8) = 0
+1360133 clone3({flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM|CLONE_SETTLS|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID, child_tid=0x7f6e5f56b628, parent_tid=0x7f6e5f56b2d0, exit_signal=0, stack=0x7f6e5ed6b000, stack_size=0x7fd940, tls=0x7f6e5f56b000} => {parent_tid=[1360135]}, 88) = 1360135
+1360133 rt_sigprocmask(SIG_SETMASK, [], NULL, 8) = 0
+1360135 rseq({cpu_id_start=0, cpu_id=RSEQ_CPU_ID_UNINITIALIZED, rseq_cs=NULL, flags=0, node_id=0, mm_cid=0, slice_ctrl={request=0, granted=0, __reserved=0}, __reserved=0}, 33, 0, 0x53053053 <unfinished ...>
+1360133 eventfd2(0, EFD_CLOEXEC|EFD_NONBLOCK <unfinished ...>
+1360135 <... rseq resumed>)             = 0
+1360133 <... eventfd2 resumed>)         = 15
+1360135 set_robust_list(0x7f6e5f56b2e0, 24 <unfinished ...>
+1360133 fcntl(15, F_SETFL, O_RDONLY|O_NONBLOCK <unfinished ...>
+1360135 <... set_robust_list resumed>)  = 0
+1360133 <... fcntl resumed>)            = 0
+1360135 rt_sigprocmask(SIG_SETMASK, [] <unfinished ...>
+1360133 mmap(NULL, 8392704, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_STACK, -1, 0 <unfinished ...>
+1360135 <... rt_sigprocmask resumed>, NULL, 8) = 0
+1360133 <... mmap resumed>)             = 0x7f6e5e56a000
+1360135 gettid( <unfinished ...>
+1360133 madvise(0x7f6e5e56a000, 4096, MADV_GUARD_INSTALL <unfinished ...>
+1360135 <... gettid resumed>)           = 1360135
+1360133 <... madvise resumed>)          = 0
+1360135 futex(0x560be4c5ca78, FUTEX_WAIT_BITSET_PRIVATE|FUTEX_CLOCK_REALTIME, 0, {tv_sec=1796329419, tv_nsec=804788000}, FUTEX_BITSET_MATCH_ANY <unfinished ...>
+1360133 rt_sigprocmask(SIG_BLOCK, ~[], [], 8) = 0
+1360133 clone3({flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM|CLONE_SETTLS|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID, child_tid=0x7f6e5ed6a628, parent_tid=0x7f6e5ed6a2d0, exit_signal=0, stack=0x7f6e5e56a000, stack_size=0x7fd940, tls=0x7f6e5ed6a000} => {parent_tid=[1360136]}, 88) = 1360136
+1360133 rt_sigprocmask(SIG_SETMASK, [] <unfinished ...>
+1360136 rseq({cpu_id_start=0, cpu_id=RSEQ_CPU_ID_UNINITIALIZED, rseq_cs=NULL, flags=0, node_id=0, mm_cid=0, slice_ctrl={request=0, granted=0, __reserved=0}, __reserved=0}, 33, 0, 0x53053053 <unfinished ...>
+1360133 <... rt_sigprocmask resumed>, NULL, 8) = 0
+1360136 <... rseq resumed>)             = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c81f0 <unfinished ...>
+1360136 set_robust_list(0x7f6e5ed6a2e0, 24 <unfinished ...>
+1360133 <... ioctl resumed>)            = 0
+1360136 <... set_robust_list resumed>)  = 0
+1360136 rt_sigprocmask(SIG_SETMASK, [] <unfinished ...>
+1360133 mmap(NULL, 19009536, PROT_NONE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0 <unfinished ...>
+1360136 <... rt_sigprocmask resumed>, NULL, 8) = 0
+1360133 <... mmap resumed>)             = 0x7f6e5d349000
+1360136 gettid()                        = 1360136
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c8670 <unfinished ...>
+1360136 mmap(NULL, 134217728, PROT_NONE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = 0x7f6c4c000000
+1360136 munmap(0x7f6c50000000, 67108864) = 0
+1360136 mprotect(0x7f6c4c000000, 135168, PROT_READ|PROT_WRITE) = 0
+1360136 poll([{fd=15, events=POLLIN}], 1, 100 <unfinished ...>
+1360133 <... ioctl resumed>)            = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x57, 0x40), 0x7ffea00c8580) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c8d90) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c84b0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x57, 0x40), 0x7ffea00c83c0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c84b0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x57, 0x40), 0x7ffea00c83c0) = 0
+1360133 mmap(NULL, 266240, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = 0x7f6e6a478000
+1360133 mmap(NULL, 528384, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = 0x7f6e5d2c8000
+1360133 mmap(NULL, 528384, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = 0x7f6e5d247000
+1360133 mmap(NULL, 528384, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = 0x7f6e5d1c6000
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c8720) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x57, 0x40), 0x7ffea00c8630) = 0
+1360133 mmap(NULL, 139264, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = 0x7f6e6a456000
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c9060) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c9060) = 0
+1360133 mmap(NULL, 303104, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = 0x7f6e5d17c000
+1360133 brk(0x560be4cef000)             = 0x560be4cef000
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c7de0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c6db0) = 0
+1360133 openat(AT_FDCWD, "/dev/nvidia0", O_RDWR|O_CLOEXEC) = 16
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x4e, 0x38), 0x7ffea00c7f70) = 0
+1360133 mmap(0x1900600000, 2097152, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_FIXED, 16, 0) = 0x1900600000
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x5e, 0x28), 0x7ffea00c7f40) = 0
+1360133 close(16)                       = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x57, 0x40), 0x7ffea00c7cf0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c7be0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c6bb0) = 0
+1360133 openat(AT_FDCWD, "/dev/nvidiactl", O_RDWR|O_CLOEXEC) = 16
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x4e, 0x38), 0x7ffea00c7d70) = 0
+1360133 mmap(0x200000000, 42991616, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_FIXED, 16, 0) = 0x200000000
+1360133 close(16)                       = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x57, 0x40), 0x7ffea00c7af0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c7fa0) = 0
+1360133 openat(AT_FDCWD, "/dev/nvidiactl", O_RDWR|O_CLOEXEC) = 16
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x4e, 0x38), 0x7ffea00c8210) = 0
+1360133 mmap(0x7f6e5d349000, 4096, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_FIXED, 16, 0) = 0x7f6e5d349000
+1360133 close(16)                       = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c87f0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78e0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c8930) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78a0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c8930) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78a0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78f0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c8350) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c7320) = 0
+1360133 openat(AT_FDCWD, "/dev/nvidiactl", O_RDWR|O_CLOEXEC) = 16
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x4e, 0x38), 0x7ffea00c84e0) = 0
+1360133 mmap(0x202a00000, 2097152, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_FIXED, 16, 0) = 0x202a00000
+1360133 close(16)                       = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x57, 0x40), 0x7ffea00c8260) = 0
+1360133 brk(0x560be4d15000)             = 0x560be4d15000
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c7fa0) = 0
+1360133 openat(AT_FDCWD, "/dev/nvidiactl", O_RDWR|O_CLOEXEC) = 16
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x4e, 0x38), 0x7ffea00c8210) = 0
+1360133 mmap(0x7f6e5d34a000, 4096, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_FIXED, 16, 0) = 0x7f6e5d34a000
+1360133 close(16)                       = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c87f0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78e0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c8930) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78a0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78f0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c7fa0) = 0
+1360133 openat(AT_FDCWD, "/dev/nvidiactl", O_RDWR|O_CLOEXEC) = 16
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x4e, 0x38), 0x7ffea00c8210) = 0
+1360133 mmap(0x7f6e5d34b000, 4096, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_FIXED, 16, 0) = 0x7f6e5d34b000
+1360133 close(16)                       = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c87f0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78e0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c8930) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78a0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c8930) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78a0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78f0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c7fa0) = 0
+1360133 openat(AT_FDCWD, "/dev/nvidiactl", O_RDWR|O_CLOEXEC) = 16
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x4e, 0x38), 0x7ffea00c8210) = 0
+1360133 mmap(0x7f6e5d34c000, 4096, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_FIXED, 16, 0) = 0x7f6e5d34c000
+1360133 close(16)                       = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c87f0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78e0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c8930) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78a0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78f0) = 0
+1360133 brk(0x560be4d3f000)             = 0x560be4d3f000
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c7fa0) = 0
+1360133 openat(AT_FDCWD, "/dev/nvidiactl", O_RDWR|O_CLOEXEC) = 16
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x4e, 0x38), 0x7ffea00c8210) = 0
+1360133 mmap(0x7f6e5d34d000, 4096, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_FIXED, 16, 0) = 0x7f6e5d34d000
+1360133 close(16)                       = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c87f0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78e0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c8930) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78a0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c8930) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78a0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78f0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c7fa0) = 0
+1360133 openat(AT_FDCWD, "/dev/nvidiactl", O_RDWR|O_CLOEXEC) = 16
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x4e, 0x38), 0x7ffea00c8210) = 0
+1360133 mmap(0x7f6e5d34e000, 4096, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_FIXED, 16, 0) = 0x7f6e5d34e000
+1360133 close(16)                       = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c87f0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78e0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c8930) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78a0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78f0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c7fa0) = 0
+1360133 openat(AT_FDCWD, "/dev/nvidiactl", O_RDWR|O_CLOEXEC) = 16
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x4e, 0x38), 0x7ffea00c8210) = 0
+1360133 mmap(0x7f6e5d34f000, 4096, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_FIXED, 16, 0) = 0x7f6e5d34f000
+1360133 close(16)                       = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c87f0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78e0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c8930) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78a0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c8930) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78a0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78f0) = 0
+1360133 brk(0x560be4d6d000)             = 0x560be4d6d000
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c7fa0) = 0
+1360133 openat(AT_FDCWD, "/dev/nvidiactl", O_RDWR|O_CLOEXEC) = 16
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x4e, 0x38), 0x7ffea00c8210) = 0
+1360133 mmap(0x7f6e5d350000, 4096, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_FIXED, 16, 0) = 0x7f6e5d350000
+1360133 close(16)                       = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c87f0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78e0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c8930) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78a0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78f0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c8000) = 0
+1360133 openat(AT_FDCWD, "/dev/nvidia0", O_RDWR|O_CLOEXEC) = 16
+1360133 ioctl(16, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0xc9, 0x4), 0x7ffea00c9000) = 0
+1360133 ioctl(16, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0xce, 0x10), 0x7ffea00c8ff0) = 0
+1360133 dup(16)                         = 17
+1360133 fcntl(17, F_SETFD, FD_CLOEXEC)  = 0
+1360133 ioctl(16, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c8fa0) = 0
+1360133 write(15, "\1\0\0\0\0\0\0\0", 8) = 8
+1360133 futex(0x7ffea00c9058, FUTEX_WAIT_BITSET_PRIVATE|FUTEX_CLOCK_REALTIME, 0, {tv_sec=1796329419, tv_nsec=425213000}, FUTEX_BITSET_MATCH_ANY <unfinished ...>
+1360136 <... poll resumed>)             = 1 ([{fd=15, revents=POLLIN}])
+1360136 read(15, "\1\0\0\0\0\0\0\0", 8) = 8
+1360136 futex(0x7ffea00c9058, FUTEX_WAKE_PRIVATE, 2147483647 <unfinished ...>
+1360133 <... futex resumed>)            = 0
+1360136 <... futex resumed>)            = 1
+1360133 futex(0x7ffea00c9080, FUTEX_WAIT_PRIVATE, 2, NULL <unfinished ...>
+1360136 futex(0x7ffea00c9080, FUTEX_WAKE_PRIVATE, 1 <unfinished ...>
+1360133 <... futex resumed>)            = -1 EAGAIN (Resource temporarily unavailable)
+1360136 <... futex resumed>)            = 0
+1360133 futex(0x7ffea00c9080, FUTEX_WAKE_PRIVATE, 1 <unfinished ...>
+1360136 poll([{fd=15, events=POLLIN}, {fd=17, events=POLLIN}], 2, 80 <unfinished ...>
+1360133 <... futex resumed>)            = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c9060) = 0
+1360133 mmap(NULL, 151552, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = 0x7f6e6a431000
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c7fa0) = 0
+1360133 openat(AT_FDCWD, "/dev/nvidiactl", O_RDWR|O_CLOEXEC) = 18
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x4e, 0x38), 0x7ffea00c8210) = 0
+1360133 mmap(0x7f6e5d351000, 4096, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_FIXED, 18, 0) = 0x7f6e5d351000
+1360133 close(18)                       = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c87f0 <unfinished ...>
+1360136 <... poll resumed>)             = 1 ([{fd=17, revents=POLLIN}])
+1360136 poll([{fd=15, events=POLLIN}, {fd=17, events=POLLIN}], 2, 79 <unfinished ...>
+1360133 <... ioctl resumed>)            = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78e0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c8930) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78a0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78f0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c7fa0) = 0
+1360133 openat(AT_FDCWD, "/dev/nvidiactl", O_RDWR|O_CLOEXEC) = 18
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x4e, 0x38), 0x7ffea00c8210) = 0
+1360133 mmap(0x7f6e5d352000, 4096, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_FIXED, 18, 0) = 0x7f6e5d352000
+1360133 close(18)                       = 0
+1360133 brk(0x560be4d8e000)             = 0x560be4d8e000
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c87f0 <unfinished ...>
+1360136 <... poll resumed>)             = 1 ([{fd=17, revents=POLLIN}])
+1360136 poll([{fd=15, events=POLLIN}, {fd=17, events=POLLIN}], 2, 77 <unfinished ...>
+1360133 <... ioctl resumed>)            = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78e0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c8930) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78a0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78f0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c7fa0) = 0
+1360133 openat(AT_FDCWD, "/dev/nvidiactl", O_RDWR|O_CLOEXEC) = 18
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x4e, 0x38), 0x7ffea00c8210) = 0
+1360133 mmap(0x7f6e5d353000, 4096, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_FIXED, 18, 0) = 0x7f6e5d353000
+1360133 close(18)                       = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c87f0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78e0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c8930) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78a0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78f0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c7fa0) = 0
+1360133 openat(AT_FDCWD, "/dev/nvidiactl", O_RDWR|O_CLOEXEC) = 18
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x4e, 0x38), 0x7ffea00c8210) = 0
+1360133 mmap(0x7f6e5d354000, 4096, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_FIXED, 18, 0) = 0x7f6e5d354000
+1360133 close(18)                       = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c87f0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78e0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c8930) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78a0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78f0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c8000) = 0
+1360133 openat(AT_FDCWD, "/dev/nvidia0", O_RDWR|O_CLOEXEC) = 18
+1360133 ioctl(18, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0xc9, 0x4), 0x7ffea00c9000) = 0
+1360133 ioctl(18, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0xce, 0x10), 0x7ffea00c8ff0) = 0
+1360133 dup(18)                         = 19
+1360133 fcntl(19, F_SETFD, FD_CLOEXEC)  = 0
+1360133 ioctl(18, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c8fa0) = 0
+1360133 write(15, "\1\0\0\0\0\0\0\0", 8) = 8
+1360133 futex(0x7ffea00c9058, FUTEX_WAIT_BITSET_PRIVATE|FUTEX_CLOCK_REALTIME, 0, {tv_sec=1796329419, tv_nsec=430987000}, FUTEX_BITSET_MATCH_ANY <unfinished ...>
+1360136 <... poll resumed>)             = 1 ([{fd=15, revents=POLLIN}])
+1360136 read(15, "\1\0\0\0\0\0\0\0", 8) = 8
+1360136 futex(0x7ffea00c9058, FUTEX_WAKE_PRIVATE, 2147483647 <unfinished ...>
+1360133 <... futex resumed>)            = 0
+1360136 <... futex resumed>)            = 1
+1360133 futex(0x7ffea00c9080, FUTEX_WAIT_PRIVATE, 2, NULL <unfinished ...>
+1360136 futex(0x7ffea00c9080, FUTEX_WAKE_PRIVATE, 1 <unfinished ...>
+1360133 <... futex resumed>)            = -1 EAGAIN (Resource temporarily unavailable)
+1360136 <... futex resumed>)            = 0
+1360133 futex(0x7ffea00c9080, FUTEX_WAKE_PRIVATE, 1 <unfinished ...>
+1360136 poll([{fd=15, events=POLLIN}, {fd=17, events=POLLIN}, {fd=19, events=POLLIN}], 3, 74 <unfinished ...>
+1360133 <... futex resumed>)            = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c9060) = 0
+1360133 mmap(NULL, 151552, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = 0x7f6e5d157000
+1360133 brk(0x560be4dbb000)             = 0x560be4dbb000
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c7fa0) = 0
+1360133 openat(AT_FDCWD, "/dev/nvidiactl", O_RDWR|O_CLOEXEC) = 20
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x4e, 0x38), 0x7ffea00c8210) = 0
+1360133 mmap(0x7f6e5d355000, 4096, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_FIXED, 20, 0) = 0x7f6e5d355000
+1360133 close(20)                       = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c87f0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78e0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c8930) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78a0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78f0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c7fa0) = 0
+1360133 openat(AT_FDCWD, "/dev/nvidiactl", O_RDWR|O_CLOEXEC) = 20
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x4e, 0x38), 0x7ffea00c8210) = 0
+1360133 mmap(0x7f6e5d356000, 4096, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_FIXED, 20, 0) = 0x7f6e5d356000
+1360133 close(20)                       = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c87f0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78e0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c8930) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78a0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78f0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c7fa0) = 0
+1360133 openat(AT_FDCWD, "/dev/nvidiactl", O_RDWR|O_CLOEXEC) = 20
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x4e, 0x38), 0x7ffea00c8210) = 0
+1360133 mmap(0x7f6e5d357000, 4096, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_FIXED, 20, 0) = 0x7f6e5d357000
+1360133 close(20)                       = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c87f0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78e0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c8930 <unfinished ...>
+1360136 <... poll resumed>)             = 1 ([{fd=17, revents=POLLIN}])
+1360136 poll([{fd=15, events=POLLIN}, {fd=17, events=POLLIN}, {fd=19, events=POLLIN}], 3, 71 <unfinished ...>
+1360133 <... ioctl resumed>)            = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78a0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78f0) = 0
+1360133 brk(0x560be4de9000)             = 0x560be4de9000
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c7fa0) = 0
+1360133 openat(AT_FDCWD, "/dev/nvidiactl", O_RDWR|O_CLOEXEC) = 20
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x4e, 0x38), 0x7ffea00c8210) = 0
+1360133 mmap(0x7f6e5d358000, 4096, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_FIXED, 20, 0) = 0x7f6e5d358000
+1360133 close(20)                       = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c87f0 <unfinished ...>
+1360136 <... poll resumed>)             = 1 ([{fd=17, revents=POLLIN}])
+1360136 poll([{fd=15, events=POLLIN}, {fd=17, events=POLLIN}, {fd=19, events=POLLIN}], 3, 71) = 1 ([{fd=17, revents=POLLIN}])
+1360136 poll([{fd=15, events=POLLIN}, {fd=17, events=POLLIN}, {fd=19, events=POLLIN}], 3, 70 <unfinished ...>
+1360133 <... ioctl resumed>)            = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78e0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c8930 <unfinished ...>
+1360136 <... poll resumed>)             = 1 ([{fd=17, revents=POLLIN}])
+1360136 poll([{fd=15, events=POLLIN}, {fd=17, events=POLLIN}, {fd=19, events=POLLIN}], 3, 70 <unfinished ...>
+1360133 <... ioctl resumed>)            = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78a0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c78f0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c8000) = 0
+1360133 openat(AT_FDCWD, "/dev/nvidia0", O_RDWR|O_CLOEXEC) = 20
+1360133 ioctl(20, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0xc9, 0x4), 0x7ffea00c9000) = 0
+1360133 ioctl(20, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0xce, 0x10), 0x7ffea00c8ff0) = 0
+1360133 dup(20)                         = 21
+1360133 fcntl(21, F_SETFD, FD_CLOEXEC)  = 0
+1360133 ioctl(20, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c8fa0) = 0
+1360133 write(15, "\1\0\0\0\0\0\0\0", 8) = 8
+1360133 futex(0x7ffea00c9058, FUTEX_WAIT_BITSET_PRIVATE|FUTEX_CLOCK_REALTIME, 0, {tv_sec=1796329419, tv_nsec=436550000}, FUTEX_BITSET_MATCH_ANY <unfinished ...>
+1360136 <... poll resumed>)             = 1 ([{fd=15, revents=POLLIN}])
+1360136 read(15, "\1\0\0\0\0\0\0\0", 8) = 8
+1360136 futex(0x7ffea00c9058, FUTEX_WAKE_PRIVATE, 2147483647 <unfinished ...>
+1360133 <... futex resumed>)            = 0
+1360136 <... futex resumed>)            = 1
+1360133 futex(0x7ffea00c9080, FUTEX_WAIT_PRIVATE, 2, NULL <unfinished ...>
+1360136 futex(0x7ffea00c9080, FUTEX_WAKE_PRIVATE, 1 <unfinished ...>
+1360133 <... futex resumed>)            = -1 EAGAIN (Resource temporarily unavailable)
+1360136 <... futex resumed>)            = 0
+1360133 futex(0x7ffea00c9080, FUTEX_WAKE_PRIVATE, 1 <unfinished ...>
+1360136 poll([{fd=15, events=POLLIN}, {fd=17, events=POLLIN}, {fd=19, events=POLLIN}, {fd=21, events=POLLIN}], 4, 69 <unfinished ...>
+1360133 <... futex resumed>)            = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c8420) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c73f0) = 0
+1360133 openat(AT_FDCWD, "/dev/nvidiactl", O_RDWR|O_CLOEXEC) = 22
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x4e, 0x38), 0x7ffea00c85b0) = 0
+1360133 mmap(0x202c00000, 2097152, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_FIXED, 22, 0) = 0x202c00000
+1360133 close(22)                       = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x57, 0x40), 0x7ffea00c8330) = 0
+1360133 eventfd2(0, EFD_CLOEXEC|EFD_NONBLOCK) = 22
+1360133 fcntl(22, F_SETFL, O_RDONLY|O_NONBLOCK) = 0
+1360133 write(15, "\1\0\0\0\0\0\0\0", 8) = 8
+1360136 <... poll resumed>)             = 1 ([{fd=15, revents=POLLIN}])
+1360133 futex(0x7ffea00c9128, FUTEX_WAIT_BITSET_PRIVATE|FUTEX_CLOCK_REALTIME, 0, {tv_sec=1796329419, tv_nsec=436865000}, FUTEX_BITSET_MATCH_ANY <unfinished ...>
+1360136 read(15, "\1\0\0\0\0\0\0\0", 8) = 8
+1360136 futex(0x7ffea00c9128, FUTEX_WAKE_PRIVATE, 2147483647 <unfinished ...>
+1360133 <... futex resumed>)            = 0
+1360136 <... futex resumed>)            = 1
+1360133 futex(0x7ffea00c9150, FUTEX_WAIT_PRIVATE, 2, NULL <unfinished ...>
+1360136 futex(0x7ffea00c9150, FUTEX_WAKE_PRIVATE, 1 <unfinished ...>
+1360133 <... futex resumed>)            = -1 EAGAIN (Resource temporarily unavailable)
+1360136 <... futex resumed>)            = 0
+1360133 futex(0x7ffea00c9150, FUTEX_WAKE_PRIVATE, 1 <unfinished ...>
+1360136 poll([{fd=15, events=POLLIN}, {fd=17, events=POLLIN}, {fd=19, events=POLLIN}, {fd=21, events=POLLIN}, {fd=22, events=POLLIN}], 5, 68 <unfinished ...>
+1360133 <... futex resumed>)            = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c8580) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x57, 0x40), 0x7ffea00c8490) = 0
+1360133 brk(0x560be4e13000)             = 0x560be4e13000
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c8580) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x57, 0x40), 0x7ffea00c8490) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c8320) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c72f0) = 0
+1360133 openat(AT_FDCWD, "/dev/nvidiactl", O_RDWR|O_CLOEXEC) = 23
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x4e, 0x38), 0x7ffea00c84b0) = 0
+1360133 mmap(0x202e00000, 2097152, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_FIXED, 23, 0) = 0x202e00000
+1360133 close(23)                       = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x57, 0x40), 0x7ffea00c8230) = 0
+1360133 mmap(0x203000000, 2097152, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_FIXED|MAP_ANONYMOUS, -1, 0) = 0x203000000
+1360133 ioctl(10, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x27, 0x38), 0x7ffea00c8330) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x57, 0x40), 0x7ffea00c8230) = 0
+1360133 mmap(NULL, 856064, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = 0x7f6e5d086000
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c86c0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x57, 0x40), 0x7ffea00c85d0) = 0
+1360133 brk(0x560be4e34000)             = 0x560be4e34000
+1360133 brk(0x560be4e5a000)             = 0x560be4e5a000
+1360133 brk(0x560be4e7b000)             = 0x560be4e7b000
+1360133 mmap(NULL, 217088, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = 0x7f6e5d051000
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c86c0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x57, 0x40), 0x7ffea00c85d0) = 0
+1360133 brk(0x560be4e9c000)             = 0x560be4e9c000
+1360133 mmap(0x203200000, 2097152, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_FIXED|MAP_ANONYMOUS, -1, 0) = 0x203200000
+1360133 ioctl(10, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x27, 0x38), 0x7ffea00c8430) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x57, 0x40), 0x7ffea00c8330) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c8420) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x57, 0x40), 0x7ffea00c8330) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x57, 0x40), 0x7ffea00c87f0) = 0
+1360133 mmap(NULL, 2097152, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_ANONYMOUS, -1, 0) = 0x7f6e5ce00000
+1360133 ioctl(10, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x27, 0x38), 0x7ffea00c88f0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x57, 0x40), 0x7ffea00c87f0) = 0
+1360133 brk(0x560be4ebd000)             = 0x560be4ebd000
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c7e10) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x57, 0x40), 0x7ffea00c7d20) = 0
+1360133 mmap(NULL, 2101248, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = 0x7f6e5cbff000
+1360133 munmap(0x7f6e5cbff000, 2101248) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c88e0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x57, 0x40), 0x7ffea00c87f0) = 0
+1360133 brk(0x560be4ede000)             = 0x560be4ede000
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c8680) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c7650) = 0
+1360133 openat(AT_FDCWD, "/dev/nvidiactl", O_RDWR|O_CLOEXEC) = 23
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x4e, 0x38), 0x7ffea00c8810) = 0
+1360133 mmap(0x203800000, 2097152, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_FIXED, 23, 0) = 0x203800000
+1360133 close(23)                       = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x57, 0x40), 0x7ffea00c8590) = 0
+1360133 brk(0x560be4f8f000)             = 0x560be4f8f000
+1360133 brk(0x560be504c000)             = 0x560be504c000
+1360133 brk(0x560be506d000)             = 0x560be506d000
+1360133 brk(0x560be508e000)             = 0x560be508e000
+1360133 brk(0x560be50af000)             = 0x560be50af000
+1360133 brk(0x560be50d0000)             = 0x560be50d0000
+1360133 brk(0x560be50f1000)             = 0x560be50f1000
+1360133 brk(0x560be5113000)             = 0x560be5113000
+1360133 brk(0x560be5134000)             = 0x560be5134000
+1360133 brk(0x560be5155000)             = 0x560be5155000
+1360133 brk(0x560be536b000)             = 0x560be536b000
+1360136 <... poll resumed>)             = 1 ([{fd=17, revents=POLLIN}])
+1360136 poll([{fd=15, events=POLLIN}, {fd=17, events=POLLIN}, {fd=19, events=POLLIN}, {fd=21, events=POLLIN}, {fd=22, events=POLLIN}], 5, 62) = 1 ([{fd=17, revents=POLLIN}])
+1360136 poll([{fd=15, events=POLLIN}, {fd=17, events=POLLIN}, {fd=19, events=POLLIN}, {fd=21, events=POLLIN}, {fd=22, events=POLLIN}], 5, 62 <unfinished ...>
+1360133 brk(0x560be5542000)             = 0x560be5542000
+1360136 <... poll resumed>)             = 1 ([{fd=17, revents=POLLIN}])
+1360136 poll([{fd=15, events=POLLIN}, {fd=17, events=POLLIN}, {fd=19, events=POLLIN}, {fd=21, events=POLLIN}, {fd=22, events=POLLIN}], 5, 61 <unfinished ...>
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c7dd0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x57, 0x40), 0x7ffea00c7ce0) = 0
+1360133 brk(0x560be5563000)             = 0x560be5563000
+1360133 brk(0x560be5584000)             = 0x560be5584000
+1360133 brk(0x560be55a5000)             = 0x560be55a5000
+1360133 brk(0x560be55c6000)             = 0x560be55c6000
+1360133 brk(0x560be57de000)             = 0x560be57de000
+1360133 brk(0x560be59e2000)             = 0x560be59e2000
+1360133 brk(0x560be5b69000)             = 0x560be5b69000
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c7dd0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x57, 0x40), 0x7ffea00c7ce0) = 0
+1360133 brk(0x560be5b96000)             = 0x560be5b96000
+1360133 brk(0x560be5da8000)             = 0x560be5da8000
+1360133 mmap(0x203a00000, 2097152, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_FIXED|MAP_ANONYMOUS, -1, 0) = 0x203a00000
+1360133 ioctl(10, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x27, 0x38), 0x7ffea00c8680) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x57, 0x40), 0x7ffea00c8580) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c9230) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c8380) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c7350) = 0
+1360133 openat(AT_FDCWD, "/dev/nvidiactl", O_RDWR|O_CLOEXEC) = 23
+1360136 <... poll resumed>)             = 1 ([{fd=17, revents=POLLIN}])
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x4e, 0x38), 0x7ffea00c8510) = 0
+1360136 poll([{fd=15, events=POLLIN}, {fd=17, events=POLLIN}, {fd=19, events=POLLIN}, {fd=21, events=POLLIN}, {fd=22, events=POLLIN}], 5, 54 <unfinished ...>
+1360133 mmap(0x203c00000, 6209536, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_FIXED, 23, 0) = 0x203c00000
+1360133 close(23)                       = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x57, 0x40), 0x7ffea00c8290) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c84c0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x57, 0x40), 0x7ffea00c83d0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c84a0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x57, 0x40), 0x7ffea00c83b0) = 0
+1360136 <... poll resumed>)             = 1 ([{fd=17, revents=POLLIN}])
+1360136 poll([{fd=15, events=POLLIN}, {fd=17, events=POLLIN}, {fd=19, events=POLLIN}, {fd=21, events=POLLIN}, {fd=22, events=POLLIN}], 5, 54) = 1 ([{fd=17, revents=POLLIN}])
+1360136 poll([{fd=15, events=POLLIN}, {fd=17, events=POLLIN}, {fd=19, events=POLLIN}, {fd=21, events=POLLIN}, {fd=22, events=POLLIN}], 5, 53 <unfinished ...>
+1360133 openat(AT_FDCWD, "/dev/nvidia0", O_RDWR|O_CLOEXEC) = 23
+1360133 ioctl(23, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0xc9, 0x4), 0x7ffea00c8f70) = 0
+1360133 ioctl(23, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0xce, 0x10), 0x7ffea00c8f60) = 0
+1360133 dup(23)                         = 24
+1360133 fcntl(24, F_SETFD, FD_CLOEXEC)  = 0
+1360133 ioctl(23, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c8f10) = 0
+1360133 write(15, "\1\0\0\0\0\0\0\0", 8) = 8
+1360136 <... poll resumed>)             = 1 ([{fd=15, revents=POLLIN}])
+1360133 futex(0x7ffea00c8fc8, FUTEX_WAIT_BITSET_PRIVATE|FUTEX_CLOCK_REALTIME, 0, {tv_sec=1796329419, tv_nsec=452576000}, FUTEX_BITSET_MATCH_ANY <unfinished ...>
+1360136 read(15, "\1\0\0\0\0\0\0\0", 8) = 8
+1360136 futex(0x7ffea00c8fc8, FUTEX_WAKE_PRIVATE, 2147483647 <unfinished ...>
+1360133 <... futex resumed>)            = 0
+1360136 <... futex resumed>)            = 1
+1360133 futex(0x7ffea00c8ff0, FUTEX_WAIT_PRIVATE, 2, NULL <unfinished ...>
+1360136 futex(0x7ffea00c8ff0, FUTEX_WAKE_PRIVATE, 1 <unfinished ...>
+1360133 <... futex resumed>)            = -1 EAGAIN (Resource temporarily unavailable)
+1360136 <... futex resumed>)            = 0
+1360133 futex(0x7ffea00c8ff0, FUTEX_WAKE_PRIVATE, 1 <unfinished ...>
+1360136 poll([{fd=15, events=POLLIN}, {fd=17, events=POLLIN}, {fd=19, events=POLLIN}, {fd=21, events=POLLIN}, {fd=22, events=POLLIN}, {fd=24, events=POLLIN}], 6, 53 <unfinished ...>
+1360133 <... futex resumed>)            = 0
+1360133 openat(AT_FDCWD, "/dev/nvidia0", O_RDWR|O_CLOEXEC) = 25
+1360133 ioctl(25, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0xc9, 0x4), 0x7ffea00c8f70) = 0
+1360133 ioctl(25, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0xce, 0x10), 0x7ffea00c8f60) = 0
+1360133 dup(25)                         = 26
+1360133 fcntl(26, F_SETFD, FD_CLOEXEC)  = 0
+1360133 ioctl(25, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c8f10) = 0
+1360133 write(15, "\1\0\0\0\0\0\0\0", 8) = 8
+1360133 futex(0x7ffea00c8fc8, FUTEX_WAIT_BITSET_PRIVATE|FUTEX_CLOCK_REALTIME, 0, {tv_sec=1796329419, tv_nsec=452912000}, FUTEX_BITSET_MATCH_ANY <unfinished ...>
+1360136 <... poll resumed>)             = 1 ([{fd=15, revents=POLLIN}])
+1360136 read(15, "\1\0\0\0\0\0\0\0", 8) = 8
+1360136 futex(0x7ffea00c8fc8, FUTEX_WAKE_PRIVATE, 2147483647 <unfinished ...>
+1360133 <... futex resumed>)            = 0
+1360136 <... futex resumed>)            = 1
+1360133 futex(0x7ffea00c8ff0, FUTEX_WAIT_PRIVATE, 2, NULL <unfinished ...>
+1360136 futex(0x7ffea00c8ff0, FUTEX_WAKE_PRIVATE, 1 <unfinished ...>
+1360133 <... futex resumed>)            = -1 EAGAIN (Resource temporarily unavailable)
+1360136 <... futex resumed>)            = 0
+1360133 futex(0x7ffea00c8ff0, FUTEX_WAKE_PRIVATE, 1 <unfinished ...>
+1360136 poll([{fd=15, events=POLLIN}, {fd=17, events=POLLIN}, {fd=19, events=POLLIN}, {fd=21, events=POLLIN}, {fd=22, events=POLLIN}, {fd=24, events=POLLIN}, {fd=26, events=POLLIN}], 7, 52 <unfinished ...>
+1360133 <... futex resumed>)            = 0
+1360133 openat(AT_FDCWD, "/dev/nvidia0", O_RDWR|O_CLOEXEC) = 27
+1360133 ioctl(27, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0xc9, 0x4), 0x7ffea00c8f70) = 0
+1360133 ioctl(27, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0xce, 0x10), 0x7ffea00c8f60) = 0
+1360133 dup(27)                         = 28
+1360133 fcntl(28, F_SETFD, FD_CLOEXEC)  = 0
+1360133 ioctl(27, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c8f10) = 0
+1360133 write(15, "\1\0\0\0\0\0\0\0", 8) = 8
+1360136 <... poll resumed>)             = 1 ([{fd=15, revents=POLLIN}])
+1360133 futex(0x7ffea00c8fc8, FUTEX_WAIT_BITSET_PRIVATE|FUTEX_CLOCK_REALTIME, 0, {tv_sec=1796329419, tv_nsec=453238000}, FUTEX_BITSET_MATCH_ANY <unfinished ...>
+1360136 read(15, "\1\0\0\0\0\0\0\0", 8) = 8
+1360136 futex(0x7ffea00c8fc8, FUTEX_WAKE_PRIVATE, 2147483647 <unfinished ...>
+1360133 <... futex resumed>)            = 0
+1360136 <... futex resumed>)            = 1
+1360133 futex(0x7ffea00c8ff0, FUTEX_WAIT_PRIVATE, 2, NULL <unfinished ...>
+1360136 futex(0x7ffea00c8ff0, FUTEX_WAKE_PRIVATE, 1 <unfinished ...>
+1360133 <... futex resumed>)            = -1 EAGAIN (Resource temporarily unavailable)
+1360136 <... futex resumed>)            = 0
+1360133 futex(0x7ffea00c8ff0, FUTEX_WAKE_PRIVATE, 1 <unfinished ...>
+1360136 poll([{fd=15, events=POLLIN}, {fd=17, events=POLLIN}, {fd=19, events=POLLIN}, {fd=21, events=POLLIN}, {fd=22, events=POLLIN}, {fd=24, events=POLLIN}, {fd=26, events=POLLIN}, {fd=28, events=POLLIN}], 8, 52 <unfinished ...>
+1360133 <... futex resumed>)            = 0
+1360133 openat(AT_FDCWD, "/dev/nvidia0", O_RDWR|O_CLOEXEC) = 29
+1360133 ioctl(29, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0xc9, 0x4), 0x7ffea00c8f70) = 0
+1360133 ioctl(29, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0xce, 0x10), 0x7ffea00c8f60) = 0
+1360133 dup(29)                         = 30
+1360133 fcntl(30, F_SETFD, FD_CLOEXEC)  = 0
+1360133 ioctl(29, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c8f10) = 0
+1360133 write(15, "\1\0\0\0\0\0\0\0", 8) = 8
+1360136 <... poll resumed>)             = 1 ([{fd=15, revents=POLLIN}])
+1360133 futex(0x7ffea00c8fc8, FUTEX_WAIT_BITSET_PRIVATE|FUTEX_CLOCK_REALTIME, 0, {tv_sec=1796329419, tv_nsec=453571000}, FUTEX_BITSET_MATCH_ANY <unfinished ...>
+1360136 read(15, "\1\0\0\0\0\0\0\0", 8) = 8
+1360136 futex(0x7ffea00c8fc8, FUTEX_WAKE_PRIVATE, 2147483647 <unfinished ...>
+1360133 <... futex resumed>)            = 0
+1360136 <... futex resumed>)            = 1
+1360133 futex(0x7ffea00c8ff0, FUTEX_WAIT_PRIVATE, 2, NULL <unfinished ...>
+1360136 futex(0x7ffea00c8ff0, FUTEX_WAKE_PRIVATE, 1 <unfinished ...>
+1360133 <... futex resumed>)            = -1 EAGAIN (Resource temporarily unavailable)
+1360136 <... futex resumed>)            = 0
+1360133 futex(0x7ffea00c8ff0, FUTEX_WAKE_PRIVATE, 1 <unfinished ...>
+1360136 poll([{fd=15, events=POLLIN}, {fd=17, events=POLLIN}, {fd=19, events=POLLIN}, {fd=21, events=POLLIN}, {fd=22, events=POLLIN}, {fd=24, events=POLLIN}, {fd=26, events=POLLIN}, {fd=28, events=POLLIN}, {fd=30, events=POLLIN}], 9, 52 <unfinished ...>
+1360133 <... futex resumed>)            = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c7eb0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c7f60) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c8200) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c8660) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x57, 0x40), 0x7ffea00c8570) = 0
+1360133 brk(0x560be5e36000)             = 0x560be5e36000
+1360133 brk(0x560be5e6e000)             = 0x560be5e6e000
+1360133 brk(0x560be5ede000)             = 0x560be5ede000
+1360133 brk(0x560be5f44000)             = 0x560be5f44000
+1360133 brk(0x560be5f89000)             = 0x560be5f89000
+1360133 openat(AT_FDCWD, "/etc/localtime", O_RDONLY|O_CLOEXEC) = 31
+1360133 fstat(31, {st_mode=S_IFREG|0644, st_size=2852, ...}) = 0
+1360133 fstat(31, {st_mode=S_IFREG|0644, st_size=2852, ...}) = 0
+1360133 read(31, "TZif2\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\6\0\0\0\6\0\0\0\0"..., 4096) = 2852
+1360133 lseek(31, -1810, SEEK_CUR)      = 1042
+1360133 read(31, "TZif2\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\6\0\0\0\6\0\0\0\0"..., 4096) = 1810
+1360133 lseek(31, 2851, SEEK_SET)       = 2851
+1360133 close(31)                       = 0
+1360133 getpid()                        = 1360133
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2a, 0x20), 0x7ffea00c8200) = 0
+1360133 openat(AT_FDCWD, "/sys/devices/system/cpu/online", O_RDONLY|O_CLOEXEC) = 31
+1360133 read(31, "0-23\n", 1024)        = 5
+1360133 close(31)                       = 0
+1360133 mmap(NULL, 3153920, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = 0x7f6e5cafe000
+1360133 openat(AT_FDCWD, "/proc/self/task/1360136/comm", O_WRONLY|O_CREAT|O_TRUNC, 0666) = 31
+1360133 fstat(31, {st_mode=S_IFREG|0644, st_size=0, ...}) = 0
+1360133 write(31, "cuda-EvtHandlr", 14) = 14
+1360133 close(31)                       = 0
+1360133 pipe2([31, 32], O_CLOEXEC)      = 0
+1360133 fcntl(31, F_SETFL, O_RDONLY|O_NONBLOCK) = 0
+1360133 fcntl(32, F_SETFL, O_RDONLY|O_NONBLOCK) = 0
+1360133 eventfd2(0, EFD_CLOEXEC|EFD_NONBLOCK) = 33
+1360133 fcntl(33, F_SETFL, O_RDONLY|O_NONBLOCK) = 0
+1360133 mmap(NULL, 8392704, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_STACK, -1, 0) = 0x7f6e5c2fd000
+1360133 madvise(0x7f6e5c2fd000, 4096, MADV_GUARD_INSTALL) = 0
+1360133 rt_sigprocmask(SIG_BLOCK, ~[], [], 8) = 0
+1360133 clone3({flags=CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM|CLONE_SETTLS|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID, child_tid=0x7f6e5cafd628, parent_tid=0x7f6e5cafd2d0, exit_signal=0, stack=0x7f6e5c2fd000, stack_size=0x7fd940, tls=0x7f6e5cafd000} => {parent_tid=[1360144]}, 88) = 1360144
+1360133 rt_sigprocmask(SIG_SETMASK, [] <unfinished ...>
+1360144 rseq({cpu_id_start=0, cpu_id=RSEQ_CPU_ID_UNINITIALIZED, rseq_cs=NULL, flags=0, node_id=0, mm_cid=0, slice_ctrl={request=0, granted=0, __reserved=0}, __reserved=0}, 33, 0, 0x53053053 <unfinished ...>
+1360133 <... rt_sigprocmask resumed>, NULL, 8) = 0
+1360144 <... rseq resumed>)             = 0
+1360133 pipe2( <unfinished ...>
+1360144 set_robust_list(0x7f6e5cafd2e0, 24 <unfinished ...>
+1360133 <... pipe2 resumed>[34, 35], O_CLOEXEC) = 0
+1360144 <... set_robust_list resumed>)  = 0
+1360133 fcntl(34, F_SETFL, O_RDONLY|O_NONBLOCK <unfinished ...>
+1360144 rt_sigprocmask(SIG_SETMASK, [] <unfinished ...>
+1360133 <... fcntl resumed>)            = 0
+1360144 <... rt_sigprocmask resumed>, NULL, 8) = 0
+1360133 fcntl(35, F_SETFL, O_RDONLY|O_NONBLOCK <unfinished ...>
+1360144 gettid( <unfinished ...>
+1360133 <... fcntl resumed>)            = 0
+1360144 <... gettid resumed>)           = 1360144
+1360133 write(33, "\1\0\0\0\0\0\0\0", 8 <unfinished ...>
+1360144 mmap(0x7f6c50000000, 67108864, PROT_NONE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0 <unfinished ...>
+1360133 <... write resumed>)            = 8
+1360133 futex(0x7ffea00c9228, FUTEX_WAIT_BITSET_PRIVATE|FUTEX_CLOCK_REALTIME, 0, {tv_sec=1796329419, tv_nsec=455658000}, FUTEX_BITSET_MATCH_ANY <unfinished ...>
+1360144 <... mmap resumed>)             = 0x7f6c50000000
+1360144 mprotect(0x7f6c50000000, 135168, PROT_READ|PROT_WRITE) = 0
+1360144 poll([{fd=33, events=POLLIN}], 1, 100) = 1 ([{fd=33, revents=POLLIN}])
+1360144 read(33, "\1\0\0\0\0\0\0\0", 8) = 8
+1360144 futex(0x7ffea00c9228, FUTEX_WAKE_PRIVATE, 2147483647) = 1
+1360133 <... futex resumed>)            = 0
+1360144 poll([{fd=33, events=POLLIN}, {fd=34, events=POLLIN}], 2, 100 <unfinished ...>
+1360133 futex(0x7ffea00c9250, FUTEX_WAKE_PRIVATE, 1) = 0
+1360133 write(15, "\1\0\0\0\0\0\0\0", 8) = 8
+1360133 futex(0x7ffea00c9228, FUTEX_WAIT_BITSET_PRIVATE|FUTEX_CLOCK_REALTIME, 0, {tv_sec=1796329419, tv_nsec=455725000}, FUTEX_BITSET_MATCH_ANY <unfinished ...>
+1360136 <... poll resumed>)             = 1 ([{fd=15, revents=POLLIN}])
+1360136 read(15, "\1\0\0\0\0\0\0\0", 8) = 8
+1360136 futex(0x7ffea00c9228, FUTEX_WAKE_PRIVATE, 2147483647 <unfinished ...>
+1360133 <... futex resumed>)            = 0
+1360136 <... futex resumed>)            = 1
+1360133 futex(0x7ffea00c9250, FUTEX_WAIT_PRIVATE, 2, NULL <unfinished ...>
+1360136 futex(0x7ffea00c9250, FUTEX_WAKE_PRIVATE, 1 <unfinished ...>
+1360133 <... futex resumed>)            = -1 EAGAIN (Resource temporarily unavailable)
+1360136 <... futex resumed>)            = 0
+1360133 futex(0x7ffea00c9250, FUTEX_WAKE_PRIVATE, 1 <unfinished ...>
+1360136 poll([{fd=15, events=POLLIN}, {fd=17, events=POLLIN}, {fd=19, events=POLLIN}, {fd=21, events=POLLIN}, {fd=22, events=POLLIN}, {fd=24, events=POLLIN}, {fd=26, events=POLLIN}, {fd=28, events=POLLIN}, {fd=30, events=POLLIN}, {fd=31, events=POLLIN}], 10, 50 <unfinished ...>
+1360133 <... futex resumed>)            = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c9190) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x57, 0x40), 0x7ffea00c90a0) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x2b, 0x30), 0x7ffea00c9190) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x57, 0x40), 0x7ffea00c90a0) = 0
+1360136 <... poll resumed>)             = 1 ([{fd=17, revents=POLLIN}])
+1360136 poll([{fd=15, events=POLLIN}, {fd=17, events=POLLIN}, {fd=19, events=POLLIN}, {fd=21, events=POLLIN}, {fd=22, events=POLLIN}, {fd=24, events=POLLIN}, {fd=26, events=POLLIN}, {fd=28, events=POLLIN}, {fd=30, events=POLLIN}, {fd=31, events=POLLIN}], 10, 45) = 1 ([{fd=17, revents=POLLIN}])
+1360136 poll([{fd=15, events=POLLIN}, {fd=17, events=POLLIN}, {fd=19, events=POLLIN}, {fd=21, events=POLLIN}, {fd=22, events=POLLIN}, {fd=24, events=POLLIN}, {fd=26, events=POLLIN}, {fd=28, events=POLLIN}, {fd=30, events=POLLIN}, {fd=31, events=POLLIN}], 10, 45) = 1 ([{fd=17, revents=POLLIN}])
+1360136 poll([{fd=15, events=POLLIN}, {fd=17, events=POLLIN}, {fd=19, events=POLLIN}, {fd=21, events=POLLIN}, {fd=22, events=POLLIN}, {fd=24, events=POLLIN}, {fd=26, events=POLLIN}, {fd=28, events=POLLIN}, {fd=30, events=POLLIN}, {fd=31, events=POLLIN}], 10, 44 <unfinished ...>
+1360133 fstat(1, {st_mode=S_IFREG|0644, st_size=116, ...}) = 0
+1360133 futex(0x7f6e66067d34, FUTEX_WAKE_PRIVATE, 2147483647) = 0
+1360133 gettid()                        = 1360133
+1360133 mmap(0x204200000, 2097152, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_FIXED|MAP_ANONYMOUS, -1, 0) = 0x204200000
+1360133 ioctl(10, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x27, 0x38), 0x7ffea00c9130) = 0
+1360133 ioctl(8, _IOC(_IOC_READ|_IOC_WRITE, 0x46, 0x57, 0x40), 0x7ffea00c9030) = 0
+1360133 write(1, "malloc 0 0 last=no error h[999]="..., 104) = 104
+1360133 exit_group(0)                   = ?
+1360144 <... poll resumed> <unfinished ...>) = ?
+1360136 <... poll resumed> <unfinished ...>) = ?
+1360135 <... futex resumed>)            = ?
+1360134 <... poll resumed> <unfinished ...>) = ?
+1360144 +++ exited with 0 +++
+1360136 +++ exited with 0 +++
+1360135 +++ exited with 0 +++
+1360134 +++ exited with 0 +++
+1360133 +++ exited with 0 +++
