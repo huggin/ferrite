@@ -105,8 +105,12 @@ fn exec_depth(f: &mut TrapFrame, path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<
         let line: Vec<u8> = line.iter().copied().skip_while(|c| *c == b' ' || *c == b'\t').collect();
         let mut parts = line.splitn(2, |c| *c == b' ' || *c == b'\t');
         let interp = parts.next().unwrap_or(b"").to_vec();
-        if interp.is_empty() { return Err(ENOEXEC) }
-        let arg = parts.next().map(|a| { let mut a = a.to_vec(); while matches!(a.last(), Some(b' ' | b'\t' | b'\r')) { a.pop(); } a }).filter(|a| !a.is_empty());
+        if interp.is_empty() { return Err(EACCES) }
+        let arg = parts.next().map(|a| {
+            let mut a: Vec<u8> = a.iter().copied().skip_while(|c| *c == b' ' || *c == b'\t').collect();
+            while matches!(a.last(), Some(b' ' | b'\t' | b'\r')) { a.pop(); }
+            a
+        }).filter(|a| !a.is_empty());
         let mut nargv = alloc::vec![interp.clone()];
         if let Some(a) = arg { nargv.push(a); }
         nargv.push(path.to_vec());
@@ -115,8 +119,17 @@ fn exec_depth(f: &mut TrapFrame, path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<
         return exec_depth(f, &interp, nargv, envp, depth + 1);
     }
     if n < 64 || &head[..4] != b"\x7fELF" { return Err(ENOEXEC) }
+    if let Some(tf) = inode.as_any().downcast_ref::<fs::tmpfs::TmpFile>() { tf.deny_write()?; }
 
-    let mm = Mm::new()?;
+    let mm = match Mm::new() {
+        Ok(m) => m,
+        Err(e) => { if let Some(tf) = inode.as_any().downcast_ref::<fs::tmpfs::TmpFile>() { tf.allow_write(); } return Err(e) }
+    };
+    {
+        let mut inner = mm.inner.lock();
+        inner.exe = Some(inode.clone());
+        inner.exe_path = canon.clone();
+    }
     let main = load_elf(&mm, &inode, false)?;
     let mut entry = main.entry;
     let mut interp_base = 0;
@@ -132,8 +145,6 @@ fn exec_depth(f: &mut TrapFrame, path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<
         let brk = (main.end + 4095) & !4095;
         inner.brk_start = brk;
         inner.brk = brk;
-        inner.exe = Some(inode.clone());
-        inner.exe_path = canon.clone();
     }
     mm.mmap(STACK_TOP - STACK_SIZE, STACK_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED | MAP_GROWSDOWN, None, 0, VmaName::Stack)?;
     let vdso = crate::vdso::map(&mm)?;

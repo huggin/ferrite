@@ -88,7 +88,7 @@ fn iovecs(iov: u64, cnt: usize) -> KResult<Vec<(u64, usize)>> {
     let mut v = Vec::with_capacity(cnt);
     for i in 0..cnt {
         let e: [u64; 2] = uaccess::read(iov + i as u64 * 16)?;
-        if e[1] as i64 > isize::MAX as i64 { return Err(EINVAL) }
+        if (e[1] as isize) < 0 { return Err(EINVAL) }
         v.push((e[0], e[1] as usize));
     }
     Ok(v)
@@ -167,8 +167,9 @@ pub fn open_path(dirfd: i32, p: &[u8], flags: u32, mode: u32) -> KResult<Arc<Fil
         if (acc != O_WRONLY && bits & 4 == 0) || (acc != O_RDONLY && bits & 2 == 0) { return Err(EACCES) }
     }
     if m == S_IFREG {
-        if flags & O_TRUNC != 0 && acc != O_RDONLY { inode.truncate(0)?; }
-        return File::new(inode, flags, canon);
+        let f = File::new(inode, flags, canon)?;
+        if flags & O_TRUNC != 0 && acc != O_RDONLY { f.inode.truncate(0)?; }
+        return Ok(f);
     }
     // magic /proc/self/fd links reopen the same object
     if let Some(l) = inode.as_any().downcast_ref::<fs::proc::FdLink>() {
@@ -225,6 +226,7 @@ pub fn sys_dup(fd: i32) -> R {
     Ok(t.alloc(f, false)? as i64)
 }
 pub fn sys_dup3(old: i32, new: i32, flags: u32, dup2: bool) -> R {
+    if !dup2 && flags & !O_CLOEXEC != 0 { return Err(EINVAL) }
     let ft = current().files();
     let mut t = ft.lock();
     let f = t.get(old)?;
@@ -237,6 +239,7 @@ pub fn sys_dup3(old: i32, new: i32, flags: u32, dup2: bool) -> R {
 }
 
 pub fn sys_pipe2(fds: u64, flags: u32) -> R {
+    if flags & !(O_CLOEXEC | O_NONBLOCK | 0o40000) != 0 { return Err(EINVAL) }
     let p = pipe::Pipe::new();
     let r = File::new(p.clone(), O_RDONLY | (flags & O_NONBLOCK), Vec::new())?;
     let w = File::new(p, O_WRONLY | (flags & O_NONBLOCK), Vec::new())?;
@@ -387,6 +390,7 @@ pub fn sys_fstatfs(fd: i32, buf: u64) -> R { let f = file(fd)?; statfs_for(&f.in
 pub fn sys_getdents(fd: i32, buf: u64, len: usize, is64: bool) -> R {
     let f = file(fd)?;
     if !f.inode.is_dir() { return Err(ENOTDIR) }
+    if f.inode.stat().nlink == 0 { return Err(ENOENT) }
     let mut pos = f.pos.lock();
     let mut out: Vec<u8> = Vec::with_capacity(len.min(32768));
     loop {
@@ -414,7 +418,8 @@ pub fn sys_getdents(fd: i32, buf: u64, len: usize, is64: bool) -> R {
 }
 
 pub fn sys_getcwd(buf: u64, size: usize) -> R {
-    let (_, p) = current().cwd();
+    let (cwd, p) = current().cwd();
+    if cwd.stat().nlink == 0 { return Err(ENOENT) }
     if p.len() + 1 > size { return Err(ERANGE) }
     uaccess::copy_to_user(buf, &p)?;
     uaccess::copy_to_user(buf + p.len() as u64, &[0])?;
@@ -451,7 +456,9 @@ pub fn sys_mknodat(dirfd: i32, path: u64, mode: u32, dev: u64) -> R {
 }
 
 pub fn sys_unlinkat(dirfd: i32, path: u64, flags: u32) -> R {
+    if flags & !AT_REMOVEDIR != 0 { return Err(EINVAL) }
     let p = path_arg(path)?;
+    if flags & AT_REMOVEDIR != 0 && !p.is_empty() && p.iter().all(|&c| c == b'/') { return Err(EBUSY) }
     let (d, _, name) = fs::resolve_parent(start_at(dirfd, &p)?, &p)?;
     if flags & AT_REMOVEDIR != 0 {
         if name == b"." { return Err(EINVAL) }
@@ -660,7 +667,7 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, _flags: u64, _data: u64) ->
     let source = if src != 0 { read_cstr(src, 4096)? } else { b"none".to_vec() };
     let (root, name): (Arc<dyn Inode>, &'static str) = match &typ[..] {
         b"proc" => (fs::proc::new_root(), "proc"),
-        b"tmpfs" | b"ramfs" => (tmpfs::TmpDir::new_root(), "tmpfs"),
+        b"tmpfs" | b"ramfs" => (tmpfs::TmpDir::new_root_mode(0o1777), "tmpfs"),
         b"devtmpfs" => (DEVTMPFS.get().clone(), "devtmpfs"),
         b"sysfs" => (crate::sysfs::root(), "sysfs"),
         b"devpts" => (tmpfs::TmpDir::new_root(), "devpts"),

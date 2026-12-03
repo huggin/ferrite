@@ -13,6 +13,7 @@ static TABLE: SpinLock<BTreeMap<(u64, u64), Vec<Arc<Waiter>>>> = SpinLock::new(B
 static FUTEX_WQ: WaitQueue = WaitQueue::new();
 
 fn key(addr: u64, private: bool) -> KResult<(u64, u64)> {
+    if addr & 3 != 0 { return Err(EINVAL) }
     let cur = current();
     if private { return Ok((cur.mm_pml4(), addr)) }
     // shared: physical address so different mappings meet

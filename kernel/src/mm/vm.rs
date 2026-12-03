@@ -100,6 +100,9 @@ impl Mm {
             ci.brk = inner.brk;
             ci.mmap_base = inner.mmap_base;
             ci.exe = inner.exe.clone();
+            if let Some(ref e) = ci.exe {
+                if let Some(tf) = e.as_any().downcast_ref::<crate::fs::tmpfs::TmpFile>() { let _ = tf.deny_write(); }
+            }
             ci.exe_path = inner.exe_path.clone();
             ci.arg = inner.arg;
             ci.env = inner.env;
@@ -363,6 +366,9 @@ impl Mm {
 
 impl Drop for Mm {
     fn drop(&mut self) {
+        if let Some(ref e) = self.inner.get_mut().exe {
+            if let Some(tf) = e.as_any().downcast_ref::<crate::fs::tmpfs::TmpFile>() { tf.allow_write(); }
+        }
         let t = table(self.pml4);
         for i in 0..256 {
             if t[i] & P != 0 { free_level(t[i] & ADDR_MASK, 3); }

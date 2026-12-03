@@ -40,6 +40,7 @@ pub struct Process {
     ppid: core::sync::atomic::AtomicI32,
     /// Effective uid, kept beside `inner.creds.euid` for lock-free root check in open.
     euid: AtomicU32,
+    pub nice: core::sync::atomic::AtomicI32,
 }
 
 static PROCS: SpinLock<BTreeMap<i32, Weak<Process>>> = SpinLock::new(BTreeMap::new());
@@ -68,6 +69,7 @@ impl Process {
         let p = Arc::new(Process {
             pid, ppid: core::sync::atomic::AtomicI32::new(ppid),
             euid: AtomicU32::new(0),
+            nice: core::sync::atomic::AtomicI32::new(0),
             inner: SpinLock::new(ProcInner {
                 parent, children: Vec::new(), threads: Vec::new(), pgid, sid, exit_status: None, exit_signal: 17,
                 group_exiting: None, creds: Creds::default(), stop_report: None, rlimits: default_rlimits(), cutime: 0, ctty: false,
@@ -141,6 +143,7 @@ pub fn clone(f: &TrapFrame, a: CloneArgs) -> KResult<i32> {
             let mut ni = p.inner.lock();
             ni.creds = creds; ni.rlimits = rl; ni.exit_signal = a.exit_signal; ni.ctty = ctty;
             p.set_euid(creds.euid);
+            p.nice.store(cur.proc.nice.load(Ordering::Relaxed), Ordering::Relaxed);
         }
         *p.sigactions.lock() = *cur.proc.sigactions.lock();
         if let Some(par) = parent.upgrade() { par.inner.lock().children.push(p.clone()); }

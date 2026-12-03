@@ -13,7 +13,9 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -
     let mm = current().mm();
     let mut fl = flags;
     if kind == 3 { fl = (fl & !3) | MAP_SHARED; }
-    let file = if flags & MAP_ANONYMOUS != 0 { None } else {
+    let file = if flags & MAP_ANONYMOUS != 0 {
+        if fl & MAP_SHARED != 0 { Some(crate::fs::tmpfs::TmpFile::new(0o600) as alloc::sync::Arc<dyn crate::fs::Inode>) } else { None }
+    } else {
         let f = super::fs::file(fd)?;
         let m = f.inode.mode() & S_IFMT;
         if m == S_IFCHR && f.inode.get_page(0).is_err() {

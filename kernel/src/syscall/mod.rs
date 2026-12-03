@@ -152,8 +152,8 @@ fn dispatch(f: &mut TrapFrame, nr: u64, a: [u64; 6]) -> R {
         135 => Ok(0), // personality
         137 => sys_statfs(a[0], a[1]),
         138 => sys_fstatfs(i(a[0]), a[1]),
-        140 => Ok(20),
-        141 => Ok(0),
+        140 => sys_getpriority(i(a[0]), i(a[1])),
+        141 => sys_setpriority(i(a[0]), i(a[1]), i(a[2])),
         142..=148 => sys_sched_misc(nr, a),
         149 | 150 | 151 | 152 => Ok(0), // mlock family
         157 => sys_prctl(a[0] as u32, a[1], a[2]),
@@ -233,6 +233,8 @@ fn dispatch(f: &mut TrapFrame, nr: u64, a: [u64; 6]) -> R {
         322 => sys_execve(f, i(a[0]), a[1], a[2], a[3], a[4] as u32),
         324 => Ok(0), // membarrier
         326 => sys_copy_file_range(i(a[0]), a[1], i(a[2]), a[3], a[4] as usize),
+        327 => { if a[5] & !0x3f != 0 { Err(EOPNOTSUPP) } else { let o = a[3] as i64; sys_readv(i(a[0]), a[1], a[2] as usize, if o == -1 { None } else { Some(o) }) } }
+        328 => { if a[5] & !0x3f != 0 { Err(EOPNOTSUPP) } else { let o = a[3] as i64; sys_writev(i(a[0]), a[1], a[2] as usize, if o == -1 { None } else { Some(o) }) } }
         332 => sys_statx(i(a[0]), a[1], a[2] as u32, a[3] as u32, a[4]),
         334 => Err(ENOSYS), // rseq: glibc copes
         424 => sys_pidfd_send_signal(i(a[0]), a[1] as u32),

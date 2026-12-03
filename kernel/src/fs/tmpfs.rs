@@ -41,12 +41,30 @@ macro_rules! meta_ops {
 
 // ---------------- regular files ----------------
 
-pub struct TmpFile { pub meta: SpinLock<Meta>, data: SpinLock<FileData> }
+pub struct TmpFile {
+    pub meta: SpinLock<Meta>,
+    data: SpinLock<FileData>,
+    writers: core::sync::atomic::AtomicU32,
+    exec_count: core::sync::atomic::AtomicU32,
+}
 struct FileData { pages: Vec<usize>, size: u64 }
 
 impl TmpFile {
     pub fn new(mode: u32) -> Arc<Self> {
-        Arc::new(TmpFile { meta: SpinLock::new(Meta::new(S_IFREG | (mode & 0o7777))), data: SpinLock::new(FileData { pages: Vec::new(), size: 0 }) })
+        Arc::new(TmpFile {
+            meta: SpinLock::new(Meta::new(S_IFREG | (mode & 0o7777))),
+            data: SpinLock::new(FileData { pages: Vec::new(), size: 0 }),
+            writers: core::sync::atomic::AtomicU32::new(0),
+            exec_count: core::sync::atomic::AtomicU32::new(0),
+        })
+    }
+    pub fn deny_write(&self) -> KResult<()> {
+        if self.writers.load(core::sync::atomic::Ordering::Acquire) > 0 { return Err(ETXTBSY) }
+        self.exec_count.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        Ok(())
+    }
+    pub fn allow_write(&self) {
+        self.exec_count.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
     }
     /// Fill from a kernel buffer (initramfs unpack).
     pub fn set_contents(&self, bytes: &[u8]) {
@@ -160,18 +178,55 @@ impl Inode for TmpFile {
         frame::get(p);
         Ok(p)
     }
+    fn on_open(&self, flags: u32) -> KResult<()> {
+        if flags & O_ACCMODE != O_RDONLY && flags & O_PATH == 0 {
+            if self.exec_count.load(core::sync::atomic::Ordering::Acquire) > 0 { return Err(ETXTBSY) }
+            self.writers.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        }
+        Ok(())
+    }
+    fn on_close(&self, flags: u32) {
+        if flags & O_ACCMODE != O_RDONLY && flags & O_PATH == 0 {
+            self.writers.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+        }
+    }
     meta_ops!();
 }
 
 // ---------------- directories ----------------
 
-pub struct TmpDir { pub meta: SpinLock<Meta>, entries: SpinLock<DirMap>, parent: SpinLock<Weak<dyn Inode>>, me: Weak<TmpDir> }
+struct TmpDirEntries {
+    by_name: BTreeMap<Vec<u8>, (u64, Arc<dyn Inode>)>,
+    by_cookie: BTreeMap<u64, Vec<u8>>,
+    next_cookie: u64,
+}
+impl TmpDirEntries {
+    fn new() -> Self { Self { by_name: BTreeMap::new(), by_cookie: BTreeMap::new(), next_cookie: 2 } }
+    fn insert(&mut self, name: Vec<u8>, i: Arc<dyn Inode>) {
+        if let Some((old_c, _)) = self.by_name.remove(&name) { self.by_cookie.remove(&old_c); }
+        let c = self.next_cookie;
+        self.next_cookie += 1;
+        self.by_cookie.insert(c, name.clone());
+        self.by_name.insert(name, (c, i));
+    }
+    fn remove(&mut self, name: &[u8]) -> Option<Arc<dyn Inode>> {
+        let (c, i) = self.by_name.remove(name)?;
+        self.by_cookie.remove(&c);
+        Some(i)
+    }
+    fn get(&self, name: &[u8]) -> Option<&Arc<dyn Inode>> { self.by_name.get(name).map(|(_, i)| i) }
+    fn contains_key(&self, name: &[u8]) -> bool { self.by_name.contains_key(name) }
+    fn is_empty(&self) -> bool { self.by_name.is_empty() }
+}
+
+pub struct TmpDir { pub meta: SpinLock<Meta>, entries: SpinLock<TmpDirEntries>, parent: SpinLock<Weak<dyn Inode>>, me: Weak<TmpDir> }
 
 impl TmpDir {
-    pub fn new_root() -> Arc<Self> {
+    pub fn new_root() -> Arc<Self> { Self::new_root_mode(0o755) }
+    pub fn new_root_mode(mode: u32) -> Arc<Self> {
         let d = Arc::new_cyclic(|me: &Weak<TmpDir>| TmpDir {
-            meta: SpinLock::new(Meta { nlink: 2, ..Meta::new(S_IFDIR | 0o755) }),
-            entries: SpinLock::new(DirMap::new()),
+            meta: SpinLock::new(Meta { nlink: 2, ..Meta::new(S_IFDIR | (mode & 0o7777)) }),
+            entries: SpinLock::new(TmpDirEntries::new()),
             parent: SpinLock::new(Weak::<TmpDir>::new()),
             me: me.clone(),
         });
@@ -181,7 +236,7 @@ impl TmpDir {
         let w: Weak<dyn Inode> = Arc::downgrade(parent) as Weak<dyn Inode>;
         Arc::new_cyclic(|me: &Weak<TmpDir>| TmpDir {
             meta: SpinLock::new(Meta { nlink: 2, ..Meta::new(S_IFDIR | (mode & 0o7777)) }),
-            entries: SpinLock::new(DirMap::new()),
+            entries: SpinLock::new(TmpDirEntries::new()),
             parent: SpinLock::new(w),
             me: me.clone(),
         })
@@ -193,14 +248,19 @@ impl TmpDir {
 }
 
 impl Inode for TmpDir {
-    fn stat(&self) -> Stat { self.meta.lock().stat(4096) }
+    fn stat(&self) -> Stat {
+        let sz = (2 + self.entries.lock().by_name.len()) as u64 * 20;
+        self.meta.lock().stat(sz)
+    }
     fn mode(&self) -> u32 { self.meta.lock().mode }
     fn kind(&self) -> u32 { S_IFDIR }
     fn seekable(&self) -> bool { true }
     fn lookup(&self, name: &[u8]) -> KResult<Arc<dyn Inode>> {
+        if self.meta.lock().nlink == 0 { return Err(ENOENT) }
         self.entries.lock().get(name).cloned().ok_or(ENOENT)
     }
     fn create(&self, name: &[u8], mode: u32, rdev: u64) -> KResult<Arc<dyn Inode>> {
+        if self.meta.lock().nlink == 0 { return Err(ENOENT) }
         let mut e = self.entries.lock();
         if e.contains_key(name) { return Err(EEXIST) }
         let i: Arc<dyn Inode> = match mode & S_IFMT {
@@ -217,6 +277,7 @@ impl Inode for TmpDir {
         Ok(i)
     }
     fn link(&self, name: &[u8], target: &Arc<dyn Inode>) -> KResult<()> {
+        if self.meta.lock().nlink == 0 { return Err(ENOENT) }
         let mut e = self.entries.lock();
         if e.contains_key(name) { return Err(EEXIST) }
         if let Some(f) = target.as_any().downcast_ref::<TmpFile>() { f.meta.lock().nlink += 1; }
@@ -279,6 +340,7 @@ impl Inode for TmpDir {
         Ok(())
     }
     fn symlink(&self, name: &[u8], target: &[u8]) -> KResult<Arc<dyn Inode>> {
+        if self.meta.lock().nlink == 0 { return Err(ENOENT) }
         let mut e = self.entries.lock();
         if e.contains_key(name) { return Err(EEXIST) }
         let s: Arc<dyn Inode> = Arc::new(Symlink { meta: SpinLock::new(Meta::new(S_IFLNK | 0o777)), target: target.to_vec() });
@@ -288,6 +350,7 @@ impl Inode for TmpDir {
         Ok(s)
     }
     fn readdir(&self, pos: u64) -> KResult<Option<(DirEntry, u64)>> {
+        if self.meta.lock().nlink == 0 { return Ok(None) }
         match pos {
             0 => return Ok(Some((DirEntry { ino: self.meta.lock().ino, typ: DT_DIR, name: b".".to_vec() }, 1))),
             1 => {
@@ -297,8 +360,12 @@ impl Inode for TmpDir {
             _ => {}
         }
         let e = self.entries.lock();
-        match e.iter().nth((pos - 2) as usize) {
-            Some((n, i)) => { let st = i.stat(); Ok(Some((DirEntry { ino: st.ino, typ: dt_of(st.mode), name: n.clone() }, pos + 1))) }
+        match e.by_cookie.range(pos..).next() {
+            Some((&cookie, name)) => {
+                let i = e.get(name).unwrap();
+                let st = i.stat();
+                Ok(Some((DirEntry { ino: st.ino, typ: dt_of(st.mode), name: name.clone() }, cookie + 1)))
+            }
             None => Ok(None),
         }
     }

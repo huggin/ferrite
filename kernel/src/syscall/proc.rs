@@ -33,6 +33,7 @@ pub fn sys_execve(f: &mut TrapFrame, dirfd: i32, path: u64, argv: u64, envp: u64
 }
 
 pub fn sys_wait4(pid: i32, status: u64, options: u32, rusage: u64) -> R {
+    if options & !(WNOHANG | WUNTRACED | WCONTINUED | WALL | WCLONE | 0x2000_0000) != 0 { return Err(EINVAL) }
     let target = if pid == -1 { WaitTarget::Any } else if pid > 0 { WaitTarget::Pid(pid) } else if pid == 0 { WaitTarget::Pgid(current().proc.pgid()) } else { WaitTarget::Pgid(-pid) };
     let (p, st, _) = process::wait(target, options | WEXITED)?;
     if p > 0 && status != 0 { uaccess::write(status, &st)?; }
@@ -305,11 +306,25 @@ pub fn sys_prlimit(pid: i32, res: u32, new: u64, old: u64) -> R {
     Ok(0)
 }
 
-pub fn sys_getrusage(_who: i32, buf: u64) -> R {
+pub fn sys_getrusage(who: i32, buf: u64) -> R {
+    if who != 0 && who != -1 && who != 1 { return Err(EINVAL) }
     let mut b = [0u64; 18];
     let t = crate::time::now();
     b[0] = t / 1_000_000_000; b[1] = (t / 1000) % 1_000_000;
     uaccess::write(buf, &b)?;
+    Ok(0)
+}
+pub fn sys_getpriority(which: i32, who: i32) -> R {
+    if which < 0 || which > 2 { return Err(EINVAL) }
+    let p = if who == 0 { current().proc.clone() } else { process::find_proc(who).ok_or(ESRCH)? };
+    Ok((20 - p.nice.load(Ordering::Relaxed)) as i64)
+}
+pub fn sys_setpriority(which: i32, who: i32, prio: i32) -> R {
+    if which < 0 || which > 2 { return Err(EINVAL) }
+    let p = if who == 0 { current().proc.clone() } else { process::find_proc(who).ok_or(ESRCH)? };
+    let clamped = prio.clamp(-20, 19);
+    if clamped < p.nice.load(Ordering::Relaxed) && current().proc.euid() != 0 { return Err(EACCES) }
+    p.nice.store(clamped, Ordering::Relaxed);
     Ok(0)
 }
 pub fn sys_times(buf: u64) -> R {

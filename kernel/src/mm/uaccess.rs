@@ -198,7 +198,7 @@ pub fn read_strv(addr: u64) -> KResult<Vec<Vec<u8>>> {
     for i in 0.. {
         let p: u64 = read(addr + i * 8)?;
         if p == 0 { break }
-        let s = read_cstr(p, 128 * 1024)?;
+        let s = read_cstr(p, 128 * 1024).map_err(|e| if e == ENAMETOOLONG { E2BIG } else { e })?;
         total += s.len() + 1;
         if total > 2 * 1024 * 1024 { return Err(E2BIG) }
         v.push(s);
