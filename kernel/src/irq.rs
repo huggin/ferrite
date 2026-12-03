@@ -59,8 +59,29 @@ pub fn eoi() { unsafe { wrmsr(X2APIC_EOI, 0) } }
 
 pub fn set_deadline(tsc: u64) { unsafe { wrmsr(MSR_TSC_DEADLINE, tsc) } }
 
+/// MSI/MSI-X vectors: 56..=63 (32..=55 belong to the IOAPIC's 24 GSIs).
+pub const MSI_FIRST: u8 = 56;
+static MSI: [core::sync::atomic::AtomicUsize; 8] = [const { core::sync::atomic::AtomicUsize::new(0) }; 8];
+
+/// Claim a free MSI vector that calls `handler` (in interrupt context, before EOI).
+pub fn alloc_msi(handler: fn()) -> Option<u8> {
+    use core::sync::atomic::Ordering;
+    for (i, h) in MSI.iter().enumerate() {
+        if h.compare_exchange(0, handler as usize, Ordering::AcqRel, Ordering::Relaxed).is_ok() { return Some(MSI_FIRST + i as u8) }
+    }
+    None
+}
+
+/// Address/data pair that delivers `vec` to this CPU (edge, fixed delivery).
+pub fn msi_message(vec: u8) -> (u64, u32) { (0xFEE0_0000 | ((apic_id() as u64 & 0xff) << 12), vec as u32) }
+
 pub fn dispatch(vec: u8) {
     match vec {
+        v if v >= MSI_FIRST && v < MSI_FIRST + 8 => {
+            let h = MSI[(v - MSI_FIRST) as usize].load(core::sync::atomic::Ordering::Acquire);
+            if h != 0 { (unsafe { core::mem::transmute::<usize, fn()>(h) })(); }
+            eoi();
+        }
         TIMER_VEC => { eoi(); crate::time::timer_irq(); }
         SPURIOUS_VEC => {}
         v if v == IRQ_BASE + 4 => { crate::tty::serial_irq(); eoi(); }

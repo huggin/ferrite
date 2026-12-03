@@ -97,8 +97,8 @@ pub fn boot_epoch_ns() -> u64 { BOOT_EPOCH_NS.load(Ordering::Relaxed).wrapping_a
 // ---- timers ----
 
 pub type TimerKey = (u64, u64);
-struct Timers { map: BTreeMap<TimerKey, Box<dyn FnOnce() + Send>>, seq: u64, slice_end: u64, armed: u64 }
-static TIMERS: SpinLock<Timers> = SpinLock::new(Timers { map: BTreeMap::new(), seq: 0, slice_end: u64::MAX, armed: u64::MAX });
+struct Timers { map: BTreeMap<TimerKey, Box<dyn FnOnce() + Send>>, seq: u64, slice_end: u64, armed: u64, net: u64 }
+static TIMERS: SpinLock<Timers> = SpinLock::new(Timers { map: BTreeMap::new(), seq: 0, slice_end: u64::MAX, armed: u64::MAX, net: u64::MAX });
 
 pub fn add_timer(deadline_ns: u64, f: Box<dyn FnOnce() + Send>) -> TimerKey {
     let mut t = TIMERS.lock();
@@ -109,6 +109,13 @@ pub fn add_timer(deadline_ns: u64, f: Box<dyn FnOnce() + Send>) -> TimerKey {
     k
 }
 pub fn cancel_timer(k: TimerKey) -> bool { TIMERS.lock().map.remove(&k).is_some() }
+
+/// The network stack's next timer (one persistent deadline, u64::MAX = none).
+pub fn set_net_deadline(ns: u64) {
+    let mut t = TIMERS.lock();
+    t.net = ns;
+    reprogram(&mut t);
+}
 
 /// Preemption slice: request a tick at `ns` (u64::MAX = none).
 pub fn set_slice_end(ns: u64) {
@@ -122,7 +129,7 @@ pub fn set_slice_end(ns: u64) {
 /// interrupt is harmless and far cheaper than an MSR write (a VM exit under
 /// KVM) on every context switch.
 fn reprogram(t: &mut Timers) {
-    let next = t.map.keys().next().map(|k| k.0).unwrap_or(u64::MAX).min(t.slice_end);
+    let next = t.map.keys().next().map(|k| k.0).unwrap_or(u64::MAX).min(t.slice_end).min(t.net);
     if next >= t.armed { return }
     t.armed = next;
     let tsc = TSC0.load(Ordering::Relaxed) + ns_to_tsc(next);
@@ -143,6 +150,7 @@ pub fn timer_irq() {
         match f { Some(f) => f(), None => break }
     }
     let mut t = TIMERS.lock();
+    if t.net <= now { t.net = u64::MAX; crate::inet::wake(); }
     if t.slice_end <= now {
         t.slice_end = u64::MAX;
         crate::task::sched::set_need_resched();

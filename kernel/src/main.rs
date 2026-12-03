@@ -15,6 +15,9 @@ mod irq;
 mod mm;
 mod net;
 mod pci;
+mod virtio;
+mod virtio_net;
+mod inet;
 #[cfg(feature = "nvidia")]
 mod nvidia;
 mod power;
@@ -79,6 +82,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     syscall::fs::set_devtmpfs(devdir.clone());
     sysfs::init();
     pci::sysfs(&sysfs::root());
+    inet::init(bi.cmdline);
     if bi.initrd.1 > 0 {
         let data = unsafe { core::slice::from_raw_parts(mm::p2v(bi.initrd.0) as *const u8, bi.initrd.1 as usize) };
         match fs::cpio::unpack(data) {

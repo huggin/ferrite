@@ -349,19 +349,20 @@ impl Inode for Socket {
 }
 
 // ---- data sources and sinks ----
-trait In { fn len(&self) -> usize; fn get(&self, off: usize, dst: &mut [u8]) -> KResult<()>; }
-trait Out { fn put(&mut self, off: usize, src: &[u8]) -> KResult<()>; }
-struct SrcIn<'a, 'b>(&'a IoSrc<'b>);
+pub(crate) trait In { fn len(&self) -> usize; fn get(&self, off: usize, dst: &mut [u8]) -> KResult<()>; }
+pub(crate) trait Out { fn put(&mut self, off: usize, src: &[u8]) -> KResult<()>; }
+pub(crate) struct SrcIn<'a, 'b>(pub(crate) &'a IoSrc<'b>);
 impl In for SrcIn<'_, '_> {
     fn len(&self) -> usize { self.0.len() }
     fn get(&self, off: usize, dst: &mut [u8]) -> KResult<()> { self.0.get(off, dst) }
 }
-struct BufOut<'a, 'b>(&'a mut IoBuf<'b>);
+pub(crate) struct BufOut<'a, 'b>(pub(crate) &'a mut IoBuf<'b>);
 impl Out for BufOut<'_, '_> { fn put(&mut self, off: usize, src: &[u8]) -> KResult<()> { self.0.put(off, src) } }
 /// A user iovec array.
-struct Iov(Vec<(u64, usize)>);
+pub(crate) struct Iov(Vec<(u64, usize)>);
 impl Iov {
-    fn read(addr: u64, n: usize) -> KResult<Iov> {
+    pub(crate) fn one(b: u64, l: usize) -> Iov { Iov(alloc::vec![(b, l)]) }
+    pub(crate) fn read(addr: u64, n: usize) -> KResult<Iov> {
         if n > 1024 { return Err(EINVAL) }
         let mut v = Vec::with_capacity(n);
         for k in 0..n {
@@ -371,7 +372,7 @@ impl Iov {
         }
         Ok(Iov(v))
     }
-    fn total(&self) -> usize { self.0.iter().map(|x| x.1).sum() }
+    pub(crate) fn total(&self) -> usize { self.0.iter().map(|x| x.1).sum() }
 }
 impl In for Iov {
     fn len(&self) -> usize { self.total() }
@@ -435,7 +436,7 @@ fn lookup(a: &Addr) -> KResult<Arc<Socket>> {
     };
     BOUND.lock().get(&key).and_then(|w| w.upgrade()).ok_or(ECONNREFUSED)
 }
-fn put_addr(addr: u64, lenp: u64, a: &[u8]) -> KResult<()> {
+pub(crate) fn put_addr(addr: u64, lenp: u64, a: &[u8]) -> KResult<()> {
     if addr == 0 || lenp == 0 { return Ok(()) }
     let cap: u32 = uaccess::read(lenp)?;
     if (cap as i32) < 0 { return Err(EINVAL) }
@@ -658,6 +659,18 @@ fn recvmsg(fd: i32, mh: u64, flags: u32) -> KResult<usize> {
 
 pub fn dispatch(nr: u64, a: [u64; 6]) -> KResult<i64> {
     let fd = a[0] as i32;
+    if nr == 41 && (a[0] == crate::inet::AF_INET as u64 || a[0] == crate::inet::AF_INET6 as u64) {
+        let ty = a[1] as u32;
+        if ty & !(0xf | SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 { return Err(EINVAL) }
+        let s = crate::inet::socket(a[0] as u16, ty, a[2])?;
+        return Ok(crate::inet::install_new(s, ty)? as i64);
+    }
+    if nr != 41 && nr != 53 {
+        if let Ok(f) = crate::syscall::fs::file(fd) {
+            if let Some(s) = f.inode.as_any().downcast_ref::<crate::inet::Sock>() { return crate::inet::dispatch(nr, a, &f, s) }
+        }
+    }
+    if nr == 53 && (a[0] == crate::inet::AF_INET as u64 || a[0] == crate::inet::AF_INET6 as u64) { return Err(EOPNOTSUPP) }
     match nr {
         41 => { // socket
             let t = check_type(a[0], a[1] as u32)?;

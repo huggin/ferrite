@@ -28,6 +28,35 @@ impl Dev {
     pub fn ext_cap(&self, id: u16) -> Option<u16> { self.caps.iter().find(|c| c.0 == 0x100 + id).map(|c| c.1) }
     /// Enable memory decoding and bus mastering (for DMA).
     pub fn enable(&self) { let _g = self.lock.lock(); let c = self.r16(4); self.w16(4, c | 0x6); }
+    /// Map `len` bytes at `off` inside memory BAR `bar` (uncached).
+    pub fn map_bar(&self, bar: usize, off: u64, len: u64) -> u64 {
+        crate::mm::paging::ioremap(self.bars[bar].addr + off, len, false)
+    }
+    /// Turn on MSI-X with `vectors[i]` delivered for table entry i; INTx off.
+    pub fn enable_msix(&self, vectors: &[u8]) -> bool {
+        let Some(c) = self.cap(0x11) else { return false };
+        let ctl = self.r16(c + 2);
+        let n = (ctl & 0x7ff) as usize + 1;
+        if vectors.len() > n { return false }
+        let t = self.r32(c + 4);
+        let table = self.map_bar((t & 7) as usize, (t & !7) as u64, n as u64 * 16);
+        // mask the function while programming, then enable
+        self.w16(c + 2, ctl | 0xC000);
+        for (i, &v) in vectors.iter().enumerate() {
+            let (addr, data) = crate::irq::msi_message(v);
+            let e = (table + i as u64 * 16) as *mut u32;
+            unsafe {
+                core::ptr::write_volatile(e, addr as u32);
+                core::ptr::write_volatile(e.add(1), (addr >> 32) as u32);
+                core::ptr::write_volatile(e.add(2), data);
+                core::ptr::write_volatile(e.add(3), 0);
+            }
+        }
+        self.w16(c + 2, (ctl | 0x8000) & !0x4000);
+        let cmd = self.r16(4);
+        self.w16(4, cmd | 0x400);
+        true
+    }
     pub fn config(&self) -> Vec<u8> { (0..4096u16).map(|o| self.r8(o)).collect() }
 }
 

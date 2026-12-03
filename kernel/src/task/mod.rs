@@ -242,6 +242,7 @@ pub fn current_arc() -> Arc<Task> {
 /// Work done on every return to user mode: preemption and signal delivery.
 pub fn exit_to_user(f: &mut TrapFrame) {
     loop {
+        if crate::inet::pending() { cpu::irq_enable(); crate::inet::softirq(); }
         cpu::irq_disable();
         if sched::need_resched() {
             cpu::irq_enable();

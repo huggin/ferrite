@@ -121,7 +121,9 @@ pub fn schedule() {
 /// Idle loop for the boot context.
 pub fn idle_loop() -> ! {
     loop {
+        if crate::inet::pending() { cpu::irq_enable(); crate::inet::softirq(); }
         cpu::irq_disable();
+        if crate::inet::pending() { cpu::irq_enable(); continue }
         if RQ.lock().q.is_empty() {
             unsafe { core::arch::asm!("sti; hlt", options(nomem, nostack)) };
         } else {
