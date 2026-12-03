@@ -35,6 +35,10 @@ struct Inner {
     tx: Queue,
     rxb: Bufs,
     txb: Bufs,
+    /// buffers posted since the last kick; the kicks go out in flush(),
+    /// once per stack poll, instead of a VM exit per frame
+    rx_unkicked: u16,
+    tx_unkicked: u16,
 }
 
 pub struct NetDev {
@@ -111,7 +115,7 @@ pub fn probe(cmdline: &str) {
     rx.kick();
     crate::println!("virtio-net: {} mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} msi {} csum {} tso {} tso6 {} gtso {}",
         pci.name(), mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], vec, csum, tso, tso6, gtso);
-    DEV.set(Arc::new(NetDev { mac, csum, tso, tso6, inner: SpinLock::new(Inner { rx, tx, rxb, txb }), pending: AtomicBool::new(false), _t: t }));
+    DEV.set(Arc::new(NetDev { mac, csum, tso, tso6, inner: SpinLock::new(Inner { rx, tx, rxb, txb, rx_unkicked: 0, tx_unkicked: 0 }), pending: AtomicBool::new(false), _t: t }));
     crate::nic::register(&**DEV.get());
 }
 
@@ -153,7 +157,8 @@ impl NetDev {
         let nid = g.rx.push(&[], &[(pa, size as u32)]).unwrap();
         // descriptor ids and buffers need not match after reordering: remap
         if nid != id { g.rxb.pa.swap(nid as usize, id as usize); }
-        g.rx.kick();
+        g.rx_unkicked += 1;
+        if g.rx_unkicked >= 64 { g.rx.kick(); g.rx_unkicked = 0; }
         Some(r)
     }
 
@@ -172,7 +177,8 @@ impl NetDev {
         if self.csum { offload_header(hdr, frame, gso) } else { hdr.fill(0) }
         let got = g.tx.push(&[(pa, (HDR + len) as u32)], &[]).unwrap();
         debug_assert_eq!(got, id);
-        g.tx.kick();
+        g.tx_unkicked += 1;
+        if g.tx_unkicked >= 32 { g.tx.kick(); g.tx_unkicked = 0; }
         Some(r)
     }
 
@@ -188,4 +194,9 @@ impl crate::nic::Nic for NetDev {
     fn send(&self, len: usize, gso: Option<u16>, f: &mut dyn FnMut(&mut [u8])) -> bool { NetDev::send(self, len, gso, f).is_some() }
     fn can_send(&self) -> bool { let g = self.inner.lock(); g.tx.num_free > 0 || g.tx.has_used() }
     fn has_rx(&self) -> bool { self.inner.lock().rx.has_used() }
+    fn flush(&self) {
+        let mut g = self.inner.lock();
+        if g.tx_unkicked > 0 { g.tx.kick(); g.tx_unkicked = 0; }
+        if g.rx_unkicked > 0 { g.rx.kick(); g.rx_unkicked = 0; }
+    }
 }
