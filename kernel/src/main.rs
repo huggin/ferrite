@@ -83,6 +83,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     sysfs::init();
     pci::sysfs(&sysfs::root());
     inet::init(bi.cmdline);
+    if bi.cmdline.split(' ').any(|a| a == "strace") { syscall::STRACE.store(true, core::sync::atomic::Ordering::Relaxed); }
     if bi.initrd.1 > 0 {
         let data = unsafe { core::slice::from_raw_parts(mm::p2v(bi.initrd.0) as *const u8, bi.initrd.1 as usize) };
         match fs::cpio::unpack(data) {

@@ -11,11 +11,27 @@ use crate::task;
 
 pub type R = KResult<i64>;
 
+/// Boot with `strace` on the kernel command line to log every syscall of pid > 1.
+pub static STRACE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+#[cold]
+fn trace_enter(nr: u64, a: &[u64; 6]) {
+    let p = task::current().tid;
+    if p > 1 { crate::println!("[{p}] {nr}({:#x}, {:#x}, {:#x}, {:#x}) ...", a[0], a[1], a[2], a[3]); }
+}
+#[cold]
+fn trace_exit(nr: u64, r: &R) {
+    let p = task::current().tid;
+    if p > 1 { match r { Ok(v) => crate::println!("[{p}] {nr} = {v:#x}"), Err(e) => crate::println!("[{p}] {nr} = -{}", e.0) } }
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn syscall_handler(f: &mut TrapFrame) {
     crate::arch::cpu::irq_enable();
     let nr = f.rax;
-    let r = dispatch(f, nr, [f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9]);
+    let a = [f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9];
+    if STRACE.load(core::sync::atomic::Ordering::Relaxed) { trace_enter(nr, &a); }
+    let r = dispatch(f, nr, a);
+    if STRACE.load(core::sync::atomic::Ordering::Relaxed) { trace_exit(nr, &r); }
     match r {
         Ok(v) => f.rax = v as u64,
         Err(e) => f.rax = (-(e.0 as i64)) as u64,
