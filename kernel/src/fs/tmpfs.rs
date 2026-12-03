@@ -83,7 +83,8 @@ impl TmpFile {
 
 impl Drop for TmpFile {
     fn drop(&mut self) {
-        for &p in self.data.get_mut().pages.iter() { if p != 0 { frame::put(p) } }
+        let mut batch = frame::FreeBatch::new();
+        for &p in self.data.get_mut().pages.iter() { if p != 0 { batch.put(p) } }
     }
 }
 
@@ -95,6 +96,39 @@ impl Inode for TmpFile {
     fn read_at(&self, off: u64, buf: &mut IoBuf, _f: Option<&File>) -> KResult<usize> {
         let mut done = 0usize;
         let want = buf.len();
+        // Fast path (Linux filemap_read / copy_page_to_iter_nofault): copy
+        // directly to a resident user buffer under `self.data`, avoiding two
+        // atomic frame refcount ops per page. Falls back on fault.
+        if let IoBuf::U(uaddr, _) = *buf {
+            if want > 0 {
+                uaccess::check(uaddr, want)?;
+                let mut need_fault = false;
+                {
+                    let d = self.data.lock();
+                    while done < want {
+                        let pos = off + done as u64;
+                        if pos >= d.size { break }
+                        let idx = (pos / 4096) as usize;
+                        let pfn = d.pages.get(idx).copied().unwrap_or(0);
+                        let in_page = (pos % 4096) as usize;
+                        let n = (want - done).min(4096 - in_page).min((d.size - pos) as usize);
+                        let s = if pfn == 0 {
+                            static Z: [u8; 4096] = [0; 4096];
+                            &Z[..n]
+                        } else {
+                            unsafe { core::slice::from_raw_parts(page_ptr(pfn).add(in_page), n) }
+                        };
+                        if uaccess::copy_to_user_nofault(uaddr + done as u64, s) {
+                            done += n;
+                        } else {
+                            need_fault = true;
+                            break;
+                        }
+                    }
+                }
+                if !need_fault { return Ok(done) }
+            }
+        }
         while done < want {
             let pos = off + done as u64;
             let (pfn, avail) = {
@@ -179,7 +213,8 @@ impl Inode for TmpFile {
         let mut d = self.data.lock();
         let keep = len.div_ceil(4096) as usize;
         if d.pages.len() > keep {
-            for p in d.pages.drain(keep..) { if p != 0 { frame::put(p) } }
+            let mut batch = frame::FreeBatch::new();
+            for p in d.pages.drain(keep..) { if p != 0 { batch.put(p) } }
         }
         // zero the tail of the last partial page
         if len % 4096 != 0 {
@@ -277,6 +312,42 @@ impl TmpDir {
     /// Insert an arbitrary inode (device nodes, mount helpers).
     pub fn insert(&self, name: &[u8], i: Arc<dyn Inode>) { self.entries.lock().insert(name.to_vec(), i); }
     fn touch(&self) { let t = now_ts(); let mut m = self.meta.lock(); m.mtime = t; m.ctime = t; }
+    /// Walk a clean relative sub-path of `TmpDir`s without bumping `Arc`
+    /// refcounts on intermediate directories (top-down lock order, deadlock-free).
+    /// Returns `Ok(Some(R))` when resolved in tmpfs, `Ok(None)` to fall back to
+    /// general VFS lookup (mountpoints, symlinks, `.`/`..`, non-tmpfs dirs).
+    pub fn walk_fast<R>(&self, rest: &[u8], follow: bool, depth: u8, f: impl FnOnce(&Arc<dyn Inode>) -> R) -> KResult<Option<R>> {
+        if depth == 0 || self.unlinked.load(Ordering::Relaxed) { return Ok(None) }
+        let end = rest.iter().position(|&c| c == b'/').unwrap_or(rest.len());
+        let comp = &rest[..end];
+        if comp.is_empty() || comp == b"." || comp == b".." { return Ok(None) }
+        if comp.len() > 255 { return Err(ENAMETOOLONG) }
+        let guard = self.entries.lock();
+        let Some(next) = guard.get(comp) else { return Err(ENOENT) };
+        let at_end = end == rest.len();
+        if let Some(mroot) = super::mounted_on(next) {
+            drop(guard);
+            if at_end {
+                if follow && mroot.kind() == S_IFLNK { return Ok(None) }
+                return Ok(Some(f(&mroot)));
+            }
+            if let Some(sub) = mroot.as_any().downcast_ref::<TmpDir>() {
+                return sub.walk_fast(&rest[end + 1..], follow, depth - 1, f);
+            }
+            return Ok(None);
+        }
+        if at_end {
+            if follow && next.kind() == S_IFLNK { return Ok(None) }
+            return Ok(Some(f(next)));
+        }
+        if let Some(sub) = next.as_any().downcast_ref::<TmpDir>() {
+            sub.walk_fast(&rest[end + 1..], follow, depth - 1, f)
+        } else if !next.is_dir() {
+            if next.kind() == S_IFLNK { Ok(None) } else { Err(ENOTDIR) }
+        } else {
+            Ok(None)
+        }
+    }
 }
 
 impl Inode for TmpDir {

@@ -193,10 +193,19 @@ impl Mm {
 
     fn unmap_locked(&self, inner: &mut MmInner, start: u64, len: u64) {
         let end = start + len;
+        // Fast path: exact single-VMA unmap (common case for munmap) — zero split, zero heap alloc.
+        if let Some(v) = inner.vmas.get(&start) {
+            if v.end == end {
+                inner.vmas.remove(&start);
+                zap_range(self.pml4, start, end);
+                return;
+            }
+        }
         Self::split_at(inner, start);
         Self::split_at(inner, end);
-        let keys: Vec<u64> = inner.vmas.range(start..end).map(|(k, _)| *k).collect();
-        for k in keys { inner.vmas.remove(&k); }
+        while let Some((&k, _)) = inner.vmas.range(start..end).next() {
+            inner.vmas.remove(&k);
+        }
         zap_range(self.pml4, start, end);
     }
 
@@ -411,11 +420,13 @@ impl Drop for Mm {
         if let Some(ref e) = self.inner.get_mut().exe {
             if let Some(tf) = e.as_any().downcast_ref::<crate::fs::tmpfs::TmpFile>() { tf.allow_write(); }
         }
+        let mut batch = frame::FreeBatch::new();
         let t = table(self.pml4);
         for i in 0..256 {
-            if t[i] & P != 0 { free_level(t[i] & ADDR_MASK, 3); }
+            if t[i] & P != 0 { free_level(t[i] & ADDR_MASK, 3, &mut batch); }
         }
-        frame::put((self.pml4 >> 12) as usize);
+        batch.put((self.pml4 >> 12) as usize);
+        batch.flush();
         paging::free_pcid(self.pcid);
     }
 }
@@ -462,25 +473,26 @@ fn copy_level(src: u64, level: u32, base: u64, vmas: &BTreeMap<u64, Vma>) -> KRe
     Ok(dst)
 }
 
-fn free_level(pa: u64, level: u32) {
+fn free_level(pa: u64, level: u32, batch: &mut frame::FreeBatch) {
     let t = table(pa);
     for i in 0..512 {
         let e = t[i];
         if level == 1 {
-            if e & (P | SW_PROTNONE) != 0 { frame::put(((e & ADDR_MASK) >> 12) as usize); }
+            if e & (P | SW_PROTNONE) != 0 { batch.put(((e & ADDR_MASK) >> 12) as usize); }
         } else if level == 2 && e & PS != 0 {
             put_huge(e);
         } else if e & P != 0 {
-            free_level(e & ADDR_MASK, level - 1);
+            free_level(e & ADDR_MASK, level - 1, batch);
         }
     }
-    frame::put((pa >> 12) as usize);
+    batch.put((pa >> 12) as usize);
 }
 
 /// Remove PTEs in [start, end), dropping page references.
 fn zap_range(pml4: u64, start: u64, end: u64) {
     let mut a = start;
     let mut flushed = 0;
+    let mut batch = frame::FreeBatch::new();
     while a < end {
         // skip whole missing upper-level tables quickly
         let l4 = table(pml4)[((a >> 39) & 511) as usize];
@@ -506,12 +518,13 @@ fn zap_range(pml4: u64, start: u64, end: u64) {
         let e = pt[i];
         if e & (P | SW_PROTNONE) != 0 {
             pt[i] = 0;
-            frame::put(((e & ADDR_MASK) >> 12) as usize);
+            batch.put(((e & ADDR_MASK) >> 12) as usize);
             if flushed < 32 { unsafe { cpu::invlpg(a) }; }
             flushed += 1;
         }
         a += 4096;
     }
+    batch.flush();
     if flushed >= 32 { flush_all(); }
 }
 
@@ -529,6 +542,12 @@ pub fn page_fault(f: &mut TrapFrame) {
     let write = f.err & 2 != 0;
     let exec = f.err & 16 != 0;
     let user = f.err & 4 != 0;
+    if !user {
+        if let Some(fix) = crate::mm::uaccess::fixup_nofault(f.rip) {
+            f.rip = fix;
+            return;
+        }
+    }
     if user || crate::mm::uaccess::fixup_for(f.rip).is_some() {
         if f.rflags & (1 << 9) != 0 { cpu::irq_enable(); }
         let r = if addr < USER_END { crate::task::current().mm_ref().fault(addr, write, exec) } else { Err(EFAULT) };

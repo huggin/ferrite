@@ -24,6 +24,23 @@ uaccess_fixup:
     mov %rcx, %rax
     ret
 
+/* no-fault user copy: (dst, src, n) -> 0 ok / nonzero fault without invoking Mm::fault */
+.global uaccess_copy_nofault
+uaccess_copy_nofault:
+    mov %rdx, %rcx
+    stac
+.global uaccess_nofault_insn
+uaccess_nofault_insn:
+    rep movsb
+    clac
+    xor %eax, %eax
+    ret
+.global uaccess_nofault_fixup
+uaccess_nofault_fixup:
+    clac
+    mov $1, %eax
+    ret
+
 /* zero user memory: (dst, len) -> 0 ok / nonzero fault */
 .global uaccess_clear
 uaccess_clear:
@@ -69,15 +86,30 @@ uaccess_cmpxchg_fixup:
 
 unsafe extern "C" {
     fn uaccess_copy(dst: *mut u8, src: *const u8, n: usize) -> usize;
+    fn uaccess_copy_nofault(dst: *mut u8, src: *const u8, n: usize) -> usize;
     fn uaccess_clear(dst: *mut u8, n: usize) -> usize;
     fn uaccess_cmpxchg32(p: *mut u32, expected: u32, new: u32) -> u128;
     static uaccess_insn: u8;
     static uaccess_fixup: u8;
+    static uaccess_nofault_insn: u8;
+    static uaccess_nofault_fixup: u8;
     static uaccess_clear_s: u8;
     static uaccess_clear_e: u8;
     static uaccess_clear_fixup: u8;
     static uaccess_cmpxchg_insn: u8;
     static uaccess_cmpxchg_fixup: u8;
+}
+
+/// If a kernel-mode fault happened inside a nofault user-copy instruction,
+/// return its fixup immediately (never invoke `Mm::fault` while caller holds locks).
+#[inline]
+pub fn fixup_nofault(rip: u64) -> Option<u64> {
+    unsafe {
+        if rip == &uaccess_nofault_insn as *const u8 as u64 {
+            return Some(&uaccess_nofault_fixup as *const u8 as u64);
+        }
+    }
+    None
 }
 
 /// If a kernel-mode fault happened inside a user-copy instruction, return the fixup address.
@@ -92,12 +124,19 @@ pub fn fixup_for(rip: u64) -> Option<u64> {
     None
 }
 
-#[inline]
+#[inline(always)]
 pub fn check(addr: u64, len: usize) -> KResult<()> {
-    match addr.checked_add(len as u64) {
-        Some(e) if e <= USER_END => Ok(()),
-        _ => Err(EFAULT),
-    }
+    let end = addr.wrapping_add(len as u64);
+    if (end < addr) | (end > USER_END) { return Err(EFAULT) }
+    Ok(())
+}
+
+/// Copy `src` into user address `dst` without invoking demand-paging on fault
+/// (caller must have already validated `check(dst, src.len())`).
+#[inline(always)]
+pub fn copy_to_user_nofault(dst: u64, src: &[u8]) -> bool {
+    if src.is_empty() { return true }
+    unsafe { uaccess_copy_nofault(dst as *mut u8, src.as_ptr(), src.len()) == 0 }
 }
 
 pub fn copy_from_user(dst: &mut [u8], src: u64) -> KResult<()> {

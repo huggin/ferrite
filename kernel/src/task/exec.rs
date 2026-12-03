@@ -224,7 +224,7 @@ fn exec_depth(f: &mut TrapFrame, path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<
     let ft = { let f = cur.files(); let t = f.lock().clone(); t };
     let mut ft = ft;
     ft.close_on_exec();
-    drop(cur.set_files(Arc::new(crate::sync::SpinLock::new(ft))));
+    drop(cur.set_files(Arc::new(crate::sync::RawSpinLock::new(ft))));
     cur.files_shared.store(false, core::sync::atomic::Ordering::Release);
     // reset handled signals to default
     for a in cur.proc.sigactions.lock().iter_mut() {
@@ -237,7 +237,7 @@ fn exec_depth(f: &mut TrapFrame, path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<
     comm[..l].copy_from_slice(&name[..l]);
     *cur.comm.lock() = comm;
     cur.clear_child_tid.store(0, core::sync::atomic::Ordering::Relaxed);
-    unsafe { *cur.fpu.get() = FpuArea::initial(); }
+    unsafe { FpuArea::write_initial(cur.fpu_ptr()); }
     cur.fs_base.store(0, core::sync::atomic::Ordering::Relaxed);
     cur.gs_base.store(0, core::sync::atomic::Ordering::Relaxed);
     cur.restore_user_state();
@@ -257,7 +257,7 @@ pub fn spawn_init(path: &[u8]) -> Arc<Task> {
     let proc = process::Process::new(1, alloc::sync::Weak::new(), 1, 1);
     let root = fs::root();
     let fsx = Arc::new(crate::sync::SpinLock::new(FsCtx { cwd: root, cwd_path: b"/".to_vec(), umask: 0o022 }));
-    let files = Arc::new(crate::sync::SpinLock::new(fs::FdTable::new()));
+    let files = Arc::new(crate::sync::RawSpinLock::new(fs::FdTable::new()));
     let t = Task::new(alloc_tid(), proc.clone(), process::KERNEL_MM.get().clone(), files, fsx);
     proc.inner.lock().threads.push(t.clone());
     let _ = path;

@@ -37,14 +37,10 @@ syscall_entry:
     mov %rsp, %rdi
     call syscall_handler
     /* returns with interrupts disabled */
-    mov 136(%rsp), %rcx   /* rip */
-    cmp %rcx, 88(%rsp)    /* frame.rcx */
+    /* vector == -1 iff untouched syscall frame (rip==rcx, rflags==r11, cs==0x33) */
+    cmpq $-1, 120(%rsp)
     jne 9f
-    mov 152(%rsp), %r11   /* rflags */
-    cmp %r11, 48(%rsp)    /* frame.r11 */
-    jne 9f
-    cmpq $0x33, 144(%rsp)
-    jne 9f
+    mov 88(%rsp), %rcx    /* canonical RIP check (Intel SYSRET CVE-2012-0217) */
     shr $47, %rcx
     jnz 9f
     pop %r15

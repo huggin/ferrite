@@ -7,7 +7,7 @@ use crate::arch::trap::TrapFrame;
 use crate::errno::*;
 use crate::fs::FdTable;
 use crate::mm::{uaccess, vm::Mm};
-use crate::sync::SpinLock;
+use crate::sync::{RawSpinLock, SpinLock};
 use super::signal::{self, SigAction};
 use super::wait::{wait_until, WaitQueue};
 use super::*;
@@ -136,7 +136,7 @@ pub fn clone(f: &TrapFrame, a: CloneArgs) -> KResult<i32> {
         cur.files_shared.store(true, Ordering::Release);
         cur.files()
     } else {
-        Arc::new(SpinLock::new(cur.files().lock().clone()))
+        Arc::new(RawSpinLock::new(cur.files().lock().clone()))
     };
     let fs = if fl & CLONE_FS != 0 { cur.fs.lock().clone() } else {
         let g = cur.fs.lock().clone(); let g = g.lock();
@@ -159,7 +159,7 @@ pub fn clone(f: &TrapFrame, a: CloneArgs) -> KResult<i32> {
         if let Some(par) = parent.upgrade() { par.inner.lock().children.push(p.clone()); }
         p
     };
-    let t = Task::new(tid, proc.clone(), mm, files, fs);
+    let t = Task::new_uninit_fpu(tid, proc.clone(), mm, files, fs);
     if fl & CLONE_FILES != 0 { t.files_shared.store(true, Ordering::Release); }
     {
         let cs = cur.sig.lock();
@@ -170,7 +170,7 @@ pub fn clone(f: &TrapFrame, a: CloneArgs) -> KResult<i32> {
     *t.comm.lock() = *cur.comm.lock();
     // user state: copy registers + FPU, child returns 0
     cur.save_user_state();
-    unsafe { core::ptr::copy_nonoverlapping(cur.fpu.get(), t.fpu.get(), 1) };
+    unsafe { core::ptr::copy_nonoverlapping(cur.fpu_ptr(), t.fpu_ptr(), 1) };
     t.fs_base.store(if fl & CLONE_SETTLS != 0 { a.tls } else { cur.fs_base.load(Ordering::Relaxed) }, Ordering::Relaxed);
     t.gs_base.store(cur.gs_base.load(Ordering::Relaxed), Ordering::Relaxed);
     let mut cf = *f;
@@ -217,7 +217,7 @@ pub fn exit_thread(status: i32) -> ! {
         pi.threads.is_empty()
     };
     // drop resources we can release now
-    let old_files = cur.set_files(Arc::new(SpinLock::new(FdTable::new())));
+    let old_files = cur.set_files(Arc::new(RawSpinLock::new(FdTable::new())));
     drop(old_files);
     if last { exit_process(&proc, status); }
     // switch to kernel page tables before dropping our mm
@@ -225,6 +225,7 @@ pub fn exit_thread(status: i32) -> ! {
     let old_mm = cur.set_mm(kmm);
     unsafe { crate::arch::cpu::write_cr3(crate::mm::paging::kernel_pml4()) };
     drop(old_mm);
+    sched::release_cpu_state(&cur);
     cur.set_state(State::Dead);
     drop(proc);
     drop(cur);

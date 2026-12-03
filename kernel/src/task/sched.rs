@@ -16,6 +16,103 @@ static NEED_RESCHED: AtomicBool = AtomicBool::new(false);
 static MIN_VRUNTIME: AtomicU64 = AtomicU64::new(0);
 static mut IDLE: *const Task = core::ptr::null();
 static mut PREV_DROP: *const Task = core::ptr::null();
+/// Task currently owning live CPU FPU/SSE/AVX registers (`TIF_NEED_FPU_LOAD`).
+static mut FPU_OWNER: *const Task = core::ptr::null();
+/// Task currently owning live user FS_BASE and GS_BASE registers.
+static mut BASE_OWNER: *const Task = core::ptr::null();
+
+#[inline(always)] pub fn is_fpu_owner(t: &Task) -> bool { unsafe { core::ptr::eq(FPU_OWNER, t as *const Task) } }
+#[inline(always)] pub fn is_base_owner(t: &Task) -> bool { unsafe { core::ptr::eq(BASE_OWNER, t as *const Task) } }
+#[inline(always)] pub fn set_base_owner_noirq(t: &Task) { unsafe { BASE_OWNER = t as *const Task; } }
+
+/// Disassociate a dying task from live CPU FPU/FS/GS ownership before drop.
+pub fn release_cpu_state(t: &Task) {
+    let irq = cpu::irq_save();
+    let p = t as *const Task;
+    unsafe {
+        if core::ptr::eq(FPU_OWNER, p) { FPU_OWNER = core::ptr::null(); }
+        if core::ptr::eq(BASE_OWNER, p) { BASE_OWNER = core::ptr::null(); }
+    }
+    cpu::irq_restore(irq);
+}
+
+/// Deferred FPU restore on return to user mode (IRQs must be disabled).
+pub fn load_fpu_noirq(t: &Task) {
+    let tp = t as *const Task;
+    unsafe {
+        let owner = FPU_OWNER;
+        if !core::ptr::eq(owner, tp) {
+            if !owner.is_null() {
+                core::arch::asm!("xsaveopt64 [{}]", in(reg) (*owner).fpu_ptr(), in("eax") super::XCR0 as u32, in("edx") 0u32, options(nostack));
+            }
+            core::arch::asm!("xrstor64 [{}]", in(reg) t.fpu_ptr(), in("eax") super::XCR0 as u32, in("edx") 0u32, options(nostack));
+            FPU_OWNER = tp;
+        }
+    }
+    t.clear_need_fpu();
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn evict_and_claim_fpu(t: &Task, src: *const super::FpuArea) {
+    let irq = cpu::irq_save();
+    let tp = t as *const Task;
+    unsafe {
+        let owner = FPU_OWNER;
+        if !core::ptr::eq(owner, tp) && !owner.is_null() {
+            core::arch::asm!("xsaveopt64 [{}]", in(reg) (*owner).fpu_ptr(), in("eax") super::XCR0 as u32, in("edx") 0u32, options(nostack));
+        }
+        core::arch::asm!("xrstor64 [{}]", in(reg) src, in("eax") super::XCR0 as u32, in("edx") 0u32, options(nostack));
+        FPU_OWNER = tp;
+    }
+    if t.need_fpu_load() { t.clear_need_fpu(); }
+    cpu::irq_restore(irq);
+}
+
+/// Load `src` into live FPU registers and make `t` the FPU owner (saving the
+/// previous owner first if another task owned the FPU).
+#[inline(always)]
+pub fn claim_fpu_from(t: &Task, src: *const super::FpuArea) {
+    let tp = t as *const Task;
+    unsafe {
+        let owner = FPU_OWNER;
+        if !core::ptr::eq(owner, tp) && !owner.is_null() {
+            evict_and_claim_fpu(t, src);
+            return;
+        }
+        core::arch::asm!("xrstor64 [{}]", in(reg) src, in("eax") super::XCR0 as u32, in("edx") 0u32, options(nostack));
+        FPU_OWNER = tp;
+        if t.need_fpu_load() { t.clear_need_fpu(); }
+    }
+}
+
+/// Switch user FS_BASE/GS_BASE to `next` (IRQs disabled, `next != IDLE`).
+/// Skips all work on `A -> IDLE -> A`, and skips `swapgs; wrgsbase; swapgs`
+/// whenever `next.gs_base == live_gs` (true for ~99.99% of Linux tasks).
+#[inline]
+fn switch_bases_noirq(next: &Task) {
+    let np = next as *const Task;
+    unsafe {
+        let owner = BASE_OWNER;
+        if core::ptr::eq(owner, np) { return }
+        let (next_fs, next_gs) = (next.fs_base.load(Ordering::Relaxed), next.gs_base.load(Ordering::Relaxed));
+        if !owner.is_null() {
+            let (live_fs, live_gs): (u64, u64);
+            core::arch::asm!("rdfsbase {f}", "swapgs", "rdgsbase {g}", "swapgs", f = out(reg) live_fs, g = out(reg) live_gs, options(nostack, nomem));
+            (*owner).fs_base.store(live_fs, Ordering::Relaxed);
+            (*owner).gs_base.store(live_gs, Ordering::Relaxed);
+            if next_fs != live_fs {
+                core::arch::asm!("wrfsbase {f}", f = in(reg) next_fs, options(nostack, nomem));
+            }
+            if next_gs != live_gs {
+                core::arch::asm!("swapgs", "wrgsbase {g}", "swapgs", g = in(reg) next_gs, options(nostack, nomem));
+            }
+        } else {
+            core::arch::asm!("wrfsbase {f}", "swapgs", "wrgsbase {g}", "swapgs", f = in(reg) next_fs, g = in(reg) next_gs, options(nostack, nomem));
+        }
+        BASE_OWNER = np;
+    }
+}
 
 #[inline] pub fn set_need_resched() { NEED_RESCHED.store(true, Ordering::Relaxed); }
 #[inline] pub fn need_resched() -> bool { NEED_RESCHED.load(Ordering::Relaxed) }
@@ -42,7 +139,7 @@ switch_stack:
     ret
 .global task_entry
 task_entry:
-    call finish_switch
+    call finish_task_entry
     cli
     jmp trap_return
 "#, options(att_syntax));
@@ -97,6 +194,15 @@ extern "C" fn finish_switch() {
         let p = PREV_DROP;
         PREV_DROP = core::ptr::null();
         if !p.is_null() { drop(Arc::from_raw(p)); }
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn finish_task_entry() {
+    finish_switch();
+    let cur = super::current();
+    if cur.need_fpu_load() {
+        load_fpu_noirq(cur);
     }
 }
 
@@ -157,8 +263,12 @@ pub fn schedule() {
     // address space
     let nmm = n.mm_pml4();
     if nmm != prev.mm_pml4() { unsafe { cpu::write_cr3(nmm | crate::mm::paging::CR3_NOFLUSH) } }
-    prev.save_user_state();
-    n.restore_user_state_noirq();
+    if !core::ptr::eq(next_ptr, idle) {
+        switch_bases_noirq(n);
+        if !unsafe { core::ptr::eq(FPU_OWNER, next_ptr) } {
+            n.set_need_fpu();
+        }
+    }
     gdt::set_kernel_stack(n.kstack_top());
     gdt::percpu().current = next_ptr as u64;
     unsafe {

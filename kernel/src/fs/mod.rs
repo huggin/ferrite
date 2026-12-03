@@ -13,7 +13,7 @@ use core::any::Any;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use crate::errno::*;
 use crate::mm::uaccess;
-use crate::sync::{RawSpinLock, SpinLock};
+use crate::sync::RawSpinLock;
 use crate::task::wait::WaitQueue;
 
 pub const S_IFMT: u32 = 0o170000;
@@ -229,6 +229,14 @@ impl File {
         let no_pos = kind == S_IFCHR || !seekable;
         Ok(Arc::new(File { inode, pos: RawSpinLock::new(0), flags: AtomicU32::new(flags & !O_CLOEXEC), path: path.into(), kind, seekable, no_pos }))
     }
+    /// Fast path for `S_IFREG` opens where `kind` is already known and seekable.
+    #[inline]
+    pub fn new_reg(inode: Arc<dyn Inode>, flags: u32, path: SmallPath) -> KResult<Arc<File>> {
+        if flags & O_ACCMODE != O_RDONLY && flags & O_PATH == 0 {
+            inode.on_open(flags)?;
+        }
+        Ok(Arc::new(File { inode, pos: RawSpinLock::new(0), flags: AtomicU32::new(flags & !O_CLOEXEC), path, kind: S_IFREG, seekable: true, no_pos: false }))
+    }
     #[inline] pub fn flags(&self) -> u32 { self.flags.load(Ordering::Relaxed) }
     #[inline] pub fn readable(&self) -> bool { self.flags() & O_ACCMODE != O_WRONLY && self.flags() & O_PATH == 0 }
     #[inline] pub fn writable(&self) -> bool { self.flags() & O_ACCMODE != O_RDONLY && self.flags() & O_PATH == 0 }
@@ -304,7 +312,7 @@ impl FdTable {
 // ---------------- namespace ----------------
 
 struct Mount { root: Arc<dyn Inode>, mountpoint: Arc<dyn Inode>, path: Vec<u8>, fstype: &'static str, source: Vec<u8> }
-static MOUNTS: SpinLock<Vec<Mount>> = SpinLock::new(Vec::new());
+static MOUNTS: RawSpinLock<Vec<Mount>> = RawSpinLock::new(Vec::new());
 static ROOT: crate::sync::Once<Arc<dyn Inode>> = crate::sync::Once::new();
 
 #[inline] pub fn root() -> Arc<dyn Inode> { ROOT.get().clone() }
@@ -353,18 +361,19 @@ fn publish_mountpoints(m: &[Mount]) {
     MP_COUNT.store(if m.len() > MP_SET.len() { usize::MAX } else { n }, Release);
 }
 #[inline]
-fn mounted_on(i: &Arc<dyn Inode>) -> Option<Arc<dyn Inode>> {
+pub(super) fn is_mountpoint_ptr(me: usize) -> bool {
     use core::sync::atomic::Ordering::Acquire;
     let n = MP_COUNT.load(Acquire);
-    if n == 0 { return None }
-    if n <= MP_SET.len() {
-        let me = Arc::as_ptr(i) as *const u8 as usize;
-        let mut hit = false;
-        for slot in &MP_SET[..n] {
-            if slot.load(Acquire) == me { hit = true; break }
-        }
-        if !hit { return None }
+    if n == 0 { return false }
+    if n > MP_SET.len() { return true }
+    for slot in &MP_SET[..n] {
+        if slot.load(Acquire) == me { return true }
     }
+    false
+}
+#[inline]
+pub(super) fn mounted_on(i: &Arc<dyn Inode>) -> Option<Arc<dyn Inode>> {
+    if !is_mountpoint_ptr(Arc::as_ptr(i) as *const u8 as usize) { return None }
     MOUNTS.lock().iter().rev().find(|m| same(&m.mountpoint, i)).map(|m| m.root.clone())
 }
 fn mountpoint_of(root: &Arc<dyn Inode>) -> Option<Arc<dyn Inode>> {
@@ -385,10 +394,25 @@ pub fn resolve(start: Option<Start>, path: &[u8], follow: bool) -> KResult<(Arc<
 pub fn resolve_inode(start: Option<Start>, path: &[u8], follow: bool) -> KResult<Arc<dyn Inode>> {
     Ok(resolve_depth(start, path, follow, 0, false)?.0)
 }
+/// Stat an absolute path in-place without cloning or dropping any `Arc<dyn Inode>`
+/// when the path stays within tmpfs (zero atomic refcount operations).
+pub fn stat_path_fast(path: &[u8], follow: bool) -> KResult<Option<Stat>> {
+    if path.len() >= 2 && path[0] == b'/' && path[path.len() - 1] != b'/' {
+        if let Some(root) = ROOT.get().as_any().downcast_ref::<tmpfs::TmpDir>() {
+            return root.walk_fast(&path[1..], follow, 16, |i| i.stat());
+        }
+    }
+    Ok(None)
+}
 /// Resolve `path`, returning a stack-backed `SmallPath` with zero heap allocation
-/// in the common case (clean absolute path with no `.`, `..`, `//`, or symlinks).
+/// and zero intermediate `Arc` refcount churn in the common tmpfs case.
 pub fn resolve_small(start: Option<Start>, path: &[u8], follow: bool) -> KResult<(Arc<dyn Inode>, SmallPath)> {
     if start.is_none() && path.len() >= 2 && path[0] == b'/' && path[path.len() - 1] != b'/' {
+        if let Some(root) = ROOT.get().as_any().downcast_ref::<tmpfs::TmpDir>() {
+            if let Some(inode) = root.walk_fast(&path[1..], follow, 16, |i| i.clone())? {
+                return Ok((inode, SmallPath::from_slice(path)));
+            }
+        }
         let mut cur = ROOT.get().clone();
         let mut rest = &path[1..];
         let mut clean = true;

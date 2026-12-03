@@ -131,5 +131,5 @@ extern "C" fn trap_handler(f: &mut TrapFrame) {
         240..=255 => crate::irq::dispatch(f.vector as u8),
         _ => crate::task::signal::exception(f),
     }
-    if from_user { crate::task::exit_to_user(f) }
+    if from_user { crate::task::exit_to_user_fast(f, false, false) }
 }

@@ -215,7 +215,7 @@ pub fn open_path(dirfd: i32, p: &[u8], flags: u32, mode: u32) -> KResult<Arc<Fil
         if (acc != O_WRONLY && bits & 4 == 0) || (acc != O_RDONLY && bits & 2 == 0) { return Err(EACCES) }
     }
     if m == S_IFREG {
-        let f = File::new(inode, flags, canon)?;
+        let f = File::new_reg(inode, flags, canon)?;
         if flags & O_TRUNC != 0 && acc != O_RDONLY { f.inode.truncate(0)?; }
         return Ok(f);
     }
@@ -461,6 +461,12 @@ pub fn sys_fstatat(dirfd: i32, path: u64, buf: u64, flags: u32) -> R {
     if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | 0x800) != 0 { return Err(EINVAL) }
     let mut storage = core::mem::MaybeUninit::<[u8; 256]>::uninit();
     let p = uaccess::read_cstr_into(path, 4096, &mut storage)?;
+    if dirfd == AT_FDCWD || p.first() == Some(&b'/') {
+        if let Some(st) = fs::stat_path_fast(&p, flags & AT_SYMLINK_NOFOLLOW == 0)? {
+            put_stat(buf, &st)?;
+            return Ok(0);
+        }
+    }
     let i = inode_at(dirfd, &p, flags)?;
     put_stat(buf, &i.stat())?;
     Ok(0)
@@ -470,8 +476,14 @@ pub fn sys_statx(dirfd: i32, path: u64, flags: u32, _mask: u32, buf: u64) -> R {
     if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | 0x800 | 0x6000) != 0 { return Err(EINVAL) }
     let mut storage = core::mem::MaybeUninit::<[u8; 256]>::uninit();
     let p = uaccess::read_cstr_into(path, 4096, &mut storage)?;
-    let i = inode_at(dirfd, &p, flags)?;
-    let s = i.stat();
+    let s = if dirfd == AT_FDCWD || p.first() == Some(&b'/') {
+        match fs::stat_path_fast(&p, flags & AT_SYMLINK_NOFOLLOW == 0)? {
+            Some(st) => st,
+            None => inode_at(dirfd, &p, flags)?.stat(),
+        }
+    } else {
+        inode_at(dirfd, &p, flags)?.stat()
+    };
     let mut b = [0u8; 256];
     let w32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_ne_bytes());
     let w64 = |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_ne_bytes());

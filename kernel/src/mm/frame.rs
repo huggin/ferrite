@@ -241,6 +241,84 @@ pub fn free_pages(pfn: usize, order: usize) {
     BUDDY.lock().free(pfn, order)
 }
 
+/// Return a batch of zero-refcount order-0 pages to PCP under a single lock.
+pub fn free_pages_batch(pfns: &[usize]) {
+    if pfns.is_empty() { return }
+    let mut p = PCP.lock();
+    for &pfn in pfns {
+        if p.n == PCP_HIGH {
+            let mut b = BUDDY.lock();
+            for _ in 0..PCP_BATCH { p.n -= 1; let x = p.pfns[p.n]; b.free(x, 0); }
+        }
+        let n = p.n;
+        p.pfns[n] = pfn;
+        p.n += 1;
+    }
+}
+
+/// Stack-allocated batch of pages whose refcount dropped to 0, flushed to PCP
+/// under one lock (mirrors Linux's `free_unref_page_list` / folio batching).
+pub struct FreeBatch {
+    pfns: [usize; 64],
+    n: usize,
+}
+impl FreeBatch {
+    #[inline] pub const fn new() -> Self { Self { pfns: [0; 64], n: 0 } }
+    #[inline]
+    pub fn put(&mut self, pfn: usize) {
+        debug_assert!(pfn < npages(), "frame::put oob pfn={:#x}", pfn);
+        let prev = meta(pfn).refcount.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(prev > 0, "frame::put double free pfn={:#x}", pfn);
+        if prev == 1 {
+            self.pfns[self.n] = pfn;
+            self.n += 1;
+            if self.n == self.pfns.len() { self.flush(); }
+        }
+    }
+    #[inline]
+    pub fn flush(&mut self) {
+        if self.n > 0 {
+            free_pages_batch(&self.pfns[..self.n]);
+            self.n = 0;
+        }
+    }
+}
+impl Drop for FreeBatch {
+    #[inline]
+    fn drop(&mut self) { self.flush(); }
+}
+
+/// Small cache of order-2 (16 KiB) kernel stacks (Linux `cached_stacks` in
+/// `kernel/fork.c`): avoids buddy splitting/coalescing on every fork+exit.
+const KSTACK_CACHE_CAP: usize = 8;
+struct KStackCache { n: usize, pfns: [usize; KSTACK_CACHE_CAP] }
+static KSTACK_CACHE: SpinLock<KStackCache> = SpinLock::new(KStackCache { n: 0, pfns: [0; KSTACK_CACHE_CAP] });
+
+pub fn alloc_kstack(order: usize) -> Option<usize> {
+    if order == 2 {
+        let mut c = KSTACK_CACHE.lock();
+        if c.n > 0 {
+            c.n -= 1;
+            let pfn = c.pfns[c.n];
+            meta(pfn).refcount.store(1, Ordering::Relaxed);
+            return Some(pfn);
+        }
+    }
+    alloc_pages(order)
+}
+pub fn free_kstack(pfn: usize, order: usize) {
+    if order == 2 {
+        let mut c = KSTACK_CACHE.lock();
+        if c.n < KSTACK_CACHE_CAP {
+            let n = c.n;
+            c.pfns[n] = pfn;
+            c.n += 1;
+            return;
+        }
+    }
+    free_pages(pfn, order);
+}
+
 #[inline]
 pub fn get(pfn: usize) { meta(pfn).refcount.fetch_add(1, Ordering::Relaxed); }
 /// Drop one reference to a single page; frees it at zero.
@@ -254,6 +332,11 @@ pub fn put(pfn: usize) {
 #[inline]
 pub fn refcount(pfn: usize) -> u32 { meta(pfn).refcount.load(Ordering::Acquire) }
 
-pub fn stats() -> (usize, usize) { let n = PCP.lock().n; let b = BUDDY.lock(); (b.npages, b.free_pages + n) }
+pub fn stats() -> (usize, usize) {
+    let n = PCP.lock().n;
+    let ks = KSTACK_CACHE.lock().n * 4;
+    let b = BUDDY.lock();
+    (b.npages, b.free_pages + n + ks)
+}
 #[allow(dead_code)]
 pub fn npages() -> usize { unsafe { NPAGES } }
