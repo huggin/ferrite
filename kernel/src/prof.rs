@@ -9,15 +9,15 @@ pub const ON: bool = cfg!(feature = "prof");
 #[repr(usize)]
 pub enum P {
     Send, Recv, Blocked, Poll, IfacePoll, PollWake, Softirq, SchedPre, SchedPost, Wake,
-    UdpRecvCopy, TcpRecvCopy, TcpSendCopy, RecvFlush, SendFlush, Mask, Preempt, Respin,
+    UdpRecvCopy, TcpRecvCopy, TcpSendCopy, RecvFlush, SendFlush, Mask, Preempt, Respin, LoopTx, LoopRx, PollDelay,
 }
-const NAMES: [&str; 18] = [
+const NAMES: [&str; 21] = [
     "inet send", "inet recv", "  blocked in recv/send", "poll", "  iface.poll", "  wake sockets", "softirq poll",
     "schedule before switch", "schedule after switch", "sched::wake", "udp recv copy", "tcp recv copy", "tcp send copy",
-    "flush after recv", "flush after send", "socket poll mask", "preempt on return to user", "woken, condition still false",
+    "flush after recv", "flush after send", "socket poll mask", "preempt on return to user", "woken, condition still false", "loop frame build (tx)", "loop frame process (rx)", "poll_delay",
 ];
-static CYC: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
-static CNT: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
+static CYC: [AtomicU64; 21] = [const { AtomicU64::new(0) }; 21];
+static CNT: [AtomicU64; 21] = [const { AtomicU64::new(0) }; 21];
 /// TSC when the outgoing task entered switch_stack.
 pub static SWITCH_AT: AtomicU64 = AtomicU64::new(0);
 

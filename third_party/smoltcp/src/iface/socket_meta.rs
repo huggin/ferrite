@@ -36,6 +36,11 @@ pub(crate) struct Meta {
     pub(crate) handle: SocketHandle,
     /// See [NeighborState](struct.NeighborState.html).
     neighbor_state: NeighborState,
+    /// ferrite: the socket has nothing to send before this time (its own
+    /// poll_at, cached when egress found it idle). None: it must be
+    /// dispatched. Cleared whenever the socket is touched (get_mut) or
+    /// receives a packet, so egress skips idle TCP/UDP sockets.
+    pub(crate) idle_until: Option<Instant>,
 }
 
 impl Meta {

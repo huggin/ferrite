@@ -60,7 +60,7 @@ impl RxToken for Rx {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
         match self {
             Rx::Loop(b) => {
-                let r = f(&b);
+                let r = { let _s = crate::prof::span(crate::prof::P::LoopRx); f(&b) };
                 let mut l = LOOP.lock();
                 if l.free.len() < LOOP_FREE_MAX { l.free.push(b); }
                 r
@@ -79,7 +79,7 @@ impl TxToken for Tx {
         if self.local || self.nic.is_none() {
             let mut b = LOOP.lock().free.pop().unwrap_or_default();
             b.resize(len, 0);
-            let r = f(&mut b);
+            let r = { let _s = crate::prof::span(crate::prof::P::LoopTx); f(&mut b) };
             if self.local { LOOP.lock().q.push_back(b); }
             return r;
         }
@@ -200,6 +200,7 @@ fn poll_locked(n: &mut Net) {
         if st == tcp::State::Closed || st == tcp::State::TimeWait { n.orphans.swap_remove(i); retire(n, h); } else { i += 1; }
     }
     // smoltcp's next timer
+    let _pd = crate::prof::span(crate::prof::P::PollDelay);
     let d = match n.iface.poll_delay(t, &n.set) {
         Some(d) => crate::time::now() + d.total_micros() * 1000,
         None => u64::MAX,
@@ -313,6 +314,9 @@ struct St {
     keepidle: i32,
     rcvbuf: i32,
     sndbuf: i32,
+    /// SO_RCVBUF / SO_SNDBUF were set by the program
+    rcvbuf_set: bool,
+    sndbuf_set: bool,
     rcvtimeo: u64,
     sndtimeo: u64,
     opts: BTreeMap<(i32, i32), Vec<u8>>,
@@ -629,6 +633,7 @@ impl Sock {
         while st.listen.len() < want {
             let h = with(|n| -> KResult<SocketHandle> {
                 let mut s = tcp_new(n, LISTEN_BUF, LISTEN_BUF);
+                s.set_window_capacity(TCP_BUF);
                 s.listen(ep).map_err(|_| EADDRINUSE)?;
                 let h = n.set.add(s);
                 self.register(n, h);
@@ -655,6 +660,7 @@ impl Sock {
             let ep = st.local.unwrap();
             if let Ok(Ok(nh)) = with(|n| -> KResult<SocketHandle> {
                 let mut s = tcp_new(n, LISTEN_BUF, LISTEN_BUF);
+                s.set_window_capacity(TCP_BUF);
                 s.listen(ep).map_err(|_| EADDRINUSE)?;
                 let h = n.set.add(s);
                 self.register(n, h);
@@ -662,12 +668,24 @@ impl Sock {
             }) { st.listen.push(nh); }
         }
         let c = Sock::new(self.v6, SOCK_STREAM);
-        // lock order is socket state, then NET: read the listener's option first
-        let nd = self.st.lock().nodelay;
+        // lock order is socket state, then NET: read the listener's options first
+        let (nd, rb, sb) = { let st = self.st.lock(); (st.nodelay, st.rcvbuf.max(4096) as usize, st.sndbuf.max(4096) as usize) };
         {
             let mut cs = c.st.lock();
             cs.h = Some(h);
-            let l = with(|n| { c.register(n, h); let s = n.set.get_mut::<tcp::Socket>(h); s.set_nagle_enabled(!nd); s.local_endpoint() })?;
+            let l = with(|n| {
+                // the connection waited with the listener's small buffers; give
+                // it full-size ones (its window scale was chosen for them)
+                let mut donor = tcp_alloc(n, rb, sb);
+                let s = n.set.get_mut::<tcp::Socket>(h);
+                let swapped = s.swap_buffers(&mut donor);
+                let pool = if swapped { &mut n.lis_pool } else { &mut n.tcp_pool };
+                if pool.len() < POOL_MAX && (!swapped || donor.recv_capacity() == LISTEN_BUF && donor.send_capacity() == LISTEN_BUF) { pool.push(donor); }
+                c.register(n, h);
+                let s = n.set.get_mut::<tcp::Socket>(h);
+                s.set_nagle_enabled(!nd);
+                s.local_endpoint()
+            })?;
             cs.nodelay = nd;
             cs.local = l.map(|e| IpListenEndpoint { addr: Some(e.addr), port: e.port });
         }
@@ -736,6 +754,7 @@ impl Sock {
             // copy from user straight into the socket's ring (up to two runs at the wrap)
             let mut want = room.min(len - done);
             while want > 0 {
+                let _c = crate::prof::span(crate::prof::P::TcpSendCopy);
                 let r = with(|nn| nn.set.get_mut::<tcp::Socket>(h).send(|buf| {
                     let k = buf.len().min(want);
                     match src.get(done, &mut buf[..k]) { Ok(()) => (k, Ok(k)), Err(e) => (0, Err(e)) }
@@ -815,6 +834,7 @@ impl Sock {
                     g
                 } else {
                     // copy from the socket's ring straight to user memory
+                    let _c = crate::prof::span(crate::prof::P::TcpRecvCopy);
                     let r = with(|nn| nn.set.get_mut::<tcp::Socket>(h).recv(|buf| {
                         let k = buf.len().min(want);
                         match dst.put(done, &buf[..k]) { Ok(()) => (k, Ok(k)), Err(e) => (0, Err(e)) }
@@ -830,7 +850,7 @@ impl Sock {
         }
         // a window update worth sending goes out now rather than at the next
         // interrupt; small reads leave the window as it was and need no poll
-        if !peek && done > 0 && with(|n| n.set.get::<tcp::Socket>(h).window_to_update()).unwrap_or(false) {
+        if !peek && done > 0 && with(|n| { let s = n.set.get_mut::<tcp::Socket>(h); s.ack_on_read() | s.window_to_update() }).unwrap_or(false) {
             let _s = crate::prof::span(crate::prof::P::RecvFlush); flush();
         }
         Ok((done, done, Vec::new()))
@@ -869,8 +889,8 @@ impl Sock {
         let int = || -> KResult<i32> { if val.len() < 4 { return Err(EINVAL) } Ok(i32::from_ne_bytes(val[..4].try_into().unwrap())) };
         let mut st = self.st.lock();
         match (level, opt) {
-            (1, 7) => st.sndbuf = (int()?.max(2304) as usize * 2).min(1 << 24) as i32,     // SO_SNDBUF
-            (1, 8) => st.rcvbuf = (int()?.max(2304) as usize * 2).min(1 << 24) as i32,     // SO_RCVBUF
+            (1, 7) => { st.sndbuf = (int()?.max(2304) as usize * 2).min(1 << 24) as i32; st.sndbuf_set = true; } // SO_SNDBUF
+            (1, 8) => { st.rcvbuf = (int()?.max(2304) as usize * 2).min(1 << 24) as i32; st.rcvbuf_set = true; } // SO_RCVBUF
             (1, 9) => {                                                                      // SO_KEEPALIVE
                 st.keepalive = int()? != 0;
                 if let (Some(h), SOCK_STREAM) = (st.h, self.ty) {
@@ -913,8 +933,13 @@ impl Sock {
                 if let Some(n) = NET.lock().as_ref() { Self::settle(&mut st, n); }
                 let e = st.err; st.err = 0; i(e)
             }
-            (1, 7) => i(st.sndbuf),
-            (1, 8) => i(st.rcvbuf),
+            // Until a program sets them, report Linux's starting values
+            // (tcp_wmem[1], tcp_rmem[1], net.core.{w,r}mem_default), as Linux
+            // grows its buffers on demand. Programs such as netperf size their
+            // reads and writes from these; a 1 MiB answer made them use 1 MiB
+            // buffers that do not stay in cache.
+            (1, 7) => i(if st.sndbuf_set { st.sndbuf } else if self.ty == SOCK_STREAM { 16384 } else { 212992 }),
+            (1, 8) => i(if st.rcvbuf_set { st.rcvbuf } else if self.ty == SOCK_STREAM { 131072 } else { 212992 }),
             (1, 9) => i(st.keepalive as i32),
             (1, 30) => i(st.listening as i32),                                  // SO_ACCEPTCONN
             (1, 38) => i(if self.ty == SOCK_STREAM { 6 } else { 17 }),          // SO_PROTOCOL

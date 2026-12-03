@@ -603,7 +603,11 @@ impl Interface {
         let mut res = sockets
             .items()
             .filter_map(|item| {
-                let socket_poll_at = item.socket.poll_at(&mut self.inner);
+                let socket_poll_at = match item.meta.idle_until {
+                    Some(t) if t.total_micros() == i64::MAX => PollAt::Ingress,
+                    Some(t) => PollAt::Time(t),
+                    None => item.socket.poll_at(&mut self.inner),
+                };
                 match item.meta.poll_at(
                     socket_poll_at,
                     |ip_addr| self.inner.has_neighbor(&ip_addr),
@@ -723,6 +727,11 @@ impl Interface {
 
         let mut result = PollResult::None;
         for item in sockets.items_mut() {
+            #[allow(unreachable_patterns)]
+            let skippable = matches!(item.socket, Socket::Tcp(_) | Socket::Udp(_));
+            if skippable && item.meta.idle_until.is_some_and(|t| self.inner.now < t) {
+                continue;
+            }
             if !item
                 .meta
                 .egress_permitted(self.inner.now, |ip_addr| self.inner.has_neighbor(&ip_addr))
@@ -806,6 +815,15 @@ impl Interface {
                     )
                 }),
             };
+
+            if skippable && result.is_ok() && neighbor_addr.is_none() {
+                // sent nothing: remember when it next needs a look
+                item.meta.idle_until = match item.socket.poll_at(&mut self.inner) {
+                    PollAt::Now => None,
+                    PollAt::Time(t) => Some(t),
+                    PollAt::Ingress => Some(Instant::from_micros(i64::MAX)),
+                };
+            }
 
             match result {
                 Err(EgressError::Exhausted) => break, // Device buffer full.

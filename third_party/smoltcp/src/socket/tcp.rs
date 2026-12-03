@@ -512,6 +512,19 @@ pub struct Socket<'a> {
     remote_has_sack: bool,
     /// The maximum number of data octets that the remote side may receive.
     remote_mss: usize,
+    /// ferrite: largest payload received so far (Linux's icsk_ack.rcv_mss).
+    rcv_mss: usize,
+    /// ferrite: interactive connection (Linux pingpong mode): data we send
+    /// carries the ACK for data we received, so reads need not ACK.
+    pingpong: bool,
+    /// ferrite: when data last arrived (Linux icsk_ack.lrcvtime).
+    last_data_rx: Option<Instant>,
+    /// ferrite: a segment smaller than rcv_mss arrived since the last ACK
+    /// (Linux ICSK_ACK_PUSHED): the sender may have nothing more to send.
+    ack_pushed: bool,
+    /// ferrite: receive capacity the window scale is chosen for, when the
+    /// socket will get bigger buffers after the handshake (`swap_buffers`).
+    win_cap: usize,
     /// The timestamp of the last packet received.
     remote_last_ts: Option<Instant>,
     /// The sequence number of the last packet received, used for sACK
@@ -609,6 +622,11 @@ impl<'a> Socket<'a> {
             remote_win_scale: None,
             remote_has_sack: false,
             remote_mss: DEFAULT_MSS,
+            rcv_mss: 0,
+            pingpong: false,
+            last_data_rx: None,
+            ack_pushed: false,
+            win_cap: 0,
             remote_last_ts: None,
             local_rx_last_ack: None,
             local_rx_last_seq: None,
@@ -903,7 +921,7 @@ impl<'a> Socket<'a> {
 
     fn reset(&mut self) {
         let rx_cap_log2 =
-            mem::size_of::<usize>() * 8 - self.rx_buffer.capacity().leading_zeros() as usize;
+            mem::size_of::<usize>() * 8 - self.rx_buffer.capacity().max(self.win_cap).leading_zeros() as usize;
 
         self.state = State::Closed;
         self.timer = Timer::new();
@@ -923,6 +941,10 @@ impl<'a> Socket<'a> {
         self.remote_win_scale = None;
         self.remote_win_shift = rx_cap_log2.saturating_sub(16) as u8;
         self.remote_mss = DEFAULT_MSS;
+        self.rcv_mss = 0;
+        self.pingpong = false;
+        self.last_data_rx = None;
+        self.ack_pushed = false;
         self.remote_last_ts = None;
         self.ack_delay_timer = AckDelayTimer::Idle;
         self.challenge_ack_timer = Instant::from_secs(0);
@@ -2204,6 +2226,9 @@ impl<'a> Socket<'a> {
         }
 
         let payload_len = payload.len();
+        if payload_len > 0 && payload_len < self.rcv_mss { self.ack_pushed = true; }
+        if payload_len > self.rcv_mss { self.rcv_mss = payload_len; }
+        if payload_len > 0 { self.last_data_rx = Some(cx.now()); }
         if payload_len == 0 {
             return None;
         }
@@ -2400,7 +2425,12 @@ impl<'a> Socket<'a> {
     /// <https://elixir.bootlin.com/linux/v6.11.4/source/net/ipv4/tcp_input.c#L5747>.
     fn immediate_ack_to_transmit(&self) -> bool {
         if let Some(remote_last_ack) = self.remote_last_ack {
-            remote_last_ack + self.remote_mss < self.remote_seq_no + self.rx_buffer.len()
+            // ferrite: ACK every second segment by the size segments actually
+            // arrive in (Linux __tcp_ack_snd_check), not by the peer's MSS. With
+            // a 64 KiB loopback MSS and a 64 KiB send buffer, the MSS rule never
+            // fired and every ACK waited for the delayed-ACK timer.
+            let mss = if self.rcv_mss > 0 { self.rcv_mss.min(self.remote_mss) } else { self.remote_mss };
+            remote_last_ack + mss < self.remote_seq_no + self.rx_buffer.len()
         } else {
             false
         }
@@ -2412,6 +2442,55 @@ impl<'a> Socket<'a> {
     /// more data can be sent. According to the Linux kernel implementation, "significant" means
     /// doubling the receive window. The Linux kernel implementation can be found at
     /// <https://elixir.bootlin.com/linux/v6.9.9/source/net/ipv4/tcp.c#L1472>.
+    /// ferrite: called after the application read data. On a bulk
+    /// (non-interactive) connection whose receive buffer is now empty, a
+    /// delayed ACK goes out at once, as Linux's tcp_cleanup_rbuf does; the
+    /// sender may be waiting for it with a full send buffer. Returns whether
+    /// the socket now has an ACK to send.
+    pub fn ack_on_read(&mut self) -> bool {
+        if !self.pingpong && self.ack_pushed && self.rx_buffer.is_empty() && matches!(self.ack_delay_timer, AckDelayTimer::Waiting(_)) {
+            self.ack_delay_timer = AckDelayTimer::Immediate;
+            return true;
+        }
+        false
+    }
+
+    /// ferrite: choose the window scale for a receive buffer of `cap` bytes
+    /// (takes effect at the next listen/connect). A listening socket with
+    /// small buffers can then be given full-size ones at accept time.
+    pub fn set_window_capacity(&mut self, cap: usize) {
+        self.win_cap = cap;
+    }
+
+    /// ferrite: move this socket's queued data into `other`'s (empty) buffers
+    /// and exchange the buffers, so this socket continues with `other`'s
+    /// capacity. Returns false, changing nothing, if `other`'s buffers are
+    /// not empty or too small for the queued data.
+    pub fn swap_buffers(&mut self, other: &mut Socket<'a>) -> bool {
+        // out-of-order data lives past rx_buffer.len(), tracked by the
+        // assembler; only move buffers that hold nothing of that kind
+        if !self.assembler.is_empty()
+            || !other.rx_buffer.is_empty() || !other.tx_buffer.is_empty()
+            || other.rx_buffer.capacity() < self.rx_buffer.len()
+            || other.tx_buffer.capacity() < self.tx_buffer.len()
+        {
+            return false;
+        }
+        other.rx_buffer.clear();
+        other.tx_buffer.clear();
+        while !self.rx_buffer.is_empty() {
+            let d = self.rx_buffer.dequeue_many(usize::MAX);
+            other.rx_buffer.enqueue_slice(d);
+        }
+        while !self.tx_buffer.is_empty() {
+            let d = self.tx_buffer.dequeue_many(usize::MAX);
+            other.tx_buffer.enqueue_slice(d);
+        }
+        mem::swap(&mut self.rx_buffer, &mut other.rx_buffer);
+        mem::swap(&mut self.tx_buffer, &mut other.tx_buffer);
+        true
+    }
+
     pub fn window_to_update(&self) -> bool {
         match self.state {
             State::SynSent
@@ -2793,6 +2872,18 @@ impl<'a> Socket<'a> {
         // We've sent something, whether useful data or a keep-alive packet, so rewind
         // the keep-alive timer.
         self.timer.rewind_keep_alive(cx.now(), self.keep_alive);
+
+        // ferrite: sending data soon after data arrived means the connection
+        // is interactive; a pure ACK sent because the delayed-ACK timer ran
+        // out means it is not (Linux tcp_event_data_sent / tcp_delack_timer).
+        let ato = self.ack_delay.unwrap_or(ACK_DELAY_DEFAULT);
+        if !repr.payload.is_empty() {
+            if self.last_data_rx.is_some_and(|t| cx.now() < t + ato) { self.pingpong = true; }
+        } else if matches!(self.ack_delay_timer, AckDelayTimer::Waiting(t) if t <= cx.now()) {
+            self.pingpong = false;
+        }
+
+        self.ack_pushed = false;
 
         // Reset delayed-ack timer
         match self.ack_delay_timer {
