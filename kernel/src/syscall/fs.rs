@@ -118,8 +118,25 @@ pub fn sys_writev(fd: i32, iov: u64, cnt: usize, off: Option<i64>) -> R {
         if o < 0 { return Err(EINVAL) }
         if !f.seekable { return Err(ESPIPE) }
     }
+    let vecs = iovecs(iov, cnt)?;
+    // POSIX requires writev() of <= PIPE_BUF (4096) bytes to be a single atomic
+    // write (critical for musl stdio, which flushes line + '\n' via 2-iov writev).
+    if off.is_none() && vecs.len() > 1 {
+        let sum: usize = vecs.iter().map(|&(_, l)| l).fold(0usize, usize::saturating_add);
+        if sum > 0 && sum <= crate::fs::pipe::PIPE_BUF {
+            let mut storage = core::mem::MaybeUninit::<[u8; 4096]>::uninit();
+            let buf = unsafe { core::slice::from_raw_parts_mut(storage.as_mut_ptr() as *mut u8, sum) };
+            let mut pos = 0;
+            for &(b, l) in &vecs {
+                if l == 0 { continue }
+                uaccess::copy_from_user(&mut buf[pos..pos + l], b)?;
+                pos += l;
+            }
+            return Ok(f.write(&IoSrc::K(buf))? as i64);
+        }
+    }
     let mut total = 0i64;
-    for (b, l) in iovecs(iov, cnt)? {
+    for (b, l) in vecs {
         if l == 0 { continue }
         let n = match off {
             Some(o) => f.inode.write_at(o as u64 + total as u64, &IoSrc::U(b, l), Some(&f)),

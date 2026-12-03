@@ -130,11 +130,14 @@ pub fn send_proc(p: &Arc<Process>, sig: u32, info: Option<SigInfo>) {
     p.shared_pending.fetch_or(bit(sig), Ordering::AcqRel);
     for t in threads.iter() { t.kick_signals(); }
     crate::syscall::poll::SIGNAL_WQ.wake_all();
-    // wake a thread that does not block it
+    // wake a thread that does not block it (and kick it via IPI if spinning on another CPU)
     for t in threads.iter() {
         let unblocked = t.sig.lock().mask & bit(sig) == 0 || sig == SIGKILL;
         if unblocked {
-            if !core::ptr::eq(&**t, cur) { super::sched::wake(t); }
+            if !core::ptr::eq(&**t, cur) {
+                super::sched::wake(t);
+                super::sched::kick_task_signal(t);
+            }
             if sig != SIGKILL { break }
         }
     }
@@ -155,7 +158,10 @@ pub fn send_task(t: &Arc<Task>, sig: u32, info: Option<SigInfo>) {
     }
     t.kick_signals();
     crate::syscall::poll::SIGNAL_WQ.wake_all();
-    if !core::ptr::eq(&**t, current()) { super::sched::wake(t); }
+    if !core::ptr::eq(&**t, current()) {
+        super::sched::wake(t);
+        super::sched::kick_task_signal(t);
+    }
 }
 
 fn continue_proc(p: &Arc<Process>) {

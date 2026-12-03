@@ -144,6 +144,7 @@ pub fn split_huge(pde: &mut u64) -> Option<()> {
 
 /// Kernel mapping helper for MMIO (4 KiB pages in the ioremap window).
 static IOREMAP_NEXT: crate::sync::SpinLock<u64> = crate::sync::SpinLock::new(0xffff_8100_0000_0000);
+static KERNEL_PT_LOCK: crate::sync::SpinLock<()> = crate::sync::SpinLock::new(());
 pub fn ioremap(pa: u64, len: u64, wc: bool) -> u64 {
     let off = pa & 0xfff;
     let base = pa & !0xfff;
@@ -152,15 +153,16 @@ pub fn ioremap(pa: u64, len: u64, wc: bool) -> u64 {
     let va = *next;
     *next += (n + 1) * 4096;
     drop(next);
+    let _pt = KERNEL_PT_LOCK.lock();
     for i in 0..n {
-        let pte = walk_kernel(va + i * 4096);
+        let pte = walk_kernel_locked(va + i * 4096);
         // PAT index: WC via PWT (we program PAT entry 1 = WC), UC via PCD|PWT
         let cache = if wc { PWT } else { PCD | PWT };
         *pte = (base + i * 4096) | P | W | G | NX | cache;
     }
     va + off
 }
-pub fn walk_kernel(va: u64) -> &'static mut u64 {
+fn walk_kernel_locked(va: u64) -> &'static mut u64 {
     let mut t = table(kernel_pml4());
     for level in (1..4).rev() {
         let idx = ((va >> (12 + 9 * level)) & 511) as usize;
@@ -171,5 +173,9 @@ pub fn walk_kernel(va: u64) -> &'static mut u64 {
         t = table(t[idx] & ADDR_MASK);
     }
     &mut t[((va >> 12) & 511) as usize]
+}
+pub fn walk_kernel(va: u64) -> &'static mut u64 {
+    let _pt = KERNEL_PT_LOCK.lock();
+    walk_kernel_locked(va)
 }
 

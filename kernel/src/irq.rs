@@ -3,6 +3,9 @@ use crate::arch::cpu::*;
 use crate::mm::paging;
 
 pub const TIMER_VEC: u8 = 240;
+pub const RESCHED_VEC: u8 = 241;
+pub const KICK_VEC: u8 = 242;
+pub const TLB_SHOOTDOWN_VEC: u8 = 243;
 pub const SPURIOUS_VEC: u8 = 255;
 pub const IRQ_BASE: u8 = 32;
 
@@ -111,6 +114,9 @@ pub fn dispatch(vec: u8) {
             eoi();
         }
         TIMER_VEC => { eoi(); crate::time::timer_irq(); }
+        RESCHED_VEC => { eoi(); crate::task::sched::set_need_resched(); }
+        KICK_VEC => { eoi(); }
+        TLB_SHOOTDOWN_VEC => { crate::mm::vm::tlb_shootdown_ipi(); eoi(); }
         SPURIOUS_VEC => {}
         v if v == IRQ_BASE + 4 => { crate::tty::serial_irq(); eoi(); }
         _ => { eoi(); }

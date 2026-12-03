@@ -415,23 +415,83 @@ pub fn sys_sched_misc(nr: u64, a: [u64; 6]) -> R {
         _ => Err(ENOSYS),
     }
 }
-pub fn sys_sched_setaffinity(_pid: i32, len: usize, mask: u64) -> R {
+pub fn sys_sched_setaffinity(pid: i32, len: usize, mask: u64) -> R {
     if len == 0 { return Err(EINVAL) }
     let mut b = [0u8; 8];
     let n = len.min(8);
     uaccess::copy_from_user(&mut b[..n], mask)?;
-    if b[0] & 1 == 0 { return Err(EINVAL) } // only CPU 0 is online
+    let req = u64::from_ne_bytes(b);
+    let online = crate::arch::smp::online_mask();
+    let eff = req & online;
+    if eff == 0 { return Err(EINVAL) }
+    let target = if pid == 0 {
+        task::current_arc()
+    } else {
+        task::find_task(pid).ok_or(ESRCH)?
+    };
+    target.cpu_affinity.store(eff, Ordering::Release);
+    if core::ptr::eq(&*target, task::current()) {
+        if (eff & (1u64 << crate::arch::gdt::cpu_id())) == 0 {
+            task::sched::schedule();
+        }
+    } else {
+        let rc = target.running_cpu.load(Ordering::Acquire);
+        if rc >= 0 && (eff & (1u64 << rc)) == 0 {
+            crate::irq::send_ipi(crate::arch::smp::apic_id_of(rc as usize), crate::irq::RESCHED_VEC);
+        }
+    }
     Ok(0)
 }
-pub fn sys_sched_getaffinity(_pid: i32, len: usize, mask: u64) -> R {
+pub fn sys_sched_getaffinity(pid: i32, len: usize, mask: u64) -> R {
     if len < 8 { return Err(EINVAL) }
-    uaccess::write(mask, &1u64)?;
+    let target = if pid == 0 {
+        task::current_arc()
+    } else {
+        task::find_task(pid).ok_or(ESRCH)?
+    };
+    let m = target.cpu_affinity.load(Ordering::Acquire) & crate::arch::smp::online_mask();
+    uaccess::write(mask, &m)?;
     Ok(8)
 }
 pub fn sys_getcpu(cpu: u64, node: u64) -> R {
-    if cpu != 0 { uaccess::write(cpu, &0u32)?; }
+    let cid = crate::arch::gdt::cpu_id();
+    if cpu != 0 { uaccess::write(cpu, &cid)?; }
     if node != 0 { uaccess::write(node, &0u32)?; }
     Ok(0)
+}
+
+pub fn sys_membarrier(cmd: i32, flags: u32, _cpu_id: i32) -> R {
+    const CMD_QUERY: i32 = 0;
+    const CMD_GLOBAL: i32 = 1 << 0;
+    const CMD_GLOBAL_EXPEDITED: i32 = 1 << 1;
+    const CMD_REGISTER_GLOBAL_EXPEDITED: i32 = 1 << 2;
+    const CMD_PRIVATE_EXPEDITED: i32 = 1 << 3;
+    const CMD_REGISTER_PRIVATE_EXPEDITED: i32 = 1 << 4;
+    const CMD_PRIVATE_EXPEDITED_SYNC_CORE: i32 = 1 << 5;
+    const CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE: i32 = 1 << 6;
+    const SUPPORTED: i64 = (CMD_GLOBAL
+        | CMD_GLOBAL_EXPEDITED
+        | CMD_REGISTER_GLOBAL_EXPEDITED
+        | CMD_PRIVATE_EXPEDITED
+        | CMD_REGISTER_PRIVATE_EXPEDITED
+        | CMD_PRIVATE_EXPEDITED_SYNC_CORE
+        | CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE) as i64;
+    if flags != 0 { return Err(EINVAL) }
+    match cmd {
+        CMD_QUERY => Ok(SUPPORTED),
+        CMD_REGISTER_GLOBAL_EXPEDITED
+        | CMD_REGISTER_PRIVATE_EXPEDITED
+        | CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE => Ok(0),
+        CMD_GLOBAL | CMD_GLOBAL_EXPEDITED => {
+            crate::mm::vm::membarrier_sync(false);
+            Ok(0)
+        }
+        CMD_PRIVATE_EXPEDITED | CMD_PRIVATE_EXPEDITED_SYNC_CORE => {
+            crate::mm::vm::membarrier_sync(true);
+            Ok(0)
+        }
+        _ => Err(EINVAL),
+    }
 }
 
 pub fn sys_reboot(m1: u32, m2: u32, cmd: u32) -> R {

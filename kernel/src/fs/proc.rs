@@ -138,7 +138,14 @@ impl Inode for ProcDir {
                     "cmdline" => ProcFile::new(0o444, Box::new(|| { let mut v = crate::cmdline().as_bytes().to_vec(); v.push(b'\n'); Ok(v) })),
                     "stat" => ProcFile::new(0o444, Box::new(|| {
                         let t = crate::time::now() / 10_000_000;
-                        Ok(format!("cpu  {} 0 0 {} 0 0 0 0 0 0\ncpu0 {} 0 0 {} 0 0 0 0 0 0\nintr 0\nctxt 0\nbtime {}\nprocesses {}\nprocs_running 1\nprocs_blocked 0\n", t, t, t, t, crate::time::boot_epoch_ns() / 1_000_000_000, task::all_tids().len()).into_bytes())
+                        let n = crate::arch::smp::online_cpus();
+                        let mut s = format!("cpu  {} 0 0 {} 0 0 0 0 0 0\n", t * n as u64, t * n as u64);
+                        for c in 0..n {
+                            s.push_str(&format!("cpu{} {} 0 0 {} 0 0 0 0 0 0\n", c, t, t));
+                        }
+                        s.push_str(&format!("intr 0\nctxt 0\nbtime {}\nprocesses {}\nprocs_running {}\nprocs_blocked 0\n",
+                            crate::time::boot_epoch_ns() / 1_000_000_000, task::all_tids().len(), task::sched::nr_running() + 1));
+                        Ok(s.into_bytes())
                     })),
                     "devices" => ProcFile::new(0o444, Box::new(|| Ok(b"Character devices:\n  1 mem\n  4 /dev/vc/0\n  4 tty\n  4 ttyS\n  5 /dev/tty\n  5 /dev/console\n\nBlock devices:\n".to_vec()))),
                     "modules" => ProcFile::new(0o444, Box::new(|| Ok(Vec::new()))),
@@ -281,7 +288,15 @@ fn cpuinfo() -> KResult<Vec<u8>> {
     let n = brand.iter().position(|&b| b == 0).unwrap_or(48);
     let name = core::str::from_utf8(&brand[..n]).unwrap_or("").trim();
     let mhz = crate::time::tsc_khz() / 1000;
-    Ok(format!("processor\t: 0\nvendor_id\t: GenuineIntel\nmodel name\t: {}\ncpu MHz\t\t: {}.000\ncache size\t: 30720 KB\nphysical id\t: 0\nsiblings\t: 1\ncore id\t\t: 0\ncpu cores\t: 1\nflags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm constant_tsc rep_good nopl xtopology nonstop_tsc cpuid tsc_known_freq pni pclmulqdq ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch fsgsbase bmi1 avx2 smep bmi2 erms invpcid rdseed adx smap clflushopt clwb sha_ni xsaveopt xsavec xgetbv1 xsaves umip gfni vaes vpclmulqdq rdpid movdiri movdir64b fsrm serialize\nbogomips\t: {}.00\nclflush size\t: 64\ncache_alignment\t: 64\naddress sizes\t: 46 bits physical, 48 bits virtual\n\n", name, mhz, mhz * 2).into_bytes())
+    let ncpus = crate::arch::smp::online_cpus().max(1);
+    let mut out = String::new();
+    for c in 0..ncpus {
+        out.push_str(&format!(
+            "processor\t: {}\nvendor_id\t: GenuineIntel\nmodel name\t: {}\ncpu MHz\t\t: {}.000\ncache size\t: 30720 KB\nphysical id\t: 0\nsiblings\t: {}\ncore id\t\t: {}\ncpu cores\t: {}\nflags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm constant_tsc rep_good nopl xtopology nonstop_tsc cpuid tsc_known_freq pni pclmulqdq ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch fsgsbase bmi1 avx2 smep bmi2 erms invpcid rdseed adx smap clflushopt clwb sha_ni xsaveopt xsavec xgetbv1 xsaves umip gfni vaes vpclmulqdq rdpid movdiri movdir64b fsrm serialize\nbogomips\t: {}.00\nclflush size\t: 64\ncache_alignment\t: 64\naddress sizes\t: 46 bits physical, 48 bits virtual\n\n",
+            c, name, mhz, ncpus, c, ncpus, mhz * 2
+        ));
+    }
+    Ok(out.into_bytes())
 }
 
 fn state_char(t: &task::Task) -> char {

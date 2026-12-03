@@ -4,27 +4,32 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use crate::errno::*;
 use crate::mm::{paging, uaccess};
-use crate::sync::SpinLock;
+use crate::sync::RawSpinLock;
 use super::wait::wait_until;
 use super::*;
 
 struct Waiter { task: Arc<Task>, bitset: u32, woken: core::sync::atomic::AtomicBool }
-static TABLE: SpinLock<BTreeMap<(u64, u64), Vec<Arc<Waiter>>>> = SpinLock::new(BTreeMap::new());
+static TABLE: RawSpinLock<BTreeMap<(u64, u64), Vec<Arc<Waiter>>>> = RawSpinLock::new(BTreeMap::new());
 static FUTEX_WQ: WaitQueue = WaitQueue::new();
 
 fn key(addr: u64, private: bool) -> KResult<(u64, u64)> {
     if addr & 3 != 0 { return Err(EINVAL) }
     let cur = current();
     if private { return Ok((cur.mm_pml4(), addr)) }
-    // shared: physical address so different mappings meet
+    // shared: physical address so different mappings meet (walk under mm.inner lock for SMP safety)
     let _ = uaccess::read::<u32>(addr)?; // fault it in
-    let pte = paging::walk(cur.mm_ref().pml4, addr & !4095, false).ok_or(EFAULT)?;
+    let mm = cur.mm_ref();
+    let _g = mm.inner.lock();
+    let pte = paging::walk(mm.pml4, addr & !4095, false).ok_or(EFAULT)?;
+    if *pte & paging::P == 0 { return Err(EFAULT) }
     Ok((0, (*pte & paging::ADDR_MASK) | (addr & 4095)))
 }
 
 pub fn wait(addr: u64, val: u32, deadline: Option<u64>, bitset: u32, private: bool) -> KResult<i64> {
     if bitset == 0 { return Err(EINVAL) }
     let k = key(addr, private)?;
+    // Pre-fault `addr` outside TABLE.lock so #PF/mm.inner cannot nest under TABLE.
+    let _ = uaccess::read::<u32>(addr)?;
     let w = Arc::new(Waiter { task: current_arc(), bitset, woken: core::sync::atomic::AtomicBool::new(false) });
     {
         let mut t = TABLE.lock();

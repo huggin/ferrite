@@ -149,8 +149,27 @@ pub fn wait_until<R>(wqs: &[&WaitQueue], deadline: Option<u64>, mut cond: impl F
         { let _s = crate::prof::span(crate::prof::P::Blocked); sched::schedule(); }
     };
     cur.set_state(State::Running);
+    let _ = cur.on_cpu.compare_exchange(super::ON_CPU_WAKE_PENDING, super::ON_CPU_ON, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Relaxed);
     for w in wqs { w.remove(&cur); }
     if let Some(k) = timer { crate::time::cancel_timer(k); }
+    r
+}
+
+/// Sleep on `wqs` until `cond` yields a value, ignoring non-fatal signals (used
+/// for `vfork` completion so a sibling's `SIGCHLD` never releases the parent
+/// onto the shared user stack before the child execs or exits).
+pub fn wait_uninterruptible<R>(wqs: &[&WaitQueue], mut cond: impl FnMut() -> Option<R>) -> R {
+    if let Some(r) = cond() { return r }
+    let cur = current_arc();
+    let r = loop {
+        cur.set_state(State::Sleeping);
+        for w in wqs { w.add(&cur); }
+        if let Some(r) = cond() { break r }
+        sched::schedule();
+    };
+    cur.set_state(State::Running);
+    let _ = cur.on_cpu.compare_exchange(super::ON_CPU_WAKE_PENDING, super::ON_CPU_ON, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Relaxed);
+    for w in wqs { w.remove(&cur); }
     r
 }
 

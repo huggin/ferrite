@@ -9,7 +9,7 @@ use crate::fs::FdTable;
 use crate::mm::{uaccess, vm::Mm};
 use crate::sync::{RawSpinLock, SpinLock};
 use super::signal::{self, SigAction};
-use super::wait::{wait_until, WaitQueue};
+use super::wait::{wait_uninterruptible, wait_until, WaitQueue};
 use super::*;
 
 pub struct ProcInner {
@@ -160,6 +160,7 @@ pub fn clone(f: &TrapFrame, a: CloneArgs) -> KResult<i32> {
         p
     };
     let t = Task::new_uninit_fpu(tid, proc.clone(), mm, files, fs);
+    t.cpu_affinity.store(cur.cpu_affinity.load(Ordering::Relaxed), Ordering::Relaxed);
     if fl & CLONE_FILES != 0 { t.files_shared.store(true, Ordering::Release); }
     {
         let cs = cur.sig.lock();
@@ -189,7 +190,7 @@ pub fn clone(f: &TrapFrame, a: CloneArgs) -> KResult<i32> {
     proc.inner.lock().threads.push(t.clone());
     sched::wake(&t);
     if let Some(c) = vfork {
-        let _ = wait_until(&[&c.0], None, || if c.1.load(Ordering::Acquire) != 0 { Some(()) } else { None });
+        wait_uninterruptible(&[&c.0], || if c.1.load(Ordering::Acquire) != 0 { Some(()) } else { None });
     }
     Ok(tid)
 }
@@ -228,7 +229,7 @@ pub fn exit_thread(status: i32) -> ! {
     // switch to kernel page tables before dropping our mm
     let kmm = KERNEL_MM.get().clone();
     let old_mm = cur.set_mm(kmm);
-    unsafe { crate::arch::cpu::write_cr3(crate::mm::paging::kernel_pml4()) };
+    crate::mm::vm::switch_to_kernel_mm();
     drop(old_mm);
     sched::release_cpu_state(&cur);
     cur.set_state(State::Dead);
@@ -316,6 +317,7 @@ pub fn exit_group(status: i32) -> ! {
         t.sig.lock().pending |= 1 << (signal::SIGKILL - 1);
         t.kick_signals();
         sched::wake(&t);
+        sched::kick_task_signal(&t);
     }
     drop(cur);
     exit_thread(status)

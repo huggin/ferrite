@@ -130,8 +130,10 @@ unsafe extern "C" {
 }
 
 static CPUS: [AtomicPtr<gdt::PerCpu>; MAX_CPUS] = [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_CPUS];
+static APIC_IDS: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
 static ONLINE_CPUS: AtomicU32 = AtomicU32::new(1);
 static AP_ACK: AtomicU32 = AtomicU32::new(0);
+static SMP_SCHED_READY: AtomicBool = AtomicBool::new(false);
 static PANICKING: AtomicBool = AtomicBool::new(false);
 static HAS_TSC_ADJUST: AtomicBool = AtomicBool::new(false);
 static BSP_TSC_ADJUST: AtomicI64 = AtomicI64::new(0);
@@ -141,6 +143,28 @@ pub fn is_panicking() -> bool { PANICKING.load(Ordering::Relaxed) }
 
 #[inline(always)]
 pub fn online_cpus() -> u32 { ONLINE_CPUS.load(Ordering::Acquire) }
+
+#[inline(always)]
+pub fn online_mask() -> u64 {
+    let n = online_cpus();
+    if n >= 64 { u64::MAX } else { (1u64 << n) - 1 }
+}
+
+#[inline(always)]
+pub fn apic_id_of(cpu: usize) -> u32 {
+    APIC_IDS[cpu].load(Ordering::Acquire)
+}
+
+#[inline(always)]
+pub fn percpu_of(cpu: usize) -> *mut gdt::PerCpu {
+    CPUS[cpu].load(Ordering::Acquire)
+}
+
+/// Signal all APs that their per-CPU idle tasks have been installed and they
+/// may enter `sched::idle_loop()`.
+pub fn release_aps() {
+    SMP_SCHED_READY.store(true, Ordering::Release);
+}
 
 /// Freeze all other online CPUs via NMI during a kernel panic.
 pub fn stop_other_cpus() {
@@ -224,11 +248,15 @@ extern "C" fn ap_rust_entry(cpu_id: u64, apic_id: u64, percpu_ptr: u64, ist_base
     crate::irq::init_local();
     ONLINE_CPUS.fetch_add(1, Ordering::AcqRel);
     AP_ACK.store(cpu_id as u32, Ordering::Release);
-    // Stage 1: APs report in and idle cleanly (IRQs enabled, timer disarmed).
-    cpu::irq_enable();
-    loop {
-        cpu::halt();
+    // Keep IRQs disabled while waiting for BSP to install this AP's idle Task
+    // and PerCpu::current, so no IRQ/trap can observe current == null.
+    while !SMP_SCHED_READY.load(Ordering::Acquire) {
+        cpu::pause();
     }
+    let idle = unsafe { &*(pc.idle as *const crate::task::Task) };
+    gdt::set_kernel_stack(idle.kstack_top());
+    cpu::irq_enable();
+    crate::task::sched::idle_loop();
 }
 
 fn delay_us(us: u64) {
@@ -244,6 +272,7 @@ pub fn init(madt_apic_ids: &[u32]) {
     let bsp_apic = crate::irq::apic_id();
     gdt::percpu().apic_id = bsp_apic;
     CPUS[0].store(gdt::bsp_percpu_ptr(), Ordering::Release);
+    APIC_IDS[0].store(bsp_apic, Ordering::Release);
 
     let mut aps = [0u32; MAX_CPUS];
     let mut nap = 0usize;
@@ -285,6 +314,7 @@ pub fn init(madt_apic_ids: &[u32]) {
         let ist_base = p2v((ist_pfn as u64) << 12);
         let pc_ptr = Box::into_raw(Box::new(gdt::PerCpu::new()));
         CPUS[cpu_id as usize].store(pc_ptr, Ordering::Release);
+        APIC_IDS[cpu_id as usize].store(apic_id, Ordering::Release);
 
         unsafe {
             let mb = p2v(MAILBOX_PA) as *mut ApMailbox;

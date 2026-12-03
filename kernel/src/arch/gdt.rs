@@ -2,7 +2,7 @@
 //! ptrace-visible segment values are identical:
 //! 0x10 kernel CS, 0x18 kernel DS, 0x23 user32 CS, 0x2b user DS, 0x33 user CS, 0x40 TSS.
 use core::arch::asm;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use super::cpu;
 
 pub const KCS: u16 = 0x10;
@@ -31,19 +31,29 @@ impl Tss {
     }
 }
 
-/// Per-CPU data, reached through GS in kernel mode. Field offsets 0..=32 are
-/// used from assembly: keep them in sync with `syscall.rs`/`trap.rs`.
+/// Per-CPU data, reached through GS in kernel mode. Field offsets 0..=49 are
+/// used from assembly or direct `gs:` loads: keep them in sync with `syscall.rs`/`trap.rs`.
 #[repr(C, align(64))]
 pub struct PerCpu {
-    pub self_ptr: u64,      // 0
-    pub kstack_top: u64,    // 8
-    pub user_rsp: u64,      // 16
-    pub current: u64,       // 24  *const Task
-    pub cpu_id: u64,        // 32
-    pub apic_id: u32,       // 40
-    pub in_irq: AtomicU32,  // 44  hardware IRQ nesting depth
-    pub core_type: u8,      // 48  CPUID 0x1A: 0x40=P-core, 0x20=E-core, 0=uniform
-    _pad: [u8; 7],
+    pub self_ptr: u64,            // 0
+    pub kstack_top: u64,          // 8
+    pub user_rsp: u64,            // 16
+    pub current: u64,             // 24  *const Task
+    pub cpu_id: u64,              // 32
+    pub apic_id: u32,             // 40
+    pub in_irq: AtomicU32,        // 44  hardware IRQ nesting depth
+    pub core_type: u8,            // 48  CPUID 0x1A: 0x40=P-core, 0x20=E-core, 0=uniform
+    pub need_resched: AtomicBool, // 49  per-CPU preemption flag (direct gs:[49] load)
+    _pad: [u8; 6],
+    // Per-CPU scheduler & MM state (Stage 2 + Stage 3)
+    pub idle: u64,                // *const Task (this CPU's private idle task)
+    pub prev_drop: u64,           // *const Task (released in finish_switch after switch_stack)
+    pub fpu_owner: u64,           // *const Task (task owning live FPU/AVX regs on this CPU)
+    pub base_owner: u64,          // *const Task (task owning live FS_BASE/GS_BASE on this CPU)
+    pub active_mm: u64,           // *const Mm (currently loaded in CR3 on this CPU; 0 = kernel_pml4)
+    pub slice_end: AtomicU64,     // per-CPU preemption slice deadline (u64::MAX = none)
+    pub timer_armed: AtomicU64,   // per-CPU LAPIC armed deadline in ns (u64::MAX = none)
+    pub pcid_gen: [u64; 64],      // direct-mapped (pcid << 48 | tlb_gen) cache for CR3_NOFLUSH
     pub gdt: [u64; 10],
     pub tss: Tss,
 }
@@ -52,7 +62,11 @@ impl PerCpu {
     pub const fn new() -> Self {
         Self {
             self_ptr: 0, kstack_top: 0, user_rsp: 0, current: 0, cpu_id: 0,
-            apic_id: 0, in_irq: AtomicU32::new(0), core_type: 0, _pad: [0; 7],
+            apic_id: 0, in_irq: AtomicU32::new(0), core_type: 0,
+            need_resched: AtomicBool::new(false), _pad: [0; 6],
+            idle: 0, prev_drop: 0, fpu_owner: 0, base_owner: 0, active_mm: 0,
+            slice_end: AtomicU64::new(u64::MAX), timer_armed: AtomicU64::new(u64::MAX),
+            pcid_gen: [0; 64],
             gdt: [0; 10], tss: Tss::new(),
         }
     }
@@ -77,6 +91,22 @@ pub fn current_ptr() -> u64 {
     let p: u64;
     unsafe { asm!("mov {}, gs:[24]", out(reg) p, options(nostack, preserves_flags, readonly)) };
     p
+}
+
+/// Direct single-instruction load of `PerCpu::cpu_id` at `gs:[32]`.
+#[inline(always)]
+pub fn cpu_id() -> u32 {
+    let id: u64;
+    unsafe { asm!("mov {}, gs:[32]", out(reg) id, options(nostack, preserves_flags, readonly)) };
+    id as u32
+}
+
+/// Direct single-instruction load of `PerCpu::need_resched` at `gs:[49]`.
+#[inline(always)]
+pub fn need_resched() -> bool {
+    let v: u8;
+    unsafe { asm!("mov {}, gs:[49]", out(reg_byte) v, options(nostack, preserves_flags, readonly)) };
+    v != 0
 }
 
 /// Logical CPU ID (safe to call even before `init_bsp()`, returning 0).

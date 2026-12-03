@@ -94,18 +94,32 @@ pub fn tsc0() -> u64 { TSC0.load(Ordering::Relaxed) }
 pub fn mult() -> u64 { MULT.load(Ordering::Relaxed) }
 pub fn boot_epoch_ns() -> u64 { BOOT_EPOCH_NS.load(Ordering::Relaxed).wrapping_add(REALTIME_ADJ.load(Ordering::Relaxed)) }
 
-// ---- timers ----
+// ---- timers (global timer wheel on CPU 0, per-CPU preemption slices on every CPU) ----
 
 pub type TimerKey = (u64, u64);
-struct Timers { map: BTreeMap<TimerKey, Box<dyn FnOnce() + Send>>, seq: u64, slice_end: u64, armed: u64, net: u64 }
-static TIMERS: SpinLock<Timers> = SpinLock::new(Timers { map: BTreeMap::new(), seq: 0, slice_end: u64::MAX, armed: u64::MAX, net: u64::MAX });
+struct Timers { map: BTreeMap<TimerKey, Box<dyn FnOnce() + Send>>, seq: u64, net: u64 }
+static TIMERS: SpinLock<Timers> = SpinLock::new(Timers { map: BTreeMap::new(), seq: 0, net: u64::MAX });
+static GLOBAL_NEXT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn update_global_next(t: &Timers) {
+    let next = t.map.keys().next().map(|k| k.0).unwrap_or(u64::MAX).min(t.net);
+    let prev = GLOBAL_NEXT.swap(next, Ordering::AcqRel);
+    if next < prev {
+        if crate::arch::gdt::cpu_id() == 0 {
+            reprogram_local();
+        } else {
+            // Wake CPU 0 so it arms its local LAPIC for this earlier global timer.
+            crate::irq::send_ipi(crate::arch::smp::apic_id_of(0), crate::irq::TIMER_VEC);
+        }
+    }
+}
 
 pub fn add_timer(deadline_ns: u64, f: Box<dyn FnOnce() + Send>) -> TimerKey {
     let mut t = TIMERS.lock();
     t.seq += 1;
     let k = (deadline_ns, t.seq);
     t.map.insert(k, f);
-    reprogram(&mut t);
+    update_global_next(&t);
     k
 }
 pub fn cancel_timer(k: TimerKey) -> bool { TIMERS.lock().map.remove(&k).is_some() }
@@ -114,53 +128,63 @@ pub fn cancel_timer(k: TimerKey) -> bool { TIMERS.lock().map.remove(&k).is_some(
 pub fn set_net_deadline(ns: u64) {
     let mut t = TIMERS.lock();
     t.net = ns;
-    reprogram(&mut t);
+    update_global_next(&t);
 }
 
-static SLICE_END_HINT: AtomicU64 = AtomicU64::new(u64::MAX);
-
-/// Preemption slice: request a tick at `ns` (u64::MAX = none).
+/// Preemption slice on the current CPU: request a tick at `ns` (u64::MAX = none).
 #[inline]
 pub fn set_slice_end(ns: u64) {
-    if ns == u64::MAX && SLICE_END_HINT.load(Ordering::Relaxed) == u64::MAX { return }
-    SLICE_END_HINT.store(ns, Ordering::Relaxed);
-    let mut t = TIMERS.lock();
-    t.slice_end = ns;
-    reprogram(&mut t);
+    let pc = crate::arch::gdt::percpu();
+    if ns == u64::MAX && pc.slice_end.load(Ordering::Relaxed) == u64::MAX { return }
+    pc.slice_end.store(ns, Ordering::Relaxed);
+    if ns < pc.timer_armed.load(Ordering::Relaxed) {
+        reprogram_local();
+    }
 }
 
-/// Program the TSC deadline only when an earlier expiry is needed. A later
-/// or absent deadline leaves the armed one in place: the resulting early
-/// interrupt is harmless and far cheaper than an MSR write (a VM exit under
-/// KVM) on every context switch.
-fn reprogram(t: &mut Timers) {
-    let next = t.map.keys().next().map(|k| k.0).unwrap_or(u64::MAX).min(t.slice_end).min(t.net);
-    if next >= t.armed { return }
-    t.armed = next;
-    let tsc = TSC0.load(Ordering::Relaxed) + ns_to_tsc(next);
-    crate::irq::set_deadline(tsc.max(1));
+/// Program this CPU's local LAPIC TSC-deadline timer only when an earlier expiry
+/// is needed. A later or absent deadline leaves the armed one in place: the
+/// resulting early interrupt is harmless and far cheaper than an MSR write (a VM
+/// exit under KVM) on every context switch.
+fn reprogram_local() {
+    let irq = cpu::irq_save();
+    let pc = crate::arch::gdt::percpu();
+    let mut next = pc.slice_end.load(Ordering::Relaxed);
+    if pc.cpu_id == 0 {
+        next = next.min(GLOBAL_NEXT.load(Ordering::Acquire));
+    }
+    if next < pc.timer_armed.load(Ordering::Relaxed) {
+        pc.timer_armed.store(next, Ordering::Relaxed);
+        let tsc = TSC0.load(Ordering::Relaxed) + ns_to_tsc(next);
+        crate::irq::set_deadline(tsc.max(1));
+    }
+    cpu::irq_restore(irq);
 }
 
 pub fn timer_irq() {
     let now = now();
-    crate::vdso::tick(now);
-    TIMERS.lock().armed = u64::MAX;
-    loop {
-        let f = {
-            let mut t = TIMERS.lock();
-            match t.map.first_key_value() {
-                Some((k, _)) if k.0 <= now => { let k = *k; t.map.remove(&k) }
-                _ => None,
-            }
-        };
-        match f { Some(f) => f(), None => break }
+    let pc = crate::arch::gdt::percpu();
+    pc.timer_armed.store(u64::MAX, Ordering::Relaxed);
+    if pc.cpu_id == 0 {
+        crate::vdso::tick(now);
+        loop {
+            let f = {
+                let mut t = TIMERS.lock();
+                match t.map.first_key_value() {
+                    Some((k, _)) if k.0 <= now => { let k = *k; t.map.remove(&k) }
+                    _ => None,
+                }
+            };
+            match f { Some(f) => f(), None => break }
+        }
+        let mut t = TIMERS.lock();
+        if t.net <= now { t.net = u64::MAX; crate::inet::wake(); }
+        let next_global = t.map.keys().next().map(|k| k.0).unwrap_or(u64::MAX).min(t.net);
+        GLOBAL_NEXT.store(next_global, Ordering::Release);
     }
-    let mut t = TIMERS.lock();
-    if t.net <= now { t.net = u64::MAX; crate::inet::wake(); }
-    if t.slice_end <= now {
-        t.slice_end = u64::MAX;
-        SLICE_END_HINT.store(u64::MAX, Ordering::Relaxed);
+    if pc.slice_end.load(Ordering::Relaxed) <= now {
+        pc.slice_end.store(u64::MAX, Ordering::Relaxed);
         crate::task::sched::set_need_resched();
     }
-    reprogram(&mut t);
+    reprogram_local();
 }

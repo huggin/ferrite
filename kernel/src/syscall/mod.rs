@@ -278,7 +278,7 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         318 => sys_getrandom(f.rdi, f.rsi as usize, f.rdx as u32),
         319 => sys_memfd_create(f.rdi, f.rsi as u32),
         322 => sys_execve(f, i(f.rdi), f.rsi, f.rdx, f.r10, f.r8 as u32),
-        324 => Ok(0), // membarrier
+        324 => sys_membarrier(i(f.rdi), f.rsi as u32, i(f.rdx)),
         326 => sys_copy_file_range(i(f.rdi), f.rsi, i(f.rdx), f.r10, f.r8 as usize),
         327 => { if f.r9 & !0x3f != 0 { Err(EOPNOTSUPP) } else { let o = f.r10 as i64; sys_readv(i(f.rdi), f.rsi, f.rdx as usize, if o == -1 { None } else { Some(o) }) } }
         328 => { if f.r9 & !0x3f != 0 { Err(EOPNOTSUPP) } else { let o = f.r10 as i64; sys_writev(i(f.rdi), f.rsi, f.rdx as usize, if o == -1 { None } else { Some(o) }) } }

@@ -80,21 +80,26 @@ impl Buddy {
     }
 }
 
+const LOW_LIMIT_PFN: usize = 1 << 20; // 4 GiB (mapped by boot_pml4)
+
 /// Memory regions handed over by the boot protocol, minus reserved ranges.
+/// Registers pages below 4 GiB first (before `paging::init` maps >4 GiB RAM);
+/// call `init_high(regions)` right after `paging::init`.
 pub fn init(regions: &[(u64, u64)]) {
     let max = regions.iter().map(|r| r.1).max().unwrap_or(0);
     let npages = (max as usize).div_ceil(PAGE_SIZE);
     let meta_bytes = npages * core::mem::size_of::<PageMeta>();
-    // carve metadata from the first region big enough
+    // carve metadata from the first <4 GiB region big enough
     let mut carved = None;
     for r in regions {
         let start = (r.0 + 4095) & !4095;
-        if r.1 > start && (r.1 - start) as usize >= meta_bytes + PAGE_SIZE {
+        let end = r.1.min(4u64 << 30);
+        if end > start && (end - start) as usize >= meta_bytes + PAGE_SIZE {
             carved = Some((start, start + ((meta_bytes as u64 + 4095) & !4095)));
             break;
         }
     }
-    let (ms, me) = carved.expect("no room for page metadata");
+    let (ms, me) = carved.expect("no room for page metadata below 4 GiB");
     let meta = p2v(ms) as *mut PageMeta;
     unsafe {
         core::ptr::write_bytes(meta as *mut u8, 0, meta_bytes);
@@ -105,15 +110,28 @@ pub fn init(regions: &[(u64, u64)]) {
     b.meta = meta;
     b.npages = npages;
     for r in regions {
-        let mut s = (r.0 + 4095) >> 12;
-        let e = r.1 >> 12;
-        if s < me >> 12 && e > ms >> 12 {
-            // split around the metadata
-            let (a, z) = (ms >> 12, me >> 12);
-            add_range(&mut b, s as usize, a.max(s) as usize);
+        let mut s = ((r.0 + 4095) >> 12) as usize;
+        let e = ((r.1 >> 12) as usize).min(LOW_LIMIT_PFN);
+        if s >= e { continue }
+        let (a, z) = ((ms >> 12) as usize, (me >> 12) as usize);
+        if s < z && e > a {
+            add_range(&mut b, s, a.max(s));
             s = z.max(s);
         }
-        add_range(&mut b, s as usize, e as usize);
+        add_range(&mut b, s, e);
+    }
+}
+
+/// Register RAM pages at or above 4 GiB after `paging::init(max_phys)` has
+/// installed the full 1 GiB direct map.
+pub fn init_high(regions: &[(u64, u64)]) {
+    let mut b = BUDDY.lock();
+    for r in regions {
+        let s = (((r.0 + 4095) >> 12) as usize).max(LOW_LIMIT_PFN);
+        let e = (r.1 >> 12) as usize;
+        if s < e {
+            add_range(&mut b, s, e);
+        }
     }
 }
 

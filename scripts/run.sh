@@ -22,7 +22,7 @@ if [ -n "${NIC:-}" ]; then
   NETARGS="$NETARGS -device vfio-pci,host=0000:04:00.0,rombar=0"
   WRAP="sudo prlimit --memlock=unlimited:unlimited"
 fi
-exec $WRAP timeout -s KILL $TIMEOUT qemu-system-x86_64 -machine q35 -enable-kvm -cpu host,+invtsc -smp 1 -m ${MEM:-1G} \
+exec $WRAP timeout -s KILL $TIMEOUT qemu-system-x86_64 -machine q35 -enable-kvm -cpu host,+invtsc -smp ${SMP:-1} -m ${MEM:-1G} \
   -display none -monitor none -serial stdio -no-reboot \
   -device isa-debug-exit,iobase=0xf4,iosize=4 $NETARGS \
   -kernel "$KERNEL" -initrd "$RD" -append "$APPEND"

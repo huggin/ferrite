@@ -50,6 +50,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     let max_phys = ram.iter().map(|r| r.1).max().unwrap_or(0);
     mm::frame::init(ram);
     mm::paging::init(max_phys);
+    mm::frame::init_high(ram);
     arch::gdt::init_bsp();
     arch::trap::init();
     arch::smp::init_cpu_local(0);
@@ -87,14 +88,15 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     let _ = fs::mount(b"/dev", devdir, "devtmpfs", b"devtmpfs");
     tty::init();
 
-    // tasks: the boot context becomes the idle task
+    // tasks: the boot context becomes the idle task (and APs get their own idle tasks)
     let kmm = mm::vm::Mm::new().expect("kernel mm");
     task::process::KERNEL_MM.set(kmm.clone());
     let idle_proc = task::process::Process::new(0, alloc::sync::Weak::new(), 0, 0);
     let idle_fs = Arc::new(sync::SpinLock::new(task::FsCtx { cwd: fs::root(), cwd_path: b"/".to_vec(), umask: 0o022 }));
-    let idle = task::Task::new(0, idle_proc, kmm, Arc::new(sync::RawSpinLock::new(fs::FdTable::new())), idle_fs);
+    let idle = task::Task::new(0, idle_proc.clone(), kmm.clone(), Arc::new(sync::RawSpinLock::new(fs::FdTable::new())), idle_fs.clone());
     idle.set_state(task::State::Running);
     task::sched::init_idle(idle);
+    task::sched::start_aps(idle_proc, idle_fs, kmm);
 
     #[cfg(feature = "nvidia")]
     if bi.cmdline.split(' ').any(|a| a == "nvidia") { nvidia::init(); }
@@ -124,7 +126,7 @@ fn start_init(path: &[u8]) {
     }
     t.prime(&frame);
     arch::gdt::percpu().current = saved;
-    unsafe { cpu::write_cr3(mm::paging::kernel_pml4()) };
+    mm::vm::switch_to_kernel_mm();
     task::sched::wake(&t);
 }
 

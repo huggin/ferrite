@@ -11,7 +11,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use crate::arch::{cpu, gdt};
 use crate::arch::trap::TrapFrame;
 use crate::fs::{FdTable, Inode};
@@ -26,6 +26,15 @@ pub const KSTACK_SIZE: u64 = 4096 << KSTACK_ORDER;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u32)]
 pub enum State { New = 0, Runnable = 1, Running = 2, Sleeping = 3, Stopped = 4, Dead = 5 }
+
+/// SMP `Task::on_cpu` state machine (closes the stale-stack & wake-during-sleep races):
+/// - `OFF (0)`: task is not executing on any CPU; its `ctx_rsp`, FPU, and bases are flushed to RAM.
+/// - `ON (1)`: task is executing on a CPU (or switching off before `finish_switch`).
+/// - `WAKE_PENDING (2)`: `sched::wake` raced while `on_cpu == ON`; `schedule()` or `finish_switch()`
+///   must keep/re-enqueue the task.
+pub const ON_CPU_OFF: u8 = 0;
+pub const ON_CPU_ON: u8 = 1;
+pub const ON_CPU_WAKE_PENDING: u8 = 2;
 
 /// XSAVE area (standard format). x87 + SSE + AVX on Raptor Lake = 832 bytes.
 pub const XSAVE_MAX: usize = 1024;
@@ -146,6 +155,9 @@ pub struct Task {
     kstack: usize,
     pub ctx_rsp: UnsafeCell<u64>,
     state: AtomicU32,
+    pub on_cpu: AtomicU8,
+    pub running_cpu: AtomicI32,
+    pub cpu_affinity: AtomicU64,
     pub proc: Arc<process::Process>,
     pub mm: SpinLock<Arc<Mm>>,
     pml4: AtomicU64,
@@ -201,6 +213,7 @@ impl Task {
         let now = crate::time::now();
         let t = Arc::new(Task {
             tid, kstack, ctx_rsp: UnsafeCell::new(0), state: AtomicU32::new(State::New as u32),
+            on_cpu: AtomicU8::new(ON_CPU_OFF), running_cpu: AtomicI32::new(-1), cpu_affinity: AtomicU64::new(u64::MAX),
             proc, mm: SpinLock::new(mm), pml4: AtomicU64::new(pml4), mm_ptr,
             files: SpinLock::new(files), files_ptr, files_shared: AtomicBool::new(false), user_flags: UserFlags::new(), exec_killed: AtomicBool::new(false), fs: SpinLock::new(fs),
             sig: SpinLock::new(ThreadSig::new()),
@@ -212,7 +225,9 @@ impl Task {
             last_sched_in: AtomicU64::new(now),
             vruntime: AtomicU64::new(sched::min_vruntime()),
         });
-        TASKS.lock().insert(tid, Arc::downgrade(&t));
+        if tid != 0 {
+            TASKS.lock().insert(tid, Arc::downgrade(&t));
+        }
         t
     }
     #[inline(always)] pub fn fpu_ptr(&self) -> *mut FpuArea { self.fpu.get() as *mut FpuArea }
@@ -222,6 +237,9 @@ impl Task {
 
     #[inline] pub fn state(&self) -> State { unsafe { core::mem::transmute(self.state.load(Ordering::Acquire)) } }
     #[inline] pub fn set_state(&self, s: State) { self.state.store(s as u32, Ordering::Release) }
+    #[inline] pub fn cas_state(&self, old: State, new: State) -> bool {
+        self.state.compare_exchange(old as u32, new as u32, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
     #[inline] pub fn kstack_top(&self) -> u64 { p2v((self.kstack as u64) << 12) + KSTACK_SIZE }
     /// The user-mode register frame at the top of the kernel stack.
     #[inline] pub fn frame(&self) -> &mut TrapFrame {
@@ -322,6 +340,7 @@ impl Task {
     /// Must use `xsave64` (not `xsaveopt64`) because `dst` is a fresh stack buffer.
     #[inline]
     pub fn save_fpu_into(&self, dst: &mut FpuArea) {
+        let irq = cpu::irq_save();
         unsafe {
             if sched::is_fpu_owner(self) {
                 core::arch::asm!("xsave64 [{}]", in(reg) dst as *mut FpuArea, in("eax") XCR0 as u32, in("edx") 0u32, options(nostack));
@@ -329,6 +348,7 @@ impl Task {
                 core::ptr::copy_nonoverlapping(self.fpu_ptr(), dst as *mut FpuArea, 1);
             }
         }
+        cpu::irq_restore(irq);
     }
     /// Restore FPU/SSE/AVX state directly from `src` (without touching FS/GS bases).
     #[inline]
