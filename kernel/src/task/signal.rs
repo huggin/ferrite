@@ -253,6 +253,9 @@ const FP_XSTATE_MAGIC2: u32 = 0x4650_5845;
 /// Deliver one pending signal. Returns true if something was done.
 pub fn deliver(f: &mut TrapFrame) -> bool {
     let cur = current_arc();
+    if cur.exec_killed.load(Ordering::Acquire) {
+        process::exit_thread(0);
+    }
     let (sig, info) = {
         let mut s = cur.sig.lock();
         let shared = cur.proc.shared_pending.load(Ordering::Acquire);

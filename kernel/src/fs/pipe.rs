@@ -46,7 +46,8 @@ impl Pipe {
             None
         })??;
         if avail == 0 { return Ok(0) }
-        let mut tmp = [0u8; 4096];
+        let mut tmp_uninit = core::mem::MaybeUninit::<[u8; 4096]>::uninit();
+        let tmp = unsafe { &mut *tmp_uninit.as_mut_ptr() };
         let mut done = 0;
         while done < want {
             let n = {
@@ -70,7 +71,8 @@ impl Pipe {
     fn do_write(&self, src: &IoSrc, nonblock: bool) -> KResult<usize> {
         let total = src.len();
         let mut done = 0;
-        let mut tmp = [0u8; 4096];
+        let mut tmp_uninit = core::mem::MaybeUninit::<[u8; 4096]>::uninit();
+        let tmp = unsafe { &mut *tmp_uninit.as_mut_ptr() };
         while done < total {
             let atomic = total - done <= PIPE_BUF;
             let r: KResult<KResult<usize>> = wait_until(&[&self.wq], None, || {

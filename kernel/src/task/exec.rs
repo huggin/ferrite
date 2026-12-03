@@ -203,9 +203,19 @@ fn exec_depth(f: &mut TrapFrame, path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<
 
     // ---- point of no return ----
     let cur = current_arc();
-    // other threads die
+    // other threads die individually (de_thread: never exit_group the exec'ing thread!)
     let others: Vec<Arc<Task>> = cur.proc.inner.lock().threads.iter().filter(|t| !Arc::ptr_eq(t, &cur)).cloned().collect();
-    for t in others { t.sig.lock().pending |= signal::bit(signal::SIGKILL); t.kick_signals(); sched::wake(&t); }
+    if !others.is_empty() {
+        for t in others {
+            t.exec_killed.store(true, core::sync::atomic::Ordering::Release);
+            t.sig.lock().pending |= signal::bit(signal::SIGKILL);
+            t.kick_signals();
+            sched::wake(&t);
+        }
+        while cur.proc.inner.lock().threads.len() > 1 {
+            sched::schedule();
+        }
+    }
     let old = cur.set_mm(mm);
     cur.mm_ref().activate();
     drop(old);

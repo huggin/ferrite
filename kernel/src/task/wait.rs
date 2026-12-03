@@ -1,41 +1,78 @@
 //! Wait queues and the sleep/wake protocol.
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use crate::errno::*;
 use crate::sync::SpinLock;
 use super::{current_arc, sched, Task, State};
 
 /// `generation` counts wakeups; edge-triggered epoll reports an item only
 /// when its queue has been woken since the last report.
-pub struct WaitQueue { q: SpinLock<VecDeque<Arc<Task>>>, generation: core::sync::atomic::AtomicU64 }
+pub struct WaitQueue {
+    q: SpinLock<VecDeque<Arc<Task>>>,
+    waiters: AtomicU32,
+    generation: AtomicU64,
+}
 
 impl WaitQueue {
-    pub const fn new() -> Self { Self { q: SpinLock::new(VecDeque::new()), generation: core::sync::atomic::AtomicU64::new(0) } }
-    #[inline] pub fn generation(&self) -> u64 { self.generation.load(core::sync::atomic::Ordering::Acquire) }
+    pub const fn new() -> Self {
+        Self { q: SpinLock::new(VecDeque::new()), waiters: AtomicU32::new(0), generation: AtomicU64::new(0) }
+    }
+    #[inline] pub fn generation(&self) -> u64 { self.generation.load(Ordering::Acquire) }
     pub fn add(&self, t: &Arc<Task>) {
         let mut q = self.q.lock();
-        if !q.iter().any(|x| Arc::ptr_eq(x, t)) { q.push_back(t.clone()); }
+        if !q.iter().any(|x| Arc::ptr_eq(x, t)) {
+            q.push_back(t.clone());
+            self.waiters.store(q.len() as u32, Ordering::Release);
+        }
     }
-    pub fn remove(&self, t: &Arc<Task>) { self.q.lock().retain(|x| !Arc::ptr_eq(x, t)); }
-    pub fn wake_all(&self) {
-        self.generation.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+    pub fn remove(&self, t: &Arc<Task>) {
+        if self.waiters.load(Ordering::Acquire) == 0 { return }
         let mut q = self.q.lock();
-        if q.is_empty() { return }
+        q.retain(|x| !Arc::ptr_eq(x, t));
+        self.waiters.store(q.len() as u32, Ordering::Release);
+    }
+    #[inline]
+    pub fn wake_all(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        if self.waiters.load(Ordering::Acquire) == 0 { return }
+        let mut q = self.q.lock();
+        let len = q.len();
+        if len == 0 {
+            self.waiters.store(0, Ordering::Release);
+            return;
+        }
+        if len == 1 {
+            // Keep VecDeque heap capacity alive across ping-pong wakeups (zero malloc/free)
+            let t = q.pop_front().unwrap();
+            self.waiters.store(0, Ordering::Release);
+            drop(q);
+            sched::wake(&t);
+            return;
+        }
         let v: VecDeque<Arc<Task>> = core::mem::take(&mut *q);
+        self.waiters.store(0, Ordering::Release);
         drop(q);
         for t in v { sched::wake(&t); }
     }
+    #[inline]
     pub fn wake_one(&self) {
-        self.generation.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-        let t = self.q.lock().pop_front();
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        if self.waiters.load(Ordering::Acquire) == 0 { return }
+        let mut q = self.q.lock();
+        let t = q.pop_front();
+        self.waiters.store(q.len() as u32, Ordering::Release);
+        drop(q);
         if let Some(t) = t { sched::wake(&t); }
     }
-    pub fn is_empty(&self) -> bool { self.q.lock().is_empty() }
+    pub fn is_empty(&self) -> bool { self.waiters.load(Ordering::Acquire) == 0 }
 }
 
 /// Sleep on `wq` until `cond` yields a value. Interruptible by signals
 /// (returns ERESTARTSYS) and, if `deadline` is set, by the clock (ETIMEDOUT).
 pub fn wait_until<R>(wqs: &[&WaitQueue], deadline: Option<u64>, mut cond: impl FnMut() -> Option<R>) -> KResult<R> {
+    // Fast path: condition already satisfied — skip Arc refcount, timer, and WaitQueue locks.
+    if let Some(r) = cond() { return Ok(r) }
     let cur = current_arc();
     let timed_out = deadline.map(|_| Arc::new(core::sync::atomic::AtomicBool::new(false)));
     let timer = deadline.map(|d| {

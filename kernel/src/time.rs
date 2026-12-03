@@ -117,8 +117,13 @@ pub fn set_net_deadline(ns: u64) {
     reprogram(&mut t);
 }
 
+static SLICE_END_HINT: AtomicU64 = AtomicU64::new(u64::MAX);
+
 /// Preemption slice: request a tick at `ns` (u64::MAX = none).
+#[inline]
 pub fn set_slice_end(ns: u64) {
+    if ns == u64::MAX && SLICE_END_HINT.load(Ordering::Relaxed) == u64::MAX { return }
+    SLICE_END_HINT.store(ns, Ordering::Relaxed);
     let mut t = TIMERS.lock();
     t.slice_end = ns;
     reprogram(&mut t);
@@ -154,6 +159,7 @@ pub fn timer_irq() {
     if t.net <= now { t.net = u64::MAX; crate::inet::wake(); }
     if t.slice_end <= now {
         t.slice_end = u64::MAX;
+        SLICE_END_HINT.store(u64::MAX, Ordering::Relaxed);
         crate::task::sched::set_need_resched();
     }
     reprogram(&mut t);

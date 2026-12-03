@@ -88,6 +88,9 @@ pub struct Task {
     /// Set whenever a signal may have become deliverable; lets the
     /// return-to-user path skip the signal lock in the common case.
     pub sig_hint: AtomicBool,
+    /// Set by a sibling thread calling execve(): this thread must call exit_thread(0),
+    /// never exit_group(SIGKILL).
+    pub exec_killed: AtomicBool,
     pub fs: SpinLock<Arc<SpinLock<FsCtx>>>,
     pub sig: SpinLock<ThreadSig>,
     pub fpu: UnsafeCell<FpuArea>,
@@ -101,6 +104,7 @@ pub struct Task {
     pub start_time: u64,
     pub utime_ns: AtomicU64,
     pub last_sched_in: AtomicU64,
+    pub vruntime: AtomicU64,
 }
 unsafe impl Sync for Task {}
 unsafe impl Send for Task {}
@@ -121,7 +125,7 @@ impl Task {
         let t = Arc::new(Task {
             tid, kstack, ctx_rsp: UnsafeCell::new(0), state: AtomicU32::new(State::New as u32),
             proc, mm: SpinLock::new(mm), pml4: AtomicU64::new(pml4), mm_ptr,
-            files: SpinLock::new(files), files_ptr, files_shared: AtomicBool::new(false), sig_hint: AtomicBool::new(false), fs: SpinLock::new(fs),
+            files: SpinLock::new(files), files_ptr, files_shared: AtomicBool::new(false), sig_hint: AtomicBool::new(false), exec_killed: AtomicBool::new(false), fs: SpinLock::new(fs),
             sig: SpinLock::new(ThreadSig { mask: 0, pending: 0, info: [SigInfo::default(); 64], rt_queue: Vec::new(), altstack: (0, 0, 2), saved_mask: None }),
             fpu: UnsafeCell::new(FpuArea::initial()),
             fs_base: AtomicU64::new(0), gs_base: AtomicU64::new(0),
@@ -129,6 +133,7 @@ impl Task {
             vfork_done: SpinLock::new(None), comm: SpinLock::new([0; 16]),
             exit_code: AtomicI32::new(0), start_time: crate::time::now(), utime_ns: AtomicU64::new(0),
             last_sched_in: AtomicU64::new(crate::time::now()),
+            vruntime: AtomicU64::new(sched::min_vruntime()),
         });
         TASKS.lock().insert(tid, Arc::downgrade(&t));
         t
@@ -215,12 +220,17 @@ impl Task {
         }
     }
     pub fn restore_user_state(&self) {
+        let irq = cpu::irq_save();
+        self.restore_user_state_noirq();
+        cpu::irq_restore(irq);
+    }
+    /// Restore FPU and FS/GS bases when interrupts are already disabled (e.g. inside `schedule()`).
+    #[inline]
+    pub fn restore_user_state_noirq(&self) {
         unsafe {
             core::arch::asm!("xrstor64 [{}]", in(reg) self.fpu.get(), in("eax") XCR0 as u32, in("edx") 0u32, options(nostack));
             let (fsb, gsb) = (self.fs_base.load(Ordering::Relaxed), self.gs_base.load(Ordering::Relaxed));
-            let irq = cpu::irq_save();
             core::arch::asm!("wrfsbase {f}", "swapgs", "wrgsbase {g}", "swapgs", f = in(reg) fsb, g = in(reg) gsb, options(nostack, nomem));
-            cpu::irq_restore(irq);
         }
     }
     /// Save FPU/SSE/AVX state directly into `dst` (without touching FS/GS bases).
