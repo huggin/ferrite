@@ -14,3 +14,5 @@ bench = false
 nvidia = []
 
 [dependencies]
+smoltcp = { version = "0.14", default-features = false, features = ["alloc", "medium-ethernet", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4"] }
+

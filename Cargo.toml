@@ -12,3 +12,7 @@ opt-level = 3
 debug = true
 codegen-units = 1
 lto = true
+
+[patch.crates-io]
+# Thin fork: per-address neighbor-discovery rate limit (see third_party/smoltcp/FERRITE.md).
+smoltcp = { path = "third_party/smoltcp" }
