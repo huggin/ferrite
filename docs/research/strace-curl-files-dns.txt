@@ -1,0 +1,72 @@
+1402144 getrandom("\x8c\x56\x09\x88\x3e\x33\x4a\x9d\x42\xfa\x1a\x37\xf9\xa8\x10\xa4", 16, GRND_NONBLOCK) = 16
+1402144 getrandom("\x33\xe5\xfe\xed\xe0\xee\x36\xd8", 8, GRND_NONBLOCK) = 8
+1402144 getrandom("\xbd\x14\xb9\x1c\xab\x34\xbb\x4d\x03\x13\x8f\xe9\xfd\xb0\xb2\x6f\x40\x89\x74\xc5\x66\x85\xaa\x3b\x53\x4b\x65\x97\x34\x29\x09\x7f"..., 48, 0) = 48
+1402144 eventfd2(0, EFD_CLOEXEC|EFD_NONBLOCK) = 3
+1402144 eventfd2(0, EFD_CLOEXEC|EFD_NONBLOCK) = 4
+1402144 socket(AF_INET6, SOCK_DGRAM, IPPROTO_IP) = 5
+1402144 poll([{fd=3, events=POLLIN}], 1, 0) = 0 (Timeout)
+1402144 poll([{fd=4, events=POLLIN}, {fd=3, events=POLLIN}], 2, 1000 <unfinished ...>
+1402145 socket(AF_INET, SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK, IPPROTO_IP) = 5
+1402145 setsockopt(5, SOL_IP, IP_RECVERR, [1], 4) = 0
+1402145 connect(5, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("1.1.1.1")}, 16) = 0
+1402145 poll([{fd=5, events=POLLOUT}], 1, 0) = 1 ([{fd=5, revents=POLLOUT}])
+1402145 sendto(5, "\273-\1\0\0\1\0\0\0\0\0\0\7example\3com\0\0\1\0\1", 29, MSG_NOSIGNAL, NULL, 0) = 29
+1402145 poll([{fd=5, events=POLLIN}], 1, 5000) = 1 ([{fd=5, revents=POLLIN}])
+1402145 recvfrom(5, "\273-\201\200\0\1\0\2\0\0\0\0\7example\3com\0\0\1\0\1\300\f\0"..., 1024, 0, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("1.1.1.1")}, [28 => 16]) = 61
+1402145 socket(AF_NETLINK, SOCK_RAW|SOCK_CLOEXEC, NETLINK_ROUTE) = 5
+1402145 bind(5, {sa_family=AF_NETLINK, nl_pid=0, nl_groups=00000000}, 12) = 0
+1402145 getsockname(5, {sa_family=AF_NETLINK, nl_pid=1402144, nl_groups=00000000}, [12]) = 0
+1402145 sendto(5, [{nlmsg_len=20, nlmsg_type=RTM_GETADDR, nlmsg_flags=NLM_F_REQUEST|NLM_F_DUMP, nlmsg_seq=1796329832, nlmsg_pid=0}, {ifa_family=AF_UNSPEC, ...}], 20, 0, {sa_family=AF_NETLINK, nl_pid=0, nl_groups=00000000}, 12) = 20
+1402145 recvmsg(5, {msg_name={sa_family=AF_NETLINK, nl_pid=0, nl_groups=00000000}, msg_namelen=12, msg_iov=[{iov_base=[[{nlmsg_len=76, nlmsg_type=RTM_NEWADDR, nlmsg_flags=NLM_F_MULTI, nlmsg_seq=1796329832, nlmsg_pid=1402144}, {ifa_family=AF_INET, ifa_prefixlen=8, ifa_flags=IFA_F_PERMANENT, ifa_scope=RT_SCOPE_HOST, ifa_index=if_nametoindex("lo")}, [[{nla_len=8, nla_type=IFA_ADDRESS}, inet_addr("127.0.0.1")], [{nla_len=8, nla_type=IFA_LOCAL}, inet_addr("127.0.0.1")], [{nla_len=7, nla_type=IFA_LABEL}, "lo"]]], [{nlmsg_len=96, nlmsg_type=RTM_NEWADDR, nlmsg_flags=NLM_F_MULTI, nlmsg_seq=1796329832, nlmsg_pid=1402144}, {ifa_family=AF_INET, ifa_prefixlen=24, ifa_flags=0, ifa_scope=RT_SCOPE_UNIVERSE, ifa_index=if_nametoindex("eth0")}, [[{nla_len=8, nla_type=IFA_ADDRESS}, inet_addr("192.0.2.10")], [{nla_len=8, nla_type=IFA_LOCAL}, inet_addr("192.0.2.10")], [{nla_len=9, nla_type=IFA_LABEL}, "eth0"]]], ...], iov_len=4096}], msg_iovlen=1, msg_controllen=0, msg_flags=0}, 0) = 3456
+1402145 recvmsg(5, {msg_name={sa_family=AF_NETLINK, nl_pid=0, nl_groups=00000000}, msg_namelen=12, msg_iov=[{iov_base=[{nlmsg_len=20, nlmsg_type=NLMSG_DONE, nlmsg_flags=NLM_F_MULTI, nlmsg_seq=1796329832, nlmsg_pid=1402144}, 0], iov_len=4096}], msg_iovlen=1, msg_controllen=0, msg_flags=0}, 0) = 20
+1402145 socket(AF_INET, SOCK_DGRAM|SOCK_CLOEXEC, IPPROTO_IP) = 5
+1402145 connect(5, {sa_family=AF_INET, sin_port=htons(443), sin_addr=inet_addr("104.20.23.154")}, 16) = 0
+1402145 getsockname(5, {sa_family=AF_INET, sin_port=htons(39872), sin_addr=inet_addr("192.0.2.10")}, [28 => 16]) = 0
+1402145 connect(5, {sa_family=AF_UNSPEC, sa_data="\0\0\0\0\0\0\0\0\0\0\0\0\0\0"}, 16) = 0
+1402145 connect(5, {sa_family=AF_INET, sin_port=htons(443), sin_addr=inet_addr("172.66.147.243")}, 16) = 0
+1402145 getsockname(5, {sa_family=AF_INET, sin_port=htons(54784), sin_addr=inet_addr("192.0.2.10")}, [28 => 16]) = 0
+1402144 <... poll resumed>)             = 1 ([{fd=4, revents=POLLIN}])
+1402144 socket(AF_INET, SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK, IPPROTO_TCP) = 5
+1402144 setsockopt(5, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+1402144 setsockopt(5, SOL_SOCKET, SO_KEEPALIVE, [1], 4) = 0
+1402144 setsockopt(5, SOL_TCP, TCP_KEEPIDLE, [60], 4) = 0
+1402144 setsockopt(5, SOL_TCP, TCP_KEEPINTVL, [60], 4) = 0
+1402144 setsockopt(5, SOL_TCP, TCP_KEEPCNT, [9], 4) = 0
+1402144 connect(5, {sa_family=AF_INET, sin_port=htons(443), sin_addr=inet_addr("104.20.23.154")}, 16) = -1 EINPROGRESS (Operation now in progress)
+1402144 getsockname(5, {sa_family=AF_INET, sin_port=htons(38310), sin_addr=inet_addr("192.0.2.10")}, [128 => 16]) = 0
+1402144 poll([{fd=4, events=POLLIN}, {fd=5, events=POLLOUT}, {fd=3, events=POLLIN}], 3, 200) = 1 ([{fd=5, revents=POLLOUT}])
+1402144 poll([{fd=5, events=POLLPRI|POLLOUT|POLLWRNORM}], 1, 0) = 1 ([{fd=5, revents=POLLOUT|POLLWRNORM}])
+1402144 getsockopt(5, SOL_SOCKET, SO_ERROR, [0], [4]) = 0
+1402144 getsockname(5, {sa_family=AF_INET, sin_port=htons(38310), sin_addr=inet_addr("192.0.2.10")}, [128 => 16]) = 0
+1402144 sendto(5, "\26\3\1\6>\1\0\6:\3\3\212\27{\6-\7*^h\"\265\360\202w\337\33l\361B\3558"..., 1603, MSG_NOSIGNAL, NULL, 0) = 1603
+1402144 recvfrom(5, 0x55f325cb5613, 5, 0, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+1402145 +++ exited with 0 +++
+1402144 poll([{fd=4, events=POLLIN}, {fd=5, events=POLLIN}, {fd=3, events=POLLIN}], 3, 1000) = 1 ([{fd=5, revents=POLLIN}])
+1402144 recvfrom(5, "\26\3\3\4\272", 5, 0, NULL, NULL) = 5
+1402144 recvfrom(5, "\2\0\4\266\3\3|\17\202\222\20BE\3534o\367\365%\36\351\222\325\303\334d\227\223\323{\314\343"..., 1210, 0, NULL, NULL) = 1210
+1402144 recvfrom(5, "\24\3\3\0\1", 5, 0, NULL, NULL) = 5
+1402144 recvfrom(5, "\1", 1, 0, NULL, NULL) = 1
+1402144 recvfrom(5, "\27\3\3\n\16", 5, 0, NULL, NULL) = 5
+1402144 recvfrom(5, "Z\6!Bw\236\330nK\340\323\17\210\345[\223*a\24-\v_V\36B\310\204[P\233 \276"..., 2574, 0, NULL, NULL) = 2574
+1402144 sendto(5, "\24\3\3\0\1\1\27\3\3\0ER\1775b\311\376G\372\177\245^\2343\37Uc\271\10\2356\16"..., 80, MSG_NOSIGNAL, NULL, 0) = 80
+1402144 getsockname(5, {sa_family=AF_INET, sin_port=htons(38310), sin_addr=inet_addr("192.0.2.10")}, [128 => 16]) = 0
+1402144 sendto(5, "\27\3\3\0v\215\0325\334J\302\330\215\3739$\357\315\236\315\f\356[\332S\234\27C\253\250\370\301"..., 123, MSG_NOSIGNAL, NULL, 0) = 123
+1402144 recvfrom(5, 0x55f325da4383, 65653, 0, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+1402144 sendto(5, "\27\3\3\0+\331\270\334zmbK$\222\27\337F\313\177\vpUh\23\312\5\307\233c\34a3"..., 48, MSG_NOSIGNAL, NULL, 0) = 48
+1402144 poll([{fd=4, events=POLLIN}, {fd=5, events=POLLIN}, {fd=3, events=POLLIN}], 3, 1000) = 1 ([{fd=5, revents=POLLIN}])
+1402144 recvfrom(5, "\27\3\3\1\335\370\230\374\345\363\4\30\366\79\326\332\353\274\227c`z?\222\376(\275\366\272C4"..., 65653, 0, NULL, NULL) = 553
+1402144 recvfrom(5, 0x55f325da4383, 65653, 0, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+1402144 sendto(5, "\27\3\3\0\32\264\246h|3\255\37S\301\255\332\320tz\251\255\316\355\213\254\37I\312):z", 31, MSG_NOSIGNAL, NULL, 0) = 31
+1402144 recvfrom(5, 0x55f325da4383, 65653, 0, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+1402144 poll([{fd=4, events=POLLIN}, {fd=5, events=POLLIN}, {fd=3, events=POLLIN}], 3, 1000) = 1 ([{fd=5, revents=POLLIN}])
+1402144 recvfrom(5, "\27\3\3\0\272\371pA\231\304\2323\354\336?fm\231y\376mCKh\234\23XC\\c\37\\"..., 65653, 0, NULL, NULL) = 799
+1402144 recvfrom(5, 0x55f325da4383, 65653, 0, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+1402144 poll([{fd=4, events=POLLIN}, {fd=5, events=POLLIN}, {fd=3, events=POLLIN}], 3, 0) = 0 (Timeout)
+1402144 recvfrom(5, 0x55f325da4383, 65653, 0, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+1402144 poll([{fd=4, events=POLLIN}, {fd=5, events=POLLIN}, {fd=3, events=POLLIN}], 3, 1000) = 1 ([{fd=5, revents=POLLIN}])
+1402144 recvfrom(5, "\27\3\3\0\32\17\6A\304g\317\3\2mO\277\261\332\276\35\333\245\261/Q\316\274\320\314\0172", 65653, 0, NULL, NULL) = 31
+1402144 sendto(5, "\27\3\3\0+|>8E\225\266\213e\"\33h\300\335\26\237\351\n\221C\362!F\342\3374\37\377"..., 48, MSG_NOSIGNAL, NULL, 0) = 48
+1402144 recvfrom(5, 0x55f325da4383, 65653, 0, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+1402144 sendto(5, "\27\3\3\0\23\264<\257\342\222\6\177\211\236\207\226\203\376\302\34\344\373C\242", 24, MSG_NOSIGNAL, NULL, 0) = 24
+1402144 recvfrom(5, 0x55f325da4383, 65653, 0, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+1402144 +++ exited with 0 +++
