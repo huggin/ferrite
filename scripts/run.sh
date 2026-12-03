@@ -15,7 +15,14 @@ NETARGS=""
 if [ -n "${NET:-}" ]; then
   NETARGS="-netdev ${NETDEV:-user,id=n0} -device virtio-net-pci,netdev=n0,disable-legacy=on"
 fi
-exec timeout -s KILL $TIMEOUT qemu-system-x86_64 -machine q35 -enable-kvm -cpu host,+invtsc -smp 1 -m ${MEM:-1G} \
+# NIC=1: pass the spare I225-V through (bind it first with scripts/vfio-nic.sh).
+# VFIO pins all guest memory, so QEMU runs as root with no memlock limit.
+WRAP=""
+if [ -n "${NIC:-}" ]; then
+  NETARGS="$NETARGS -device vfio-pci,host=0000:04:00.0"
+  WRAP="sudo prlimit --memlock=unlimited:unlimited"
+fi
+exec $WRAP timeout -s KILL $TIMEOUT qemu-system-x86_64 -machine q35 -enable-kvm -cpu host,+invtsc -smp 1 -m ${MEM:-1G} \
   -display none -monitor none -serial stdio -no-reboot \
   -device isa-debug-exit,iobase=0xf4,iosize=4 $NETARGS \
   -kernel "$KERNEL" -initrd "$RD" -append "$APPEND"

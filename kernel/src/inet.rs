@@ -658,10 +658,12 @@ impl Sock {
             }) { st.listen.push(nh); }
         }
         let c = Sock::new(self.v6, SOCK_STREAM);
+        // lock order is socket state, then NET: read the listener's option first
+        let nd = self.st.lock().nodelay;
         {
             let mut cs = c.st.lock();
             cs.h = Some(h);
-            let (l, nd) = with(|n| { c.register(n, h); let s = n.set.get_mut::<tcp::Socket>(h); s.set_nagle_enabled(!self.st.lock().nodelay); (s.local_endpoint(), self.st.lock().nodelay) })?;
+            let l = with(|n| { c.register(n, h); let s = n.set.get_mut::<tcp::Socket>(h); s.set_nagle_enabled(!nd); s.local_endpoint() })?;
             cs.nodelay = nd;
             cs.local = l.map(|e| IpListenEndpoint { addr: Some(e.addr), port: e.port });
         }
