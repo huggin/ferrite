@@ -341,6 +341,25 @@ fn with<R>(f: impl FnOnce(&mut Net) -> R) -> KResult<R> {
 /// Poll right away, so a send or connect goes out without waiting for an interrupt.
 fn flush() { poll(); }
 
+/// TCP autocorking (Linux tcp_should_autocork): after a write, hold the
+/// data back while the NIC still has frames of ours in flight and less than
+/// a full TSO segment is waiting. The TX completion interrupt polls the
+/// stack, and by then more writes have joined the queue, so the host gets
+/// one 64 KiB segment where it got four 16 KiB ones.
+fn cork(h: SocketHandle) -> bool {
+    with(|n| {
+        let Some(d) = n.dev.0 else { return false };
+        let Some(seg) = d.tso_frame() else { return false };
+        let s = n.set.get::<tcp::Socket>(h);
+        let Some(r) = s.remote_endpoint() else { return false };
+        let local = match r.addr { IpAddress::Ipv4(a) => a.is_loopback(), #[allow(unreachable_patterns)] _ => false } || n.iface.has_ip_addr(r.addr);
+        // only a socket with its own data in flight waits (a request on an
+        // idle connection goes out at once)
+        let in_flight = s.send_queue() > s.unsent_queue();
+        !local && in_flight && s.unsent_queue() + 1500 < seg && d.tx_busy()
+    }).unwrap_or(false)
+}
+
 impl Sock {
     fn new(v6: bool, ty: u32) -> Arc<Sock> {
         let wq = Arc::new(WaitQueue::new());
@@ -764,7 +783,7 @@ impl Sock {
                 done += sent;
                 want -= sent;
             }
-            { let _s = crate::prof::span(crate::prof::P::SendFlush); flush(); }
+            if !cork(h) { let _s = crate::prof::span(crate::prof::P::SendFlush); flush(); }
         }
         Ok(done)
     }

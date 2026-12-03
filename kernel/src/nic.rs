@@ -20,6 +20,9 @@ pub trait Nic: Sync + Send {
     /// Hand frames queued by `send` to the card (doorbell); the stack calls
     /// it after each poll pass.
     fn flush(&self) {}
+    /// Frames handed to the device are still in flight, and their
+    /// completion will raise an interrupt (so a later poll is certain).
+    fn tx_busy(&self) -> bool { false }
     /// IPv4 header checksums are written by the card and checked on receive.
     fn ipv4_csum(&self) -> bool { false }
     /// `tso_frame` also applies to TCP over IPv6.

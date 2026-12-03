@@ -194,6 +194,11 @@ impl crate::nic::Nic for NetDev {
     fn send(&self, len: usize, gso: Option<u16>, f: &mut dyn FnMut(&mut [u8])) -> bool { NetDev::send(self, len, gso, f).is_some() }
     fn can_send(&self) -> bool { let g = self.inner.lock(); g.tx.num_free > 0 || g.tx.has_used() }
     fn has_rx(&self) -> bool { self.inner.lock().rx.has_used() }
+    fn tx_busy(&self) -> bool {
+        let mut g = self.inner.lock();
+        while g.tx.pop().is_some() {}
+        g.tx.num_free < g.tx.size()
+    }
     fn flush(&self) {
         let mut g = self.inner.lock();
         if g.tx_unkicked > 0 { g.tx.kick(); g.tx_unkicked = 0; }
