@@ -153,8 +153,9 @@ impl Mm {
     }
 
     pub fn munmap(&self, addr: u64, len: u64) -> KResult<()> {
-        if addr & 4095 != 0 || len == 0 { return Err(EINVAL) }
-        let len = (len + 4095) & !4095;
+        if addr & 4095 != 0 || len == 0 || addr >= USER_END { return Err(EINVAL) }
+        let len = len.checked_add(4095).ok_or(EINVAL)? & !4095;
+        if len > USER_END - addr { return Err(EINVAL) }
         let mut inner = self.inner.lock();
         self.unmap_locked(&mut inner, addr, len);
         Ok(())
@@ -181,8 +182,11 @@ impl Mm {
     }
 
     pub fn mprotect(&self, start: u64, len: u64, prot: u32) -> KResult<()> {
-        if start & 4095 != 0 { return Err(EINVAL) }
-        let end = start + ((len + 4095) & !4095);
+        if start & 4095 != 0 || start >= USER_END { return Err(EINVAL) }
+        if len == 0 { return Ok(()) }
+        let len = len.checked_add(4095).ok_or(ENOMEM)? & !4095;
+        if len > USER_END - start { return Err(ENOMEM) }
+        let end = start + len;
         let mut inner = self.inner.lock();
         // must be fully mapped
         let mut a = start;

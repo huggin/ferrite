@@ -196,9 +196,10 @@ pub fn exit_thread(status: i32) -> ! {
     drop(old_files);
     if last { exit_process(&proc, status); }
     // switch to kernel page tables before dropping our mm
-    unsafe { crate::arch::cpu::write_cr3(crate::mm::paging::kernel_pml4()) };
     let kmm = KERNEL_MM.get().clone();
-    drop(cur.set_mm(kmm));
+    let old_mm = cur.set_mm(kmm);
+    unsafe { crate::arch::cpu::write_cr3(crate::mm::paging::kernel_pml4()) };
+    drop(old_mm);
     cur.set_state(State::Dead);
     drop(proc);
     drop(cur);

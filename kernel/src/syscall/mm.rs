@@ -30,7 +30,11 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -
 }
 
 pub fn sys_munmap(addr: u64, len: u64) -> R { current().mm_ref().munmap(addr, len)?; Ok(0) }
-pub fn sys_mprotect(addr: u64, len: u64, prot: u32) -> R { current().mm_ref().mprotect(addr, len, prot & 7)?; Ok(0) }
+pub fn sys_mprotect(addr: u64, len: u64, prot: u32) -> R {
+    if prot & !7 != 0 { return Err(EINVAL) }
+    current().mm_ref().mprotect(addr, len, prot)?;
+    Ok(0)
+}
 pub fn sys_brk(addr: u64) -> R { Ok(current().mm_ref().brk(addr) as i64) }
 
 pub fn sys_madvise(addr: u64, len: u64, advice: u32) -> R {

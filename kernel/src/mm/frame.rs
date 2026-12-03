@@ -197,7 +197,10 @@ pub fn get(pfn: usize) { meta(pfn).refcount.fetch_add(1, Ordering::Relaxed); }
 /// Drop one reference to a single page; frees it at zero.
 #[inline]
 pub fn put(pfn: usize) {
-    if meta(pfn).refcount.fetch_sub(1, Ordering::AcqRel) == 1 { free_pages(pfn, 0) }
+    debug_assert!(pfn < npages(), "frame::put oob pfn={:#x}", pfn);
+    let prev = meta(pfn).refcount.fetch_sub(1, Ordering::AcqRel);
+    debug_assert!(prev > 0, "frame::put double free pfn={:#x}", pfn);
+    if prev == 1 { free_pages(pfn, 0) }
 }
 #[inline]
 pub fn refcount(pfn: usize) -> u32 { meta(pfn).refcount.load(Ordering::Acquire) }

@@ -189,8 +189,8 @@ fn exec_depth(f: &mut TrapFrame, path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<
     // other threads die
     let others: Vec<Arc<Task>> = cur.proc.inner.lock().threads.iter().filter(|t| !Arc::ptr_eq(t, &cur)).cloned().collect();
     for t in others { t.sig.lock().pending |= signal::bit(signal::SIGKILL); t.kick_signals(); sched::wake(&t); }
-    mm.activate();
     let old = cur.set_mm(mm);
+    cur.mm_ref().activate();
     drop(old);
     process::release_vfork(&cur);
     // unshare and close-on-exec the fd table
