@@ -1,5 +1,13 @@
 # ferrite I225-V driver: design
 
+**Status (2026-12-03):** built as `kernel/src/igc.rs`. An independent review ([critique.md](critique.md)) found one blocker and seven should-fix items. All are fixed, and the changes override the text below:
+- `recv` skips bad frames, so the stack never sees a reported frame that isn't there.
+- TSO is used whenever smoltcp asks for it (payload > MSS), not by frame size.
+- While the link is down, `send` discards frames and `can_send` stays true. Link changes are handled in the poller, not in the interrupt.
+- IPv4 fragments are dropped. Frames flagged L4E are re-checked in software, not dropped outright.
+- The self-test runs MAC loopback at 2.5 Gb/s (Intel's DPDK recipe). It checks the card's L4I/UDPCS bits, the L4E drop path, TSO with a small MSS and MSI-X interrupts (ping-pong at several throttle values), and prints counters on failure.
+- RX WTHRESH stays 4. Changing it to 1 was measured: no latency gain in ping-pong, and 64-byte throughput fell by 30%. EITR defaults to 8 µs (`igc.itr=`).
+
 Scope: the minimum for internet traffic on this machine's I225-V (8086:15f3 rev 03), built for speed. Facts and sources are in [research.md](research.md); section letters below (A.3, C.5 …) point there.
 
 ## Constraints
