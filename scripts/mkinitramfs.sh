@@ -35,7 +35,7 @@ for b in $BINS; do
          cp /usr/share/terminfo/x/xterm-256color "$ROOT"/usr/share/terminfo/x/ ;;
     curl) # Linux guests need the virtio-net module (Arch builds it as =m); net-up loads it
           KV=$(file -b /boot/vmlinuz-linux | sed -n 's/.*version \([^ ]*\).*/\1/p'); mkdir -p "$ROOT"/lib/modules/net
-          for m in net/core/failover drivers/net/net_failover drivers/net/virtio_net; do
+          for m in net/core/failover drivers/net/net_failover drivers/net/virtio_net drivers/pps/pps_core drivers/ptp/ptp drivers/net/ethernet/intel/igc/igc; do
             zstd -qdc /lib/modules/$KV/kernel/$m.ko.zst > "$ROOT"/lib/modules/net/$(basename $m).ko; done
           cp user/net-up.sh "$ROOT"/bin/net-up; chmod +x "$ROOT"/bin/net-up
           mkdir -p "$ROOT"/etc/ssl/certs; cp -L /etc/ssl/certs/ca-certificates.crt "$ROOT"/etc/ssl/certs/
