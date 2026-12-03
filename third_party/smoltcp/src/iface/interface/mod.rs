@@ -155,6 +155,13 @@ pub struct InterfaceInner {
     routes: Routes,
     #[cfg(feature = "multicast")]
     multicast: multicast::State,
+    /// ferrite: TCP segments to our own addresses, delivered without being
+    /// built into frames. The payload slices point into the sending
+    /// socket's transmit buffer, which keeps that data until it is ACKed;
+    /// `Interface::poll` empties this queue before it returns, so no slice
+    /// outlives the poll in which it was made.
+    #[cfg(all(feature = "socket-tcp", feature = "alloc"))]
+    local_q: alloc::collections::VecDeque<(IpRepr, TcpRepr<'static>)>,
 }
 
 /// Configuration structure used for creating a network interface.
@@ -270,6 +277,8 @@ impl Interface {
             },
             fragmenter: Fragmenter::new(),
             inner: InterfaceInner {
+                #[cfg(all(feature = "socket-tcp", feature = "alloc"))]
+                local_q: alloc::collections::VecDeque::new(),
                 now,
                 caps,
                 hardware_addr: config.hardware_addr,
@@ -489,24 +498,64 @@ impl Interface {
 
         self.poll_maintenance(timestamp);
 
-        // Process ingress while there's packets available.
         loop {
-            match self.socket_ingress(device, sockets) {
-                PollIngressSingleResult::None => break,
-                PollIngressSingleResult::PacketProcessed => {}
-                PollIngressSingleResult::SocketStateChanged => res = PollResult::SocketStateChanged,
+            // Process ingress while there's packets available.
+            loop {
+                match self.socket_ingress(device, sockets) {
+                    PollIngressSingleResult::None => break,
+                    PollIngressSingleResult::PacketProcessed => {}
+                    PollIngressSingleResult::SocketStateChanged => res = PollResult::SocketStateChanged,
+                }
             }
-        }
 
-        // Process egress.
-        loop {
-            match self.poll_egress(timestamp, device, sockets) {
-                PollResult::None => break,
-                PollResult::SocketStateChanged => res = PollResult::SocketStateChanged,
+            // Process egress.
+            loop {
+                match self.poll_egress(timestamp, device, sockets) {
+                    PollResult::None => break,
+                    PollResult::SocketStateChanged => res = PollResult::SocketStateChanged,
+                }
             }
+
+            // ferrite: deliver segments sent to ourselves; their answers may
+            // let sockets send more, so egress runs again
+            #[cfg(all(feature = "socket-tcp", feature = "alloc"))]
+            if self.poll_local(sockets) {
+                res = PollResult::SocketStateChanged;
+                continue;
+            }
+            break;
         }
 
         res
+    }
+
+    /// ferrite: process the TCP segments in `local_q` (see there) directly
+    /// from their representations: no headers built or parsed, and the
+    /// payload copied once, from the sender's buffer into the receiver's.
+    #[cfg(all(feature = "socket-tcp", feature = "alloc"))]
+    fn poll_local(&mut self, sockets: &mut SocketSet<'_>) -> bool {
+        use crate::socket::AnySocket;
+        let mut any = false;
+        while let Some((ip, tcp)) = self.inner.local_q.pop_front() {
+            any = true;
+            let mut reply = None;
+            let mut handled = false;
+            for item in sockets.items_mut() {
+                let Some(s) = crate::socket::tcp::Socket::downcast_mut(&mut item.socket) else { continue };
+                if s.accepts(&mut self.inner, &ip, &tcp) {
+                    item.meta.idle_until = None;
+                    reply = s.process(&mut self.inner, &ip, &tcp);
+                    handled = true;
+                    break;
+                }
+            }
+            if !handled && tcp.control != TcpControl::Rst {
+                reply = Some(crate::socket::tcp::Socket::rst_reply(&ip, &tcp));
+            }
+            // an answer to a local segment is local too
+            if let Some(r) = reply { self.inner.local_q.push_back(r); }
+        }
+        any
     }
 
     /// Transmit packets queued in the sockets.
@@ -1249,6 +1298,20 @@ impl InterfaceInner {
     ) -> Result<(), DispatchError> {
         let mut ip_repr = packet.ip_repr();
         assert!(!ip_repr.dst_addr().is_unspecified());
+
+        // ferrite: TCP to ourselves skips the frame (see `local_q`)
+        #[cfg(all(feature = "socket-tcp", feature = "alloc", feature = "proto-ipv4"))]
+        if let (IpPayload::Tcp(tcp), IpAddress::Ipv4(a)) = (packet.payload(), ip_repr.dst_addr()) {
+            if a.is_loopback() || self.has_ip_addr(ip_repr.dst_addr()) {
+                // SAFETY: the payload lives in the sending socket's transmit
+                // buffer until ACKed, and local_q is emptied before
+                // Interface::poll returns, while the socket set is borrowed.
+                #[allow(unsafe_code)]
+                let tcp: TcpRepr<'static> = unsafe { core::mem::transmute(*tcp) };
+                self.local_q.push_back((ip_repr, tcp));
+                return Ok(());
+            }
+        }
 
         // Dispatch IEEE802.15.4:
 
