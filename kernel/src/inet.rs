@@ -42,7 +42,7 @@ const LISTEN_BUF: usize = 64 * 1024;
 
 struct Virt(&'static NetDev);
 struct Rx(&'static NetDev);
-struct Tx(&'static NetDev);
+struct Tx(&'static NetDev, Option<u16>);
 impl RxToken for Rx {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
         let mut f = Some(f);
@@ -54,26 +54,36 @@ impl RxToken for Rx {
 impl TxToken for Tx {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
         let mut f = Some(f);
-        match self.0.send(len, |b| (f.take().unwrap())(b)) {
+        match self.0.send(len, self.1, |b| (f.take().unwrap())(b)) {
             Some(r) => r,
             // ring full after all: build into scratch and drop the frame
             None => { let mut s = vec![0u8; len]; (f.take().unwrap())(&mut s) }
         }
+    }
+    fn set_meta(&mut self, meta: smoltcp::phy::PacketMeta) {
+        self.1 = meta.segmentation_offload_size.map(|n| n.get());
     }
 }
 impl Device for Virt {
     type RxToken<'a> = Rx;
     type TxToken<'a> = Tx;
     fn receive(&mut self, _t: Instant) -> Option<(Rx, Tx)> {
-        if self.0.has_rx() { Some((Rx(self.0), Tx(self.0))) } else { None }
+        if self.0.has_rx() { Some((Rx(self.0), Tx(self.0, None))) } else { None }
     }
     fn transmit(&mut self, _t: Instant) -> Option<Tx> {
-        if self.0.can_send() { Some(Tx(self.0)) } else { None }
+        if self.0.can_send() { Some(Tx(self.0, None)) } else { None }
     }
     fn capabilities(&self) -> DeviceCapabilities {
         let mut c = DeviceCapabilities::default();
         c.medium = Medium::Ethernet;
         c.max_transmission_unit = 1514;
+        if self.0.csum {
+            // the driver leaves TCP/UDP checksums partial for the host, and
+            // the host has verified (or generated) what it delivers
+            c.checksum.tcp = smoltcp::phy::Checksum::None;
+            c.checksum.udp = smoltcp::phy::Checksum::None;
+        }
+        if self.0.tso { c.segmentation.tcpv4 = core::num::NonZeroUsize::new(virtio_net::TSO_FRAME); }
         c
     }
 }
@@ -88,6 +98,10 @@ struct Net {
     orphans: Vec<SocketHandle>,
     next_port: u16,
     deadline: u64,
+    /// Closed TCP sockets kept with their buffers: a new connection reuses
+    /// one instead of allocating and zeroing 512 KiB.
+    tcp_pool: Vec<tcp::Socket<'static>>,
+    lis_pool: Vec<tcp::Socket<'static>>,
 }
 static NET: SpinLock<Option<Net>> = SpinLock::new(None);
 static PENDING: AtomicBool = AtomicBool::new(false);
@@ -129,11 +143,12 @@ fn poll_locked(n: &mut Net, wake: &mut Vec<Arc<Sock>>) {
     }
     if n.dev.0.has_rx() { PENDING.store(true, Ordering::Release); }
     // reap closed orphans
-    let set = &mut n.set;
-    n.orphans.retain(|&h| {
-        let st = set.get::<tcp::Socket>(h).state();
-        if st == tcp::State::Closed || st == tcp::State::TimeWait { set.remove(h); false } else { true }
-    });
+    let mut i = 0;
+    while i < n.orphans.len() {
+        let h = n.orphans[i];
+        let st = n.set.get::<tcp::Socket>(h).state();
+        if st == tcp::State::Closed || st == tcp::State::TimeWait { n.orphans.swap_remove(i); retire(n, h); } else { i += 1; }
+    }
     if changed {
         n.owners.retain(|_, w| match w.upgrade() { Some(s) => { wake.push(s); true } None => false });
         wake.dedup_by(|a, b| Arc::ptr_eq(a, b));
@@ -160,7 +175,7 @@ pub fn init(cmdline: &str) {
     iface.update_ip_addrs(|a| { let _ = a.push(IpCidr::new(IpAddress::Ipv4(addr), prefix)); });
     if let Some(g) = gw { let _ = iface.routes_mut().add_default_ipv4_route(g); }
     crate::println!("inet: {}/{} gw {:?}", addr, prefix, gw);
-    *NET.lock() = Some(Net { iface, dev: virt, set: SocketSet::new(Vec::new()), owners: BTreeMap::new(), orphans: Vec::new(), next_port: 49152 + (rand64() % 8192) as u16, deadline: u64::MAX });
+    *NET.lock() = Some(Net { iface, dev: virt, set: SocketSet::new(Vec::new()), owners: BTreeMap::new(), orphans: Vec::new(), next_port: 49152 + (rand64() % 8192) as u16, deadline: u64::MAX, tcp_pool: Vec::new(), lis_pool: Vec::new() });
 }
 
 fn parse_ip(cmdline: &str) -> Option<(Ipv4Address, u8, Option<Ipv4Address>)> {
@@ -181,6 +196,44 @@ fn parse_ip(cmdline: &str) -> Option<(Ipv4Address, u8, Option<Ipv4Address>)> {
     let gw = f.get(2).and_then(|g| p4(g));
     let pre = f.get(3).and_then(|m| p4(m)).map(|m| u32::from_be_bytes(m.octets()).count_ones() as u8).unwrap_or(24);
     Some((a, pre, gw))
+}
+
+const POOL_MAX: usize = 64;
+
+/// A TCP socket with `rb`/`sb` byte buffers, from the pool when sizes match.
+/// TCP timestamp clock (RFC 7323): microseconds since boot, as Linux's
+/// tcp_clock_us-based TSval. Timestamps let a peer holding the previous
+/// connection on a reused 4-tuple in TIME_WAIT accept a new SYN (PAWS);
+/// without them, reconnecting from a recently used port stalled for 1 s.
+fn tsval() -> u32 { (crate::time::now() / 1000) as u32 }
+
+fn tcp_new(n: &mut Net, rb: usize, sb: usize) -> tcp::Socket<'static> {
+    let mut s = tcp_alloc(n, rb, sb);
+    s.set_tsval_generator(Some(tsval));
+    s
+}
+
+fn tcp_alloc(n: &mut Net, rb: usize, sb: usize) -> tcp::Socket<'static> {
+    let pool = if rb == TCP_BUF && sb == TCP_BUF { Some(&mut n.tcp_pool) } else if rb == LISTEN_BUF && sb == LISTEN_BUF { Some(&mut n.lis_pool) } else { None };
+    if let Some(mut s) = pool.and_then(|p| p.pop()) {
+        s.set_nagle_enabled(true);
+        s.set_keep_alive(None);
+        s.set_timeout(None);
+        s.set_ack_delay(Some(Duration::from_millis(10)));
+        return s;
+    }
+    tcp::Socket::new(tcp::SocketBuffer::new(vec![0; rb]), tcp::SocketBuffer::new(vec![0; sb]))
+}
+
+/// Take a socket out of the set; TCP sockets go back to the pool.
+fn retire(n: &mut Net, h: SocketHandle) {
+    n.owners.remove(&h);
+    if let smoltcp::socket::Socket::Tcp(mut t) = n.set.remove(h) {
+        t.abort(); // Closed; connect/listen reset the rest on reuse
+        let (r, w) = (t.recv_capacity(), t.send_capacity());
+        let pool = if r == TCP_BUF && w == TCP_BUF { &mut n.tcp_pool } else if r == LISTEN_BUF && w == LISTEN_BUF { &mut n.lis_pool } else { return };
+        if pool.len() < POOL_MAX { pool.push(t); }
+    }
 }
 
 fn rand64() -> u64 { let mut b = [0u8; 8]; crate::random::fill(&mut b); u64::from_ne_bytes(b) }
@@ -337,13 +390,13 @@ impl Drop for Sock {
         let st = self.st.get_mut();
         let mut g = NET.lock();
         let Some(n) = g.as_mut() else { return };
-        for h in st.listen.drain(..) { n.set.remove(h); n.owners.remove(&h); }
+        for h in st.listen.drain(..) { retire(n, h); }
         if let Some(h) = st.h.take() {
             n.owners.remove(&h);
             if self.ty == SOCK_STREAM {
                 let s = n.set.get_mut::<tcp::Socket>(h);
                 s.close();
-                if s.state() == tcp::State::Closed { n.set.remove(h); } else { n.orphans.push(h); }
+                if s.state() == tcp::State::Closed { retire(n, h); } else { n.orphans.push(h); }
             } else { n.set.remove(h); }
         }
         drop(g);
@@ -467,7 +520,7 @@ impl Sock {
             let (rb, sb) = (st.rcvbuf.max(4096) as usize, st.sndbuf.max(4096) as usize);
             let (nodelay, ka) = (st.nodelay, st.keepalive.then_some(st.keepidle));
             let h = with(|n| -> KResult<SocketHandle> {
-                let mut s = tcp::Socket::new(tcp::SocketBuffer::new(vec![0; rb]), tcp::SocketBuffer::new(vec![0; sb]));
+                let mut s = tcp_new(n, rb, sb);
                 s.set_nagle_enabled(!nodelay);
                 s.set_keep_alive(ka.map(|k| Duration::from_secs(k as u64)));
                 s.connect(n.iface.context(), IpEndpoint::new(IpAddress::Ipv4(a), port), local_port).map_err(|e| match e {
@@ -515,7 +568,7 @@ impl Sock {
         let ep = st.local.unwrap();
         while st.listen.len() < want {
             let h = with(|n| -> KResult<SocketHandle> {
-                let mut s = tcp::Socket::new(tcp::SocketBuffer::new(vec![0; LISTEN_BUF]), tcp::SocketBuffer::new(vec![0; LISTEN_BUF]));
+                let mut s = tcp_new(n, LISTEN_BUF, LISTEN_BUF);
                 s.listen(ep).map_err(|_| EADDRINUSE)?;
                 let h = n.set.add(s);
                 self.register(n, h);
@@ -541,7 +594,7 @@ impl Sock {
             let mut st = self.st.lock();
             let ep = st.local.unwrap();
             if let Ok(Ok(nh)) = with(|n| -> KResult<SocketHandle> {
-                let mut s = tcp::Socket::new(tcp::SocketBuffer::new(vec![0; LISTEN_BUF]), tcp::SocketBuffer::new(vec![0; LISTEN_BUF]));
+                let mut s = tcp_new(n, LISTEN_BUF, LISTEN_BUF);
                 s.listen(ep).map_err(|_| EADDRINUSE)?;
                 let h = n.set.add(s);
                 self.register(n, h);
@@ -592,7 +645,6 @@ impl Sock {
         };
         let deadline = { let t = self.st.lock().sndtimeo; (t > 0).then(|| crate::time::now() + t) };
         let mut done = 0;
-        let mut chunk = [0u8; 4096];
         while done < len {
             let r = wait_until(&[&self.wq], deadline, || {
                 let r = with(|n| {
@@ -612,14 +664,17 @@ impl Sock {
                 Ok(Err(EPIPE)) | Ok(Err(ECONNRESET)) if done == 0 => return self.epipe(flags),
                 Ok(Err(e)) | Err(e) => if done > 0 { break } else { return Err(if e == ETIMEDOUT { EAGAIN } else { e }) },
             };
+            // copy from user straight into the socket's ring (up to two runs at the wrap)
             let mut want = room.min(len - done);
             while want > 0 {
-                let n = want.min(chunk.len());
-                src.get(done, &mut chunk[..n])?;
-                let sent = with(|nn| nn.set.get_mut::<tcp::Socket>(h).send_slice(&chunk[..n]).unwrap_or(0))?;
+                let r = with(|nn| nn.set.get_mut::<tcp::Socket>(h).send(|buf| {
+                    let k = buf.len().min(want);
+                    match src.get(done, &mut buf[..k]) { Ok(()) => (k, Ok(k)), Err(e) => (0, Err(e)) }
+                }))?;
+                let sent = match r { Ok(Ok(k)) => k, Ok(Err(e)) => if done > 0 { 0 } else { return Err(e) }, Err(_) => 0 };
+                if sent == 0 { break }
                 done += sent;
                 want -= sent;
-                if sent < n { break }
             }
             flush();
         }
@@ -684,13 +739,20 @@ impl Sock {
             if avail == 0 { break } // EOF
             let mut want = avail.min(len - done);
             while want > 0 {
-                let n = want.min(chunk.len());
-                let got = with(|nn| {
-                    let s = nn.set.get_mut::<tcp::Socket>(h);
-                    if peek { s.peek_slice(&mut chunk[..n]).unwrap_or(0) } else { s.recv_slice(&mut chunk[..n]).unwrap_or(0) }
-                })?;
+                let got = if peek {
+                    let n = want.min(chunk.len());
+                    let g = with(|nn| nn.set.get_mut::<tcp::Socket>(h).peek_slice(&mut chunk[..n]).unwrap_or(0))?;
+                    dst.put(done, &chunk[..g])?;
+                    g
+                } else {
+                    // copy from the socket's ring straight to user memory
+                    let r = with(|nn| nn.set.get_mut::<tcp::Socket>(h).recv(|buf| {
+                        let k = buf.len().min(want);
+                        match dst.put(done, &buf[..k]) { Ok(()) => (k, Ok(k)), Err(e) => (0, Err(e)) }
+                    }))?;
+                    match r { Ok(Ok(k)) => k, Ok(Err(e)) => if done > 0 { 0 } else { return Err(e) }, Err(_) => 0 }
+                };
                 if got == 0 { break }
-                dst.put(done, &chunk[..got])?;
                 done += got;
                 want -= got;
                 if peek { break }
