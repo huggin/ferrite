@@ -32,10 +32,10 @@ impl WaitQueue {
 /// (returns ERESTARTSYS) and, if `deadline` is set, by the clock (ETIMEDOUT).
 pub fn wait_until<R>(wqs: &[&WaitQueue], deadline: Option<u64>, mut cond: impl FnMut() -> Option<R>) -> KResult<R> {
     let cur = current_arc();
-    let timed_out = Arc::new(core::sync::atomic::AtomicBool::new(false));
+    let timed_out = deadline.map(|_| Arc::new(core::sync::atomic::AtomicBool::new(false)));
     let timer = deadline.map(|d| {
         let t = cur.clone();
-        let flag = timed_out.clone();
+        let flag = timed_out.clone().unwrap();
         crate::time::add_timer(d, alloc::boxed::Box::new(move || { flag.store(true, core::sync::atomic::Ordering::Release); sched::wake(&t); }))
     });
     let r = loop {
@@ -43,7 +43,7 @@ pub fn wait_until<R>(wqs: &[&WaitQueue], deadline: Option<u64>, mut cond: impl F
         for w in wqs { w.add(&cur); }
         if let Some(r) = cond() { break Ok(r) }
         if cur.signal_pending() { break Err(ERESTARTSYS) }
-        if timed_out.load(core::sync::atomic::Ordering::Acquire) { break Err(ETIMEDOUT) }
+        if timed_out.as_ref().map(|f| f.load(core::sync::atomic::Ordering::Acquire)).unwrap_or(false) { break Err(ETIMEDOUT) }
         sched::schedule();
     };
     cur.set_state(State::Running);

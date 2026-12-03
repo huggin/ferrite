@@ -19,7 +19,32 @@ static mut KERNEL_PML4: u64 = 0;
 #[inline(always)]
 pub fn table(pa: u64) -> &'static mut [u64; 512] { unsafe { &mut *(p2v(pa) as *mut [u64; 512]) } }
 
-unsafe extern "C" { static boot_pml4: [u64; 512]; }
+unsafe extern "C" { static boot_pml4: [u64; 512]; static mut boot_pd: [u64; 2048]; }
+
+// ---- PCIDs: one per address space, so context switches keep the TLB ----
+static PCIDS: crate::sync::SpinLock<[u64; 64]> = crate::sync::SpinLock::new([0; 64]);
+pub const CR3_NOFLUSH: u64 = 1 << 63;
+
+/// Allocate a PCID (1..4095). Its old TLB entries, if any, are flushed.
+pub fn alloc_pcid() -> u16 {
+    let mut b = PCIDS.lock();
+    for w in 0..64 {
+        if b[w] != u64::MAX {
+            let bit = (!b[w]).trailing_zeros() as usize;
+            let id = w * 64 + bit;
+            if id == 0 { b[0] |= 1; continue }
+            b[w] |= 1 << bit;
+            invpcid_single(id as u16);
+            return id as u16;
+        }
+    }
+    0 // exhausted: share PCID 0 (always flushed on switch)
+}
+pub fn free_pcid(id: u16) { if id != 0 { PCIDS.lock()[id as usize / 64] &= !(1 << (id % 64)); } }
+pub fn invpcid_single(id: u16) {
+    let desc: [u64; 2] = [id as u64, 0];
+    unsafe { core::arch::asm!("invpcid {}, [{}]", in(reg) 1u64, in(reg) &desc, options(nostack)) };
+}
 
 /// Build the final kernel address space: direct map of all RAM with 1 GiB
 /// pages (global, NX), kernel image window kept from boot.
@@ -41,8 +66,13 @@ pub fn init(max_phys: u64) {
         t[i] = p | P | W;
     }
     unsafe {
+        // kernel image window: global pages
+        let pd = &mut *core::ptr::addr_of_mut!(boot_pd);
+        for e in pd[..1024].iter_mut() { *e |= G; }
         KERNEL_PML4 = pml4;
         cpu::write_cr3(pml4);
+        PCIDS.lock()[0] |= 1;
+        cpu::write_cr4(cpu::read_cr4() | (1 << 17)); // PCIDE
     }
 }
 
@@ -59,9 +89,30 @@ pub fn new_user_pml4() -> Option<u64> {
 }
 
 /// Walk to the leaf PTE for `va`, creating intermediate tables if asked.
+/// The PTE for `va`. A user 2 MiB mapping on the way is split into 4 KiB
+/// PTEs first (same translation, so no TLB flush is needed).
 pub fn walk(pml4: u64, va: u64, create: bool) -> Option<&'static mut u64> {
+    let pde = pde(pml4, va, create)?;
+    let e = *pde;
+    let t = if e & P == 0 {
+        if !create { return None }
+        let n = frame::alloc_zeroed()? as u64 * 4096;
+        *pde = n | P | W | U;
+        table(n)
+    } else if e & PS != 0 {
+        if va >= crate::mm::USER_END { return None }
+        split_huge(pde)?;
+        table(*pde & ADDR_MASK)
+    } else {
+        table(e & ADDR_MASK)
+    };
+    Some(&mut t[((va >> 12) & 511) as usize])
+}
+
+/// The page-directory entry (2 MiB level) covering `va`.
+pub fn pde(pml4: u64, va: u64, create: bool) -> Option<&'static mut u64> {
     let mut t = table(pml4);
-    for level in (1..4).rev() {
+    for level in [3u32, 2] {
         let idx = ((va >> (12 + 9 * level)) & 511) as usize;
         let e = t[idx];
         if e & P == 0 {
@@ -74,7 +125,21 @@ pub fn walk(pml4: u64, va: u64, create: bool) -> Option<&'static mut u64> {
             t = table(e & ADDR_MASK);
         }
     }
-    Some(&mut t[((va >> 12) & 511) as usize])
+    Some(&mut t[((va >> 21) & 511) as usize])
+}
+
+pub const HUGE_ADDR_MASK: u64 = 0x000f_ffff_ffe0_0000;
+
+/// Turn a huge PDE into a page table of 512 PTEs with the same flags.
+pub fn split_huge(pde: &mut u64) -> Option<()> {
+    let e = *pde;
+    let pt = frame::alloc_page()? as u64 * 4096;
+    let t = table(pt);
+    let base = e & HUGE_ADDR_MASK;
+    let flags = e & !(HUGE_ADDR_MASK | PS | (1 << 12));
+    for (i, x) in t.iter_mut().enumerate() { *x = (base + ((i as u64) << 12)) | flags; }
+    *pde = pt | P | W | U;
+    Some(())
 }
 
 /// Kernel mapping helper for MMIO (4 KiB pages in the ioremap window).

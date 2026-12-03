@@ -10,7 +10,7 @@ use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use crate::arch::{cpu, gdt};
 use crate::arch::trap::TrapFrame;
 use crate::fs::{FdTable, Inode};
@@ -78,7 +78,12 @@ pub struct Task {
     pub proc: Arc<process::Process>,
     pub mm: SpinLock<Arc<Mm>>,
     pml4: AtomicU64,
+    mm_ptr: AtomicPtr<Mm>,
     pub files: SpinLock<Arc<SpinLock<FdTable>>>,
+    files_ptr: AtomicPtr<SpinLock<FdTable>>,
+    /// Set whenever a signal may have become deliverable; lets the
+    /// return-to-user path skip the signal lock in the common case.
+    pub sig_hint: AtomicBool,
     pub fs: SpinLock<Arc<SpinLock<FsCtx>>>,
     pub sig: SpinLock<ThreadSig>,
     pub fpu: UnsafeCell<FpuArea>,
@@ -105,11 +110,13 @@ pub fn all_tids() -> Vec<i32> { TASKS.lock().keys().copied().collect() }
 impl Task {
     pub fn new(tid: i32, proc: Arc<process::Process>, mm: Arc<Mm>, files: Arc<SpinLock<FdTable>>, fs: Arc<SpinLock<FsCtx>>) -> Arc<Task> {
         let kstack = frame::alloc_pages(KSTACK_ORDER).expect("kstack");
-        let pml4 = mm.pml4;
+        let pml4 = mm.cr3();
+        let mm_ptr = AtomicPtr::new(Arc::as_ptr(&mm) as *mut Mm);
+        let files_ptr = AtomicPtr::new(Arc::as_ptr(&files) as *mut SpinLock<FdTable>);
         let t = Arc::new(Task {
             tid, kstack, ctx_rsp: UnsafeCell::new(0), state: AtomicU32::new(State::New as u32),
-            proc, mm: SpinLock::new(mm), pml4: AtomicU64::new(pml4),
-            files: SpinLock::new(files), fs: SpinLock::new(fs),
+            proc, mm: SpinLock::new(mm), pml4: AtomicU64::new(pml4), mm_ptr,
+            files: SpinLock::new(files), files_ptr, sig_hint: AtomicBool::new(false), fs: SpinLock::new(fs),
             sig: SpinLock::new(ThreadSig { mask: 0, pending: 0, info: [SigInfo::default(); 64], altstack: (0, 0, 2), saved_mask: None }),
             fpu: UnsafeCell::new(FpuArea::initial()),
             fs_base: AtomicU64::new(0), gs_base: AtomicU64::new(0),
@@ -131,10 +138,23 @@ impl Task {
     #[inline] pub fn mm(&self) -> Arc<Mm> { self.mm.lock().clone() }
     #[inline] pub fn mm_pml4(&self) -> u64 { self.pml4.load(Ordering::Relaxed) }
     pub fn set_mm(&self, mm: Arc<Mm>) -> Arc<Mm> {
-        self.pml4.store(mm.pml4, Ordering::Relaxed);
-        core::mem::replace(&mut *self.mm.lock(), mm)
+        self.pml4.store(mm.cr3(), Ordering::Relaxed);
+        let mut g = self.mm.lock();
+        self.mm_ptr.store(Arc::as_ptr(&mm) as *mut Mm, Ordering::Release);
+        core::mem::replace(&mut *g, mm)
     }
+    /// The running task's own address space, without refcounting. Only the
+    /// task itself replaces its mm (execve/exit), so the borrow is stable
+    /// for as long as the caller does not exec.
+    #[inline] pub fn mm_ref(&self) -> &Mm { unsafe { &*self.mm_ptr.load(Ordering::Acquire) } }
     pub fn files(&self) -> Arc<SpinLock<FdTable>> { self.files.lock().clone() }
+    /// Owner fast path to the fd table (see `mm_ref`).
+    #[inline] pub fn fdt(&self) -> &SpinLock<FdTable> { unsafe { &*self.files_ptr.load(Ordering::Acquire) } }
+    pub fn set_files(&self, f: Arc<SpinLock<FdTable>>) -> Arc<SpinLock<FdTable>> {
+        let mut g = self.files.lock();
+        self.files_ptr.store(Arc::as_ptr(&f) as *mut _, Ordering::Release);
+        core::mem::replace(&mut *g, f)
+    }
     pub fn cwd(&self) -> (Arc<dyn Inode>, Vec<u8>) { let f = self.fs.lock().clone(); let g = f.lock(); (g.cwd.clone(), g.cwd_path.clone()) }
     pub fn umask(&self) -> u32 { self.fs.lock().lock().umask }
     pub fn pid(&self) -> i32 { self.proc.pid }
@@ -153,26 +173,55 @@ impl Task {
         }
     }
 
+    /// FS/GS base only (arch_prctl).
+    pub fn save_bases(&self) {
+        let irq = cpu::irq_save();
+        let (fsb, gsb): (u64, u64);
+        unsafe { core::arch::asm!("rdfsbase {f}", "swapgs", "rdgsbase {g}", "swapgs", f = out(reg) fsb, g = out(reg) gsb, options(nostack, nomem)) };
+        cpu::irq_restore(irq);
+        self.fs_base.store(fsb, Ordering::Relaxed);
+        self.gs_base.store(gsb, Ordering::Relaxed);
+    }
+    pub fn restore_bases(&self) {
+        let (fsb, gsb) = (self.fs_base.load(Ordering::Relaxed), self.gs_base.load(Ordering::Relaxed));
+        let irq = cpu::irq_save();
+        unsafe { core::arch::asm!("wrfsbase {f}", "swapgs", "wrgsbase {g}", "swapgs", f = in(reg) fsb, g = in(reg) gsb, options(nostack, nomem)) };
+        cpu::irq_restore(irq);
+    }
     pub fn save_user_state(&self) {
         unsafe {
             core::arch::asm!("xsaveopt64 [{}]", in(reg) self.fpu.get(), in("eax") XCR0 as u32, in("edx") 0u32, options(nostack));
-            self.fs_base.store(cpu::rdmsr(cpu::MSR_FS_BASE), Ordering::Relaxed);
-            self.gs_base.store(cpu::rdmsr(cpu::MSR_KERNEL_GS_BASE), Ordering::Relaxed);
+            let (fsb, gsb): (u64, u64);
+            // interrupts are off here; the user GS base sits behind swapgs
+            core::arch::asm!("rdfsbase {f}", "swapgs", "rdgsbase {g}", "swapgs", f = out(reg) fsb, g = out(reg) gsb, options(nostack, nomem));
+            self.fs_base.store(fsb, Ordering::Relaxed);
+            self.gs_base.store(gsb, Ordering::Relaxed);
         }
     }
     pub fn restore_user_state(&self) {
         unsafe {
             core::arch::asm!("xrstor64 [{}]", in(reg) self.fpu.get(), in("eax") XCR0 as u32, in("edx") 0u32, options(nostack));
-            cpu::wrmsr(cpu::MSR_FS_BASE, self.fs_base.load(Ordering::Relaxed));
-            cpu::wrmsr(cpu::MSR_KERNEL_GS_BASE, self.gs_base.load(Ordering::Relaxed));
+            let (fsb, gsb) = (self.fs_base.load(Ordering::Relaxed), self.gs_base.load(Ordering::Relaxed));
+            let irq = cpu::irq_save();
+            core::arch::asm!("wrfsbase {f}", "swapgs", "wrgsbase {g}", "swapgs", f = in(reg) fsb, g = in(reg) gsb, options(nostack, nomem));
+            cpu::irq_restore(irq);
         }
     }
 
+    #[inline]
     pub fn signal_pending(&self) -> bool {
+        if !self.sig_hint.load(Ordering::Acquire) { return false }
         let s = self.sig.lock();
         let shared = self.proc.shared_pending.load(Ordering::Acquire);
-        (s.pending | shared) & !s.mask != 0 || (s.pending | shared) & signal::UNBLOCKABLE != 0
+        let r = (s.pending | shared) & (!s.mask | signal::UNBLOCKABLE) != 0;
+        if !r {
+            self.sig_hint.store(false, Ordering::Release);
+            // a process-wide signal may have raced with the clear
+            if self.proc.shared_pending.load(Ordering::Acquire) & !s.mask != 0 { self.sig_hint.store(true, Ordering::Release); return true }
+        }
+        r
     }
+    #[inline] pub fn kick_signals(&self) { self.sig_hint.store(true, Ordering::Release); }
 }
 
 impl Drop for Task {

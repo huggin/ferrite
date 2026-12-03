@@ -189,8 +189,7 @@ pub fn exit_thread(status: i32) -> ! {
         pi.threads.is_empty()
     };
     // drop resources we can release now
-    let empty_files = Arc::new(SpinLock::new(FdTable::new()));
-    let old_files = core::mem::replace(&mut *cur.files.lock(), empty_files);
+    let old_files = cur.set_files(Arc::new(SpinLock::new(FdTable::new())));
     drop(old_files);
     if last { exit_process(&proc, status); }
     // switch to kernel page tables before dropping our mm
@@ -258,6 +257,7 @@ pub fn exit_group(status: i32) -> ! {
     };
     for t in others {
         t.sig.lock().pending |= 1 << (signal::SIGKILL - 1);
+        t.kick_signals();
         sched::wake(&t);
     }
     drop(cur);

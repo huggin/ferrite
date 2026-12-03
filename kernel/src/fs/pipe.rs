@@ -21,29 +21,39 @@ impl Pipe {
     fn do_read(&self, buf: &mut IoBuf, nonblock: bool) -> KResult<usize> {
         let want = buf.len();
         if want == 0 { return Ok(0) }
-        loop {
-            // copy out without holding the lock across user access: take a chunk
-            let r: KResult<alloc::vec::Vec<u8>> = wait_until(&[&self.wq], None, || {
+        // wait for data (or EOF), then copy out in stack-sized chunks
+        let avail = wait_until(&[&self.wq], None, || {
+            let s = self.st.lock();
+            if !s.buf.is_empty() { return Some(Ok(s.buf.len())) }
+            if s.writers == 0 { return Some(Ok(0)) }
+            if nonblock { return Some(Err(EAGAIN)) }
+            None
+        })??;
+        if avail == 0 { return Ok(0) }
+        let mut tmp = [0u8; 4096];
+        let mut done = 0;
+        while done < want {
+            let n = {
                 let mut s = self.st.lock();
-                if !s.buf.is_empty() {
-                    let n = want.min(s.buf.len());
-                    let v: alloc::vec::Vec<u8> = s.buf.drain(..n).collect();
-                    return Some(Ok(v));
-                }
-                if s.writers == 0 { return Some(Ok(alloc::vec::Vec::new())) }
-                if nonblock { return Some(Err(EAGAIN)) }
-                None
-            })?;
-            let v = r?;
-            self.wq.wake_all();
-            if let Err(e) = buf.put(0, &v) { return Err(e) }
-            return Ok(v.len());
+                let n = (want - done).min(s.buf.len()).min(tmp.len());
+                if n == 0 { break }
+                let (a, b) = s.buf.as_slices();
+                let na = n.min(a.len());
+                tmp[..na].copy_from_slice(&a[..na]);
+                if n > na { tmp[na..n].copy_from_slice(&b[..n - na]); }
+                s.buf.drain(..n);
+                n
+            };
+            if let Err(e) = buf.put(done, &tmp[..n]) { self.wq.wake_all(); return if done > 0 { Ok(done) } else { Err(e) } }
+            done += n;
         }
+        self.wq.wake_all();
+        Ok(done)
     }
     fn do_write(&self, src: &IoSrc, nonblock: bool) -> KResult<usize> {
         let total = src.len();
         let mut done = 0;
-        let mut tmp = alloc::vec![0u8; total.min(65536)];
+        let mut tmp = [0u8; 4096];
         while done < total {
             let atomic = total - done <= PIPE_BUF;
             let r: KResult<KResult<usize>> = wait_until(&[&self.wq], None, || {

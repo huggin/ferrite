@@ -89,6 +89,7 @@ pub fn sys_rt_sigprocmask(how: u32, set: u64, old: u64, size: u64) -> R {
         let s: u64 = uaccess::read(set)?;
         let mut g = cur.sig.lock();
         g.mask = match how { 0 => prev | s, 1 => prev & !s, 2 => s, _ => return Err(EINVAL) } & !UNBLOCKABLE;
+        cur.kick_signals();
     }
     if old != 0 { uaccess::write(old, &prev)?; }
     Ok(0)
@@ -110,6 +111,7 @@ pub fn sys_rt_sigsuspend(set: u64, size: u64) -> R {
         let mut g = cur.sig.lock();
         g.saved_mask = Some(g.mask);
         g.mask = s & !UNBLOCKABLE;
+        cur.kick_signals();
     }
     static Q: task::wait::WaitQueue = task::wait::WaitQueue::new();
     let _ = task::wait::wait_until::<()>(&[&Q], None, || None);
@@ -142,6 +144,7 @@ pub fn sys_rt_sigtimedwait(set: u64, info: u64, timeout: u64, size: u64) -> R {
     // wake on any signal: signal_pending() wakes us only for unblocked signals, so
     // temporarily unblock the waited set (Linux does the same)
     let old_mask = { let mut g = cur.sig.lock(); let m = g.mask; g.mask &= !s; m };
+    cur.kick_signals();
     let r = task::wait::wait_until(&[&Q], deadline, || take());
     cur.sig.lock().mask = old_mask;
     let r = match r { Ok(v) => Some(v), Err(ETIMEDOUT) => return Err(EAGAIN), Err(_) => take() };
@@ -198,10 +201,10 @@ pub fn sys_pidfd_send_signal(_fd: i32, _sig: u32) -> R { Err(ENOSYS) }
 pub fn sys_arch_prctl(code: u32, addr: u64) -> R {
     let cur = current();
     match code {
-        0x1001 => { cur.gs_base.store(addr, Ordering::Relaxed); unsafe { crate::arch::cpu::wrmsr(crate::arch::cpu::MSR_KERNEL_GS_BASE, addr) }; Ok(0) }
-        0x1002 => { if addr >= crate::mm::USER_END { return Err(EPERM) } cur.fs_base.store(addr, Ordering::Relaxed); unsafe { crate::arch::cpu::wrmsr(crate::arch::cpu::MSR_FS_BASE, addr) }; Ok(0) }
-        0x1003 => { uaccess::write(addr, &unsafe { crate::arch::cpu::rdmsr(crate::arch::cpu::MSR_FS_BASE) })?; Ok(0) }
-        0x1004 => { uaccess::write(addr, &cur.gs_base.load(Ordering::Relaxed))?; Ok(0) }
+        0x1001 => { if addr >= crate::mm::USER_END { return Err(EPERM) } cur.gs_base.store(addr, Ordering::Relaxed); cur.restore_bases(); Ok(0) }
+        0x1002 => { if addr >= crate::mm::USER_END { return Err(EPERM) } cur.fs_base.store(addr, Ordering::Relaxed); cur.restore_bases(); Ok(0) }
+        0x1003 => { cur.save_bases(); uaccess::write(addr, &cur.fs_base.load(Ordering::Relaxed))?; Ok(0) }
+        0x1004 => { cur.save_bases(); uaccess::write(addr, &cur.gs_base.load(Ordering::Relaxed))?; Ok(0) }
         0x3001 => Err(EINVAL), // ARCH_CET_STATUS
         0x1011 => Ok(0),        // ARCH_GET_CPUID
         _ => Err(EINVAL),
@@ -294,7 +297,7 @@ pub fn sys_prlimit(pid: i32, res: u32, new: u64, old: u64) -> R {
         let n: [u64; 2] = uaccess::read(new)?;
         if n[0] > n[1] { return Err(EINVAL) }
         p.inner.lock().rlimits[res as usize] = (n[0], n[1]);
-        if res == 7 { current().files().lock().limit = n[0].min(1 << 20) as usize; }
+        if res == 7 { current().fdt().lock().limit = n[0].min(1 << 20) as usize; }
     }
     if old != 0 { uaccess::write(old, &[prev.0, prev.1])?; }
     Ok(0)

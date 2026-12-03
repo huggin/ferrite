@@ -143,7 +143,7 @@ impl Inode for Epoll {
 pub fn sys_epoll_create1(flags: u32) -> R {
     let e = Arc::new(Epoll { items: SpinLock::new(BTreeMap::new()), wq: WaitQueue::new(), ino: alloc_ino() });
     let f = File::new(e, O_RDWR, b"anon_inode:[eventpoll]".to_vec())?;
-    Ok(current().files().lock().alloc(f, flags & O_CLOEXEC != 0)? as i64)
+    Ok(current().fdt().lock().alloc(f, flags & O_CLOEXEC != 0)? as i64)
 }
 
 fn epoll_of(fd: i32) -> KResult<Arc<File>> {
@@ -260,7 +260,7 @@ impl Inode for EventFd {
 pub fn sys_eventfd2(init: u32, flags: u32) -> R {
     let e = Arc::new(EventFd { count: SpinLock::new(init as u64), sem: flags & 1 != 0, wq: WaitQueue::new(), ino: alloc_ino() });
     let f = File::new(e, O_RDWR | (flags & O_NONBLOCK), b"anon_inode:[eventfd]".to_vec())?;
-    Ok(current().files().lock().alloc(f, flags & O_CLOEXEC != 0)? as i64)
+    Ok(current().fdt().lock().alloc(f, flags & O_CLOEXEC != 0)? as i64)
 }
 
 // ---------------- timerfd ----------------
@@ -308,7 +308,7 @@ pub fn sys_timerfd_create(clk: i32, flags: u32) -> R {
     let t = Arc::new(TimerFd { st: SpinLock::new(TfState { expirations: 0, deadline: 0, interval: 0, key: None }), wq: Arc::new(WaitQueue::new()), ino: alloc_ino(), epoch: AtomicU64::new(0) });
     TIMERFDS.lock().insert(t.ino, t.clone());
     let f = File::new(t, O_RDWR | (flags & O_NONBLOCK), b"anon_inode:[timerfd]".to_vec())?;
-    Ok(current().files().lock().alloc(f, flags & O_CLOEXEC != 0)? as i64)
+    Ok(current().fdt().lock().alloc(f, flags & O_CLOEXEC != 0)? as i64)
 }
 fn timerfd_of(fd: i32) -> KResult<Arc<TimerFd>> {
     let f = file(fd)?;
@@ -395,5 +395,5 @@ pub fn sys_signalfd4(fd: i32, mask: u64, size: usize, flags: u32) -> R {
     }
     let s = Arc::new(SignalFd { mask: SpinLock::new(m), ino: alloc_ino() });
     let f = File::new(s, O_RDWR | (flags & O_NONBLOCK), b"anon_inode:[signalfd]".to_vec())?;
-    Ok(current().files().lock().alloc(f, flags & O_CLOEXEC != 0)? as i64)
+    Ok(current().fdt().lock().alloc(f, flags & O_CLOEXEC != 0)? as i64)
 }

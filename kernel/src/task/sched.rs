@@ -105,7 +105,7 @@ pub fn schedule() {
     let n = unsafe { &*next_ptr };
     // address space
     let nmm = n.mm_pml4();
-    if nmm != prev.mm_pml4() { unsafe { cpu::write_cr3(nmm) } }
+    if nmm != prev.mm_pml4() { unsafe { cpu::write_cr3(nmm | crate::mm::paging::CR3_NOFLUSH) } }
     prev.save_user_state();
     n.restore_user_state();
     gdt::set_kernel_stack(n.kstack_top());

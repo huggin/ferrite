@@ -12,7 +12,7 @@ pub const AT_REMOVEDIR: u32 = 0x200;
 pub const AT_SYMLINK_FOLLOW: u32 = 0x400;
 pub const AT_EMPTY_PATH: u32 = 0x1000;
 
-pub fn file(fd: i32) -> KResult<Arc<File>> { current().files().lock().get(fd) }
+pub fn file(fd: i32) -> KResult<Arc<File>> { current().fdt().lock().get(fd) }
 
 fn path_arg(p: u64) -> KResult<Vec<u8>> { read_cstr(p, 4096) }
 
@@ -103,7 +103,7 @@ pub fn sys_writev(fd: i32, iov: u64, cnt: usize, off: Option<i64>) -> R {
 pub fn sys_openat(dirfd: i32, path: u64, flags: u32, mode: u32) -> R {
     let p = path_arg(path)?;
     let f = open_path(dirfd, &p, flags, mode)?;
-    let fd = current().files().lock().alloc(f, flags & O_CLOEXEC != 0)?;
+    let fd = current().fdt().lock().alloc(f, flags & O_CLOEXEC != 0)?;
     Ok(fd as i64)
 }
 
@@ -163,7 +163,7 @@ pub fn open_path(dirfd: i32, p: &[u8], flags: u32, mode: u32) -> KResult<Arc<Fil
     Ok(f)
 }
 
-pub fn sys_close(fd: i32) -> R { current().files().lock().close(fd)?; Ok(0) }
+pub fn sys_close(fd: i32) -> R { current().fdt().lock().close(fd)?; Ok(0) }
 
 pub fn sys_close_range(first: u32, last: u32, flags: u32) -> R {
     let ft = current().files();
@@ -619,7 +619,7 @@ pub fn sys_memfd_create(name: u64, flags: u32) -> R {
     path.extend_from_slice(&n);
     path.extend_from_slice(b" (deleted)");
     let file = File::new(f, O_RDWR, path)?;
-    Ok(current().files().lock().alloc(file, flags & 1 != 0)? as i64)
+    Ok(current().fdt().lock().alloc(file, flags & 1 != 0)? as i64)
 }
 
 // ---------------- mounts ----------------

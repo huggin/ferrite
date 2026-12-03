@@ -77,7 +77,7 @@ fn dispatch(f: &mut TrapFrame, nr: u64, a: [u64; 6]) -> R {
         63 => sys_uname(a[0]),
         72 => sys_fcntl(i(a[0]), a[1] as u32, a[2]),
         73 => sys_flock(i(a[0]), a[1] as u32),
-        74 | 75 => { task::current().files().lock().get(i(a[0]))?; Ok(0) }
+        74 | 75 => { task::current().fdt().lock().get(i(a[0]))?; Ok(0) }
         76 => sys_truncate(a[0], a[1] as i64),
         77 => sys_ftruncate(i(a[0]), a[1] as i64),
         78 => sys_getdents(i(a[0]), a[1], a[2] as usize, false),

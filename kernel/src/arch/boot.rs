@@ -112,6 +112,7 @@ boot_gdtr:
 
 .section .noinit, "aw", @nobits
 .balign 4096
+.global boot_pd
 boot_pd:
     .skip 4096 * 4
 .global boot_stack_bottom

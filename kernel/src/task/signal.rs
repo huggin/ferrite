@@ -104,6 +104,7 @@ pub fn send_proc(p: &Arc<Process>, sig: u32, info: Option<SigInfo>) {
         t.sig.lock().info[(sig - 1) as usize] = info.unwrap_or_else(|| default_info(sig));
     }
     p.shared_pending.fetch_or(bit(sig), Ordering::AcqRel);
+    for t in threads.iter() { t.kick_signals(); }
     crate::syscall::poll::SIGNAL_WQ.wake_all();
     // wake a thread that does not block it
     for t in threads.iter() {
@@ -122,6 +123,7 @@ pub fn send_task(t: &Arc<Task>, sig: u32, info: Option<SigInfo>) {
         s.info[(sig - 1) as usize] = info.unwrap_or_else(|| default_info(sig));
         s.pending |= bit(sig);
     }
+    t.kick_signals();
     crate::syscall::poll::SIGNAL_WQ.wake_all();
     super::sched::wake(t);
 }
@@ -170,6 +172,7 @@ pub fn force(f: &TrapFrame, sig: u32, code: i32, addr: u64) {
     let mut s = cur.sig.lock();
     s.info[(sig - 1) as usize] = info;
     s.pending |= bit(sig);
+    cur.kick_signals();
 }
 
 pub fn force_segv(f: &TrapFrame, addr: u64, maperr: bool) {
@@ -385,6 +388,7 @@ pub fn sigreturn(f: &mut TrapFrame) -> KResult<u64> {
     }
     let mask = get(8 + 40 + 256);
     cur.sig.lock().mask = mask & !UNBLOCKABLE;
+    cur.kick_signals();
     // uc_stack restore (sigaltstack) ignored on purpose; flags kept
     f.vector = 0; // do not restart
     Ok(f.rax)

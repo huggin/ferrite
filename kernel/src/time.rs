@@ -97,15 +97,15 @@ pub fn boot_epoch_ns() -> u64 { BOOT_EPOCH_NS.load(Ordering::Relaxed).wrapping_a
 // ---- timers ----
 
 pub type TimerKey = (u64, u64);
-struct Timers { map: BTreeMap<TimerKey, Box<dyn FnOnce() + Send>>, seq: u64, slice_end: u64 }
-static TIMERS: SpinLock<Timers> = SpinLock::new(Timers { map: BTreeMap::new(), seq: 0, slice_end: u64::MAX });
+struct Timers { map: BTreeMap<TimerKey, Box<dyn FnOnce() + Send>>, seq: u64, slice_end: u64, armed: u64 }
+static TIMERS: SpinLock<Timers> = SpinLock::new(Timers { map: BTreeMap::new(), seq: 0, slice_end: u64::MAX, armed: u64::MAX });
 
 pub fn add_timer(deadline_ns: u64, f: Box<dyn FnOnce() + Send>) -> TimerKey {
     let mut t = TIMERS.lock();
     t.seq += 1;
     let k = (deadline_ns, t.seq);
     t.map.insert(k, f);
-    reprogram(&t);
+    reprogram(&mut t);
     k
 }
 pub fn cancel_timer(k: TimerKey) -> bool { TIMERS.lock().map.remove(&k).is_some() }
@@ -114,18 +114,24 @@ pub fn cancel_timer(k: TimerKey) -> bool { TIMERS.lock().map.remove(&k).is_some(
 pub fn set_slice_end(ns: u64) {
     let mut t = TIMERS.lock();
     t.slice_end = ns;
-    reprogram(&t);
+    reprogram(&mut t);
 }
 
-fn reprogram(t: &Timers) {
+/// Program the TSC deadline only when an earlier expiry is needed. A later
+/// or absent deadline leaves the armed one in place: the resulting early
+/// interrupt is harmless and far cheaper than an MSR write (a VM exit under
+/// KVM) on every context switch.
+fn reprogram(t: &mut Timers) {
     let next = t.map.keys().next().map(|k| k.0).unwrap_or(u64::MAX).min(t.slice_end);
-    if next == u64::MAX { crate::irq::set_deadline(0); return; }
+    if next >= t.armed { return }
+    t.armed = next;
     let tsc = TSC0.load(Ordering::Relaxed) + ns_to_tsc(next);
     crate::irq::set_deadline(tsc.max(1));
 }
 
 pub fn timer_irq() {
     let now = now();
+    TIMERS.lock().armed = u64::MAX;
     loop {
         let f = {
             let mut t = TIMERS.lock();
@@ -141,5 +147,5 @@ pub fn timer_irq() {
         t.slice_end = u64::MAX;
         crate::task::sched::set_need_resched();
     }
-    reprogram(&t);
+    reprogram(&mut t);
 }

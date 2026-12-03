@@ -7,7 +7,7 @@ use crate::arch::trap::TrapFrame;
 use crate::errno::*;
 use crate::fs::Inode;
 use crate::sync::SpinLock;
-use super::paging::{self, table, A, ADDR_MASK, D, NX, P, U, W};
+use super::paging::{self, table, A, ADDR_MASK, D, NX, P, PS, U, W};
 use super::{frame, page_ptr, PAGE_SIZE, USER_END};
 
 pub const PROT_READ: u32 = 1;
@@ -55,6 +55,7 @@ pub struct MmInner {
 
 pub struct Mm {
     pub pml4: u64,
+    pub pcid: u16,
     pub inner: SpinLock<MmInner>,
 }
 
@@ -76,6 +77,7 @@ impl Mm {
         let pml4 = paging::new_user_pml4().ok_or(ENOMEM)?;
         Ok(Arc::new(Mm {
             pml4,
+            pcid: paging::alloc_pcid(),
             inner: SpinLock::new(MmInner {
                 vmas: BTreeMap::new(), brk_start: 0, brk: 0, mmap_base: 0x7f00_0000_0000,
                 exe: None, exe_path: Vec::new(), arg: (0, 0), env: (0, 0),
@@ -83,7 +85,9 @@ impl Mm {
         }))
     }
 
-    pub fn activate(&self) { unsafe { cpu::write_cr3(self.pml4) } }
+    /// CR3 value for this address space (PCID-tagged).
+    #[inline] pub fn cr3(&self) -> u64 { self.pml4 | self.pcid as u64 }
+    pub fn activate(&self) { unsafe { cpu::write_cr3(self.cr3()) } }
 
     /// Copy-on-write duplicate for fork.
     pub fn fork(&self) -> KResult<Arc<Mm>> {
@@ -234,22 +238,33 @@ impl Mm {
 
     fn fault_locked(&self, inner: &mut MmInner, addr: u64, write: bool, exec: bool) -> KResult<()> {
         let page = addr & !4095;
-        let vma = match find_vma(&inner.vmas, addr) {
-            Some(v) => v.clone(),
-            None => {
-                // stack growth: a GROWSDOWN vma just above
-                let (s, v) = inner.vmas.range(addr..).next().map(|(s, v)| (*s, v.clone())).ok_or(EFAULT)?;
-                if v.flags & MAP_GROWSDOWN == 0 || s - page > 256 << 20 { return Err(EFAULT) }
-                let mut nv = v.clone();
-                inner.vmas.remove(&s);
-                nv.start = page;
-                inner.vmas.insert(page, nv.clone());
-                nv
-            }
-        };
+        if find_vma(&inner.vmas, addr).is_none() {
+            // stack growth: a GROWSDOWN vma just above
+            let (s, v) = inner.vmas.range(addr..).next().map(|(s, v)| (*s, v.clone())).ok_or(EFAULT)?;
+            if v.flags & MAP_GROWSDOWN == 0 || s - page > 256 << 20 { return Err(EFAULT) }
+            let mut nv = v;
+            inner.vmas.remove(&s);
+            nv.start = page;
+            inner.vmas.insert(page, nv);
+        }
+        let vma = find_vma(&inner.vmas, addr).unwrap();
         if write && vma.prot & PROT_WRITE == 0 { return Err(EFAULT) }
         if exec && vma.prot & PROT_EXEC == 0 { return Err(EFAULT) }
         if vma.prot == 0 { return Err(EFAULT) }
+        // transparent huge page: a write to untouched private anonymous
+        // memory whose aligned 2 MiB block lies inside the VMA
+        if write && vma.file.is_none() && !vma.shared() && vma.flags & MAP_GROWSDOWN == 0 {
+            let h = page & !(HUGE - 1);
+            if h >= vma.start && h + HUGE <= vma.end {
+                let pde = paging::pde(self.pml4, h, true).ok_or(ENOMEM)?;
+                if *pde == 0 {
+                    if let Some(pfn) = frame::alloc_huge() {
+                        *pde = ((pfn as u64) << 12) | pte_flags(vma.prot, true) | PS;
+                        return Ok(());
+                    }
+                }
+            }
+        }
         let pte = paging::walk(self.pml4, page, true).ok_or(ENOMEM)?;
         let e = *pte;
         if e & P != 0 {
@@ -349,6 +364,7 @@ impl Drop for Mm {
             if t[i] & P != 0 { free_level(t[i] & ADDR_MASK, 3); }
         }
         frame::put((self.pml4 >> 12) as usize);
+        paging::free_pcid(self.pcid);
     }
 }
 
@@ -367,6 +383,14 @@ fn copy_level(src: u64, level: u32, base: u64, vmas: &BTreeMap<u64, Vma>) -> KRe
     for i in 0..512 {
         let e = s[i];
         let va = base + ((i as u64) << (12 + 9 * (level - 1)));
+        if level == 2 && e & PS != 0 {
+            // huge anonymous private page: share read-only, COW splits it
+            let pfn = ((e & paging::HUGE_ADDR_MASK) >> 12) as usize;
+            for k in 0..512 { frame::get(pfn + k); }
+            s[i] = e & !W;
+            d[i] = e & !W;
+            continue;
+        }
         if level == 1 {
             if e & (P | SW_PROTNONE) == 0 { continue }
             let pfn = ((e & ADDR_MASK) >> 12) as usize;
@@ -392,6 +416,8 @@ fn free_level(pa: u64, level: u32) {
         let e = t[i];
         if level == 1 {
             if e & (P | SW_PROTNONE) != 0 { frame::put(((e & ADDR_MASK) >> 12) as usize); }
+        } else if level == 2 && e & PS != 0 {
+            put_huge(e);
         } else if e & P != 0 {
             free_level(e & ADDR_MASK, level - 1);
         }
@@ -409,8 +435,19 @@ fn zap_range(pml4: u64, start: u64, end: u64) {
         if l4 & P == 0 { a = ((a >> 39) + 1) << 39; continue }
         let l3 = table(l4 & ADDR_MASK)[((a >> 30) & 511) as usize];
         if l3 & P == 0 { a = ((a >> 30) + 1) << 30; continue }
-        let l2 = table(l3 & ADDR_MASK)[((a >> 21) & 511) as usize];
-        if l2 & P == 0 { a = ((a >> 21) + 1) << 21; continue }
+        let pd = &mut table(l3 & ADDR_MASK)[((a >> 21) & 511) as usize];
+        if *pd & P == 0 { a = ((a >> 21) + 1) << 21; continue }
+        if *pd & PS != 0 {
+            if a & (HUGE - 1) == 0 && a + HUGE <= end {
+                put_huge(*pd);
+                *pd = 0;
+                unsafe { cpu::invlpg(a) };
+                a += HUGE;
+                continue;
+            }
+            if paging::split_huge(pd).is_none() { a += 4096; continue }
+        }
+        let l2 = *pd;
         let pt = table(l2 & ADDR_MASK);
         let i = ((a >> 12) & 511) as usize;
         let e = pt[i];
@@ -425,6 +462,12 @@ fn zap_range(pml4: u64, start: u64, end: u64) {
     if flushed >= 32 { flush_all(); }
 }
 
+const HUGE: u64 = 2 << 20;
+fn put_huge(e: u64) {
+    let pfn = ((e & paging::HUGE_ADDR_MASK) >> 12) as usize;
+    for k in 0..512 { frame::put(pfn + k); }
+}
+
 pub fn flush_all() { unsafe { cpu::write_cr3(cpu::read_cr3()) } }
 
 /// #PF entry.
@@ -435,7 +478,7 @@ pub fn page_fault(f: &mut TrapFrame) {
     let user = f.err & 4 != 0;
     if user || crate::mm::uaccess::fixup_for(f.rip).is_some() {
         if f.rflags & (1 << 9) != 0 { cpu::irq_enable(); }
-        let r = if addr < USER_END { crate::task::current().mm().fault(addr, write, exec) } else { Err(EFAULT) };
+        let r = if addr < USER_END { crate::task::current().mm_ref().fault(addr, write, exec) } else { Err(EFAULT) };
         cpu::irq_disable();
         if r.is_ok() { return }
         if !user {

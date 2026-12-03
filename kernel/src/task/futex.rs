@@ -17,7 +17,7 @@ fn key(addr: u64, private: bool) -> KResult<(u64, u64)> {
     if private { return Ok((cur.mm_pml4(), addr)) }
     // shared: physical address so different mappings meet
     let _ = uaccess::read::<u32>(addr)?; // fault it in
-    let pte = paging::walk(cur.mm_pml4(), addr & !4095, false).ok_or(EFAULT)?;
+    let pte = paging::walk(cur.mm_ref().pml4, addr & !4095, false).ok_or(EFAULT)?;
     Ok((0, (*pte & paging::ADDR_MASK) | (addr & 4095)))
 }
 

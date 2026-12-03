@@ -188,7 +188,7 @@ fn exec_depth(f: &mut TrapFrame, path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<
     let cur = current_arc();
     // other threads die
     let others: Vec<Arc<Task>> = cur.proc.inner.lock().threads.iter().filter(|t| !Arc::ptr_eq(t, &cur)).cloned().collect();
-    for t in others { t.sig.lock().pending |= signal::bit(signal::SIGKILL); sched::wake(&t); }
+    for t in others { t.sig.lock().pending |= signal::bit(signal::SIGKILL); t.kick_signals(); sched::wake(&t); }
     mm.activate();
     let old = cur.set_mm(mm);
     drop(old);
@@ -197,7 +197,7 @@ fn exec_depth(f: &mut TrapFrame, path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<
     let ft = { let f = cur.files(); let t = f.lock().clone(); t };
     let mut ft = ft;
     ft.close_on_exec();
-    *cur.files.lock() = Arc::new(crate::sync::SpinLock::new(ft));
+    drop(cur.set_files(Arc::new(crate::sync::SpinLock::new(ft))));
     // reset handled signals to default
     for a in cur.proc.sigactions.lock().iter_mut() {
         if a.handler != signal::SIG_IGN { *a = signal::SigAction::default(); }

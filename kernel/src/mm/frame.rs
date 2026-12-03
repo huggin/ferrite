@@ -128,19 +128,68 @@ fn add_range(b: &mut Buddy, mut s: usize, e: usize) {
 #[inline]
 pub fn meta(pfn: usize) -> &'static PageMeta { unsafe { &*META.add(pfn) } }
 
+/// Per-CPU cache of single free pages (Linux "pcp" lists): order-0
+/// alloc/free never touch the buddy lists or the pages' memory.
+const PCP_HIGH: usize = 512;
+const PCP_BATCH: usize = 64;
+struct Pcp { n: usize, pfns: [usize; PCP_HIGH] }
+static PCP: SpinLock<Pcp> = SpinLock::new(Pcp { n: 0, pfns: [0; PCP_HIGH] });
+
 /// Allocate 2^order contiguous pages, refcount 1. Contents undefined.
 pub fn alloc_pages(order: usize) -> Option<usize> {
-    let pfn = BUDDY.lock().alloc(order)?;
+    let pfn = if order == 0 {
+        let mut p = PCP.lock();
+        if p.n == 0 {
+            let mut b = BUDDY.lock();
+            while p.n < PCP_BATCH {
+                match b.alloc(0) { Some(x) => { let n = p.n; p.pfns[n] = x; p.n += 1; } None => break }
+            }
+        }
+        if p.n == 0 { return None }
+        p.n -= 1;
+        p.pfns[p.n]
+    } else {
+        BUDDY.lock().alloc(order)?
+    };
     meta(pfn).refcount.store(1, Ordering::Relaxed);
     Some(pfn)
 }
 pub fn alloc_page() -> Option<usize> { alloc_pages(0) }
 pub fn alloc_zeroed() -> Option<usize> {
     let pfn = alloc_page()?;
-    unsafe { core::ptr::write_bytes(p2v((pfn as u64) << 12) as *mut u8, 0, PAGE_SIZE) };
+    zero_page(pfn);
     Some(pfn)
 }
-pub fn free_pages(pfn: usize, order: usize) { BUDDY.lock().free(pfn, order) }
+#[inline]
+pub fn zero_pages(pfn: usize, n: usize) {
+    unsafe { core::arch::asm!("rep stosq", inout("rdi") p2v((pfn as u64) << 12) => _, inout("rcx") n * PAGE_SIZE / 8 => _, in("rax") 0u64, options(nostack)) };
+}
+/// A zeroed, naturally aligned 2 MiB block whose 512 pages are refcounted
+/// individually (each starts at 1), so a huge mapping can later be split or
+/// freed page by page.
+pub fn alloc_huge() -> Option<usize> {
+    let pfn = BUDDY.lock().alloc(9)?;
+    for i in 0..512 { meta(pfn + i).refcount.store(1, Ordering::Relaxed); }
+    zero_pages(pfn, 512);
+    Some(pfn)
+}
+#[inline]
+pub fn zero_page(pfn: usize) {
+    // rep stosq: fast-string microcode on Raptor Lake
+    unsafe { core::arch::asm!("rep stosq", inout("rdi") p2v((pfn as u64) << 12) => _, inout("rcx") PAGE_SIZE / 8 => _, in("rax") 0u64, options(nostack)) };
+}
+pub fn free_pages(pfn: usize, order: usize) {
+    if order == 0 {
+        let mut p = PCP.lock();
+        if p.n == PCP_HIGH {
+            let mut b = BUDDY.lock();
+            for _ in 0..PCP_BATCH { p.n -= 1; let x = p.pfns[p.n]; b.free(x, 0); }
+        }
+        let n = p.n; p.pfns[n] = pfn; p.n += 1;
+        return;
+    }
+    BUDDY.lock().free(pfn, order)
+}
 
 #[inline]
 pub fn get(pfn: usize) { meta(pfn).refcount.fetch_add(1, Ordering::Relaxed); }
@@ -152,6 +201,6 @@ pub fn put(pfn: usize) {
 #[inline]
 pub fn refcount(pfn: usize) -> u32 { meta(pfn).refcount.load(Ordering::Acquire) }
 
-pub fn stats() -> (usize, usize) { let b = BUDDY.lock(); (b.npages, b.free_pages) }
+pub fn stats() -> (usize, usize) { let n = PCP.lock().n; let b = BUDDY.lock(); (b.npages, b.free_pages + n) }
 #[allow(dead_code)]
 pub fn npages() -> usize { unsafe { NPAGES } }
