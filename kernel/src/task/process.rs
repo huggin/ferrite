@@ -200,6 +200,7 @@ pub fn exit_thread(status: i32) -> ! {
     let kmm = KERNEL_MM.get().clone();
     drop(cur.set_mm(kmm));
     cur.set_state(State::Dead);
+    drop(proc);
     drop(cur);
     sched::schedule();
     unreachable!("dead task scheduled");
@@ -236,9 +237,10 @@ fn exit_process(proc: &Arc<Process>, status: i32) {
     }
     if let Some(parent) = parent {
         // auto-reap if parent ignores SIGCHLD or set SA_NOCLDWAIT
-        let act = parent.sigactions.lock()[17];
-        if sig == 17 && (act.handler == signal::SIG_IGN || act.flags & signal::SA_NOCLDWAIT != 0) {
+        let act = parent.sigactions.lock()[(signal::SIGCHLD - 1) as usize];
+        if sig == signal::SIGCHLD && (act.handler == signal::SIG_IGN || act.flags & signal::SA_NOCLDWAIT != 0) {
             parent.inner.lock().children.retain(|c| !Arc::ptr_eq(c, proc));
+            PROCS.lock().remove(&proc.pid);
         } else if sig != 0 {
             let mut info = signal::SigInfo::default();
             info.signo = sig as i32;
@@ -311,7 +313,13 @@ pub fn wait(target: WaitTarget, options: u32) -> KResult<(i32, i32, Option<(u64,
         }
         if let Some((pid, st)) = report { return Some(Ok((pid, st, None))) }
         if let Some(i) = idx {
-            let c = if options & WNOWAIT != 0 { mi.children[i].clone() } else { mi.children.remove(i) };
+            let c = if options & WNOWAIT != 0 {
+                mi.children[i].clone()
+            } else {
+                let c = mi.children.remove(i);
+                PROCS.lock().remove(&c.pid);
+                c
+            };
             let st = c.inner.lock().exit_status.unwrap();
             let cut = c.inner.lock().cutime;
             mi.cutime += cut;
