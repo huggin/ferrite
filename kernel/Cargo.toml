@@ -12,7 +12,9 @@ bench = false
 [features]
 # Link NVIDIA's RM core (build/nvidia, see scripts/fetch-nvidia.sh) into the kernel.
 nvidia = []
+# Cycle counters for code spans (kernel/src/prof.rs), printed at poweroff.
+prof = []
 
 [dependencies]
-smoltcp = { version = "0.14", default-features = false, features = ["alloc", "medium-ethernet", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4", "segmentation-offload"] }
+smoltcp = { version = "0.14", default-features = false, features = ["alloc", "medium-ethernet", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4", "segmentation-offload", "async"] }
 

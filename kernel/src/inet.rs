@@ -147,7 +147,6 @@ struct Net {
     iface: Interface,
     dev: Virt,
     set: SocketSet<'static>,
-    owners: BTreeMap<SocketHandle, Weak<Sock>>,
     orphans: Vec<SocketHandle>,
     next_port: u16,
     deadline: u64,
@@ -169,30 +168,27 @@ pub fn wake() {
 /// Run pending network work (received frames, smoltcp timers).
 #[inline]
 pub fn softirq() {
-    if PENDING.load(Ordering::Acquire) { poll(); }
+    if PENDING.load(Ordering::Acquire) { let _s = crate::prof::span(crate::prof::P::Softirq); poll(); }
 }
 pub fn pending() -> bool { PENDING.load(Ordering::Relaxed) }
 
 fn poll() {
+    let _s = crate::prof::span(crate::prof::P::Poll);
     PENDING.store(false, Ordering::Release);
-    let mut wake = Vec::new();
-    {
-        let mut g = NET.lock();
-        let Some(n) = g.as_mut() else { return };
-        poll_locked(n, &mut wake);
-    }
-    for s in wake { s.wq.wake_all(); }
+    let mut g = NET.lock();
+    let Some(n) = g.as_mut() else { return };
+    poll_locked(n);
 }
 
-fn poll_locked(n: &mut Net, wake: &mut Vec<Arc<Sock>>) {
+/// Sockets whose state changes are woken by smoltcp itself, through the
+/// wait-queue wakers registered in `Sock::register`.
+fn poll_locked(n: &mut Net) {
     let t = now();
-    let mut changed = false;
     // NAPI-style budget: a burst of frames per pass; leftovers stay pending
     for _ in 0..64 {
-        let r = n.iface.poll(t, &mut n.dev, &mut n.set);
+        let r = { let _s = crate::prof::span(crate::prof::P::IfacePoll); n.iface.poll(t, &mut n.dev, &mut n.set) };
         if let Some(d) = n.dev.0 { d.flush() }
         if r == smoltcp::iface::PollResult::None { break }
-        changed = true;
         if !n.dev.has_rx() { break }
     }
     if n.dev.has_rx() { PENDING.store(true, Ordering::Release); }
@@ -202,10 +198,6 @@ fn poll_locked(n: &mut Net, wake: &mut Vec<Arc<Sock>>) {
         let h = n.orphans[i];
         let st = n.set.get::<tcp::Socket>(h).state();
         if st == tcp::State::Closed || st == tcp::State::TimeWait { n.orphans.swap_remove(i); retire(n, h); } else { i += 1; }
-    }
-    if changed {
-        n.owners.retain(|_, w| match w.upgrade() { Some(s) => { wake.push(s); true } None => false });
-        wake.dedup_by(|a, b| Arc::ptr_eq(a, b));
     }
     // smoltcp's next timer
     let d = match n.iface.poll_delay(t, &n.set) {
@@ -235,7 +227,7 @@ pub fn init(cmdline: &str) {
     } else {
         iface.update_ip_addrs(|a| { let _ = a.push(lo); });
     }
-    *NET.lock() = Some(Net { iface, dev: virt, set: SocketSet::new(Vec::new()), owners: BTreeMap::new(), orphans: Vec::new(), next_port: 49152 + (rand64() % 8192) as u16, deadline: u64::MAX, tcp_pool: Vec::new(), lis_pool: Vec::new() });
+    *NET.lock() = Some(Net { iface, dev: virt, set: SocketSet::new(Vec::new()), orphans: Vec::new(), next_port: 49152 + (rand64() % 8192) as u16, deadline: u64::MAX, tcp_pool: Vec::new(), lis_pool: Vec::new() });
 }
 
 fn parse_ip(cmdline: &str) -> Option<(Ipv4Address, u8, Option<Ipv4Address>)> {
@@ -288,7 +280,6 @@ fn tcp_alloc(n: &mut Net, rb: usize, sb: usize) -> tcp::Socket<'static> {
 
 /// Take a socket out of the set; TCP sockets go back to the pool.
 fn retire(n: &mut Net, h: SocketHandle) {
-    n.owners.remove(&h);
     if let smoltcp::socket::Socket::Tcp(mut t) = n.set.remove(h) {
         t.abort(); // Closed; connect/listen reset the rest on reuse
         let (r, w) = (t.recv_capacity(), t.send_capacity());
@@ -331,7 +322,8 @@ pub struct Sock {
     v6: bool,
     ty: u32,
     st: SpinLock<St>,
-    wq: WaitQueue,
+    wq: Arc<WaitQueue>,
+    waker: core::task::Waker,
     ino: u64,
     me: Weak<Sock>,
 }
@@ -347,15 +339,23 @@ fn flush() { poll(); }
 
 impl Sock {
     fn new(v6: bool, ty: u32) -> Arc<Sock> {
+        let wq = Arc::new(WaitQueue::new());
         Arc::new_cyclic(|me| Sock {
             v6, ty,
             st: SpinLock::new(St { keepidle: 7200, rcvbuf: TCP_BUF as i32, sndbuf: TCP_BUF as i32, ..Default::default() }),
-            wq: WaitQueue::new(), ino: crate::fs::alloc_ino(), me: me.clone(),
+            wq: wq.clone(), waker: core::task::Waker::from(wq), ino: crate::fs::alloc_ino(), me: me.clone(),
         })
     }
     fn arc(&self) -> Arc<Sock> { self.me.upgrade().unwrap() }
 
-    fn register(&self, n: &mut Net, h: SocketHandle) { n.owners.insert(h, self.me.clone()); }
+    /// Make smoltcp wake this socket's queue when the handle's state changes.
+    fn register(&self, n: &mut Net, h: SocketHandle) {
+        match n.set.get_mut::<smoltcp::socket::Socket>(h) {
+            smoltcp::socket::Socket::Tcp(s) => { s.register_recv_waker(&self.waker); s.register_send_waker(&self.waker); }
+            smoltcp::socket::Socket::Udp(s) => { s.register_recv_waker(&self.waker); s.register_send_waker(&self.waker); }
+            _ => {}
+        }
+    }
 
     fn udp_handle(&self, st: &mut St) -> KResult<SocketHandle> {
         if let Some(h) = st.h { return Ok(h) }
@@ -453,7 +453,6 @@ impl Drop for Sock {
         let Some(n) = g.as_mut() else { return };
         for h in st.listen.drain(..) { retire(n, h); }
         if let Some(h) = st.h.take() {
-            n.owners.remove(&h);
             if self.ty == SOCK_STREAM {
                 let s = n.set.get_mut::<tcp::Socket>(h);
                 s.close();
@@ -505,8 +504,8 @@ impl Inode for Sock {
         let nb = f.map(|f| f.nonblock()).unwrap_or(false);
         self.send(&crate::net::SrcIn(src), None, 0, nb)
     }
-    fn poll(&self, _f: &File) -> u32 { softirq(); self.mask() }
-    fn wait_queue(&self) -> Option<&WaitQueue> { Some(&self.wq) }
+    fn poll(&self, _f: &File) -> u32 { softirq(); let _s = crate::prof::span(crate::prof::P::Mask); self.mask() }
+    fn wait_queue(&self) -> Option<&WaitQueue> { Some(&*self.wq) }
     fn ioctl(&self, _f: &File, cmd: u32, arg: u64) -> KResult<i64> {
         match cmd {
             0x541B => { // FIONREAD
@@ -598,7 +597,7 @@ impl Sock {
         }
         flush();
         if nonblock { return Err(EINPROGRESS) }
-        let r = wait_until(&[&self.wq], None, || self.connect_done());
+        let r = wait_until(&[&*self.wq], None, || self.connect_done());
         r?
     }
 
@@ -642,7 +641,7 @@ impl Sock {
 
     fn accept(&self, nonblock: bool) -> KResult<Arc<Sock>> {
         softirq();
-        let h = wait_until(&[&self.wq], None, || {
+        let h = wait_until(&[&*self.wq], None, || {
             let mut st = self.st.lock();
             if !st.listening { return Some(Err(EINVAL)) }
             let idx = with(|n| st.listen.iter().position(|&h| accepted(n.set.get::<tcp::Socket>(h).state()))).ok().flatten();
@@ -676,6 +675,7 @@ impl Sock {
     }
 
     fn send(&self, src: &dyn In, to: Option<Peer>, flags: u32, nonblock: bool) -> KResult<usize> {
+        let _s = crate::prof::span(crate::prof::P::Send);
         let len = src.len();
         if self.ty == SOCK_DGRAM {
             let (h, dst) = {
@@ -688,17 +688,23 @@ impl Sock {
                 (self.udp_bind(&mut st)?, dst)
             };
             if len > 65507 { return Err(EMSGSIZE) }
-            let mut data = vec![0u8; len];
-            src.get(0, &mut data)?;
-            let r = wait_until(&[&self.wq], None, || {
-                match with(|n| n.set.get_mut::<udp::Socket>(h).send_slice(&data, dst)) {
+            // small datagrams go through the stack, not the heap
+            let mut small = core::mem::MaybeUninit::<[u8; 2048]>::uninit();
+            let mut big = Vec::new();
+            let data: &mut [u8] = if len <= 2048 {
+                unsafe { core::slice::from_raw_parts_mut(small.as_mut_ptr() as *mut u8, len) }
+            } else { big.resize(len, 0); &mut big };
+            src.get(0, data)?;
+            let data = &*data;
+            let r = wait_until(&[&*self.wq], None, || {
+                match with(|n| n.set.get_mut::<udp::Socket>(h).send_slice(data, dst)) {
                     Ok(Ok(())) => Some(Ok(len)),
                     Ok(Err(udp::SendError::BufferFull)) => if nonblock { Some(Err(EAGAIN)) } else { None },
                     Ok(Err(udp::SendError::Unaddressable)) => Some(Err(ENETUNREACH)),
                     Err(e) => Some(Err(e)),
                 }
             })?;
-            flush();
+            { let _s = crate::prof::span(crate::prof::P::SendFlush); flush(); }
             return r;
         }
         let h = {
@@ -709,7 +715,7 @@ impl Sock {
         let deadline = { let t = self.st.lock().sndtimeo; (t > 0).then(|| crate::time::now() + t) };
         let mut done = 0;
         while done < len {
-            let r = wait_until(&[&self.wq], deadline, || {
+            let r = wait_until(&[&*self.wq], deadline, || {
                 let r = with(|n| {
                     let s = n.set.get_mut::<tcp::Socket>(h);
                     if !s.may_send() { return Err(if s.state() == tcp::State::Closed { ECONNRESET } else { EPIPE }) }
@@ -739,7 +745,7 @@ impl Sock {
                 done += sent;
                 want -= sent;
             }
-            flush();
+            { let _s = crate::prof::span(crate::prof::P::SendFlush); flush(); }
         }
         Ok(done)
     }
@@ -751,35 +757,34 @@ impl Sock {
 
     /// Returns (bytes copied, full datagram length, source sockaddr).
     fn recv(&self, dst: &mut dyn Out, len: usize, flags: u32, nonblock: bool) -> KResult<(usize, usize, Vec<u8>)> {
+        let _s = crate::prof::span(crate::prof::P::Recv);
         softirq();
         let peek = flags & MSG_PEEK != 0;
         let deadline = { let t = self.st.lock().rcvtimeo; (t > 0).then(|| crate::time::now() + t) };
         if self.ty == SOCK_DGRAM {
             let h = { let mut st = self.st.lock(); self.udp_bind(&mut st)? };
-            let mut buf = vec![0u8; 65536];
-            let r = wait_until(&[&self.wq], deadline, || {
+            // copy the datagram from smoltcp's buffer straight to user memory
+            let r = wait_until(&[&*self.wq], deadline, || {
                 let r = with(|n| {
                     let s = n.set.get_mut::<udp::Socket>(h);
-                    let res = if peek { s.peek_slice(&mut buf).map(|(k, m)| (k, m.endpoint)) } else { s.recv_slice(&mut buf).map(|(k, m)| (k, m.endpoint)) };
-                    res.ok()
+                    let res = if peek { s.peek().map(|(b, m)| (b, m.endpoint)) } else { s.recv().map(|(b, m)| (b, m.endpoint)) };
+                    res.ok().map(|(b, from)| { let k = b.len().min(len); dst.put(0, &b[..k]).map(|()| (k, b.len(), from)) })
                 });
                 match r {
-                    Ok(Some(x)) => Some(Ok(x)),
+                    Ok(Some(x)) => Some(x),
                     Ok(None) => if nonblock { Some(Err(EAGAIN)) } else { None },
                     Err(e) => Some(Err(e)),
                 }
             });
-            let (n, from) = match r { Ok(x) => x?, Err(ETIMEDOUT) => return Err(EAGAIN), Err(e) => return Err(e) };
-            let k = n.min(len);
-            dst.put(0, &buf[..k])?;
+            let (k, n, from) = match r { Ok(x) => x?, Err(ETIMEDOUT) => return Err(EAGAIN), Err(e) => return Err(e) };
             return Ok((k, n, self.sockaddr(Some(from), None)));
         }
         let h = match self.st.lock().h { Some(h) => h, None => return Err(ENOTCONN) };
         let waitall = flags & MSG_WAITALL != 0 && !peek;
         let mut done = 0;
-        let mut chunk = [0u8; 4096];
+        let mut chunk = core::mem::MaybeUninit::<[u8; 4096]>::uninit();
         loop {
-            let r = wait_until(&[&self.wq], deadline, || {
+            let r = wait_until(&[&*self.wq], deadline, || {
                 if self.st.lock().shut_rd { return Some(Ok(0usize)) }
                 let r = with(|n| {
                     let s = n.set.get_mut::<tcp::Socket>(h);
@@ -803,8 +808,9 @@ impl Sock {
             let mut want = avail.min(len - done);
             while want > 0 {
                 let got = if peek {
-                    let n = want.min(chunk.len());
-                    let g = with(|nn| nn.set.get_mut::<tcp::Socket>(h).peek_slice(&mut chunk[..n]).unwrap_or(0))?;
+                    let n = want.min(4096);
+                    let chunk = unsafe { core::slice::from_raw_parts_mut(chunk.as_mut_ptr() as *mut u8, n) };
+                    let g = with(|nn| nn.set.get_mut::<tcp::Socket>(h).peek_slice(chunk).unwrap_or(0))?;
                     dst.put(done, &chunk[..g])?;
                     g
                 } else {
@@ -822,8 +828,11 @@ impl Sock {
             }
             if done == len || !waitall || peek { break }
         }
-        // window update goes out now rather than at the next interrupt
-        if !peek && done > 0 { flush(); }
+        // a window update worth sending goes out now rather than at the next
+        // interrupt; small reads leave the window as it was and need no poll
+        if !peek && done > 0 && with(|n| n.set.get::<tcp::Socket>(h).window_to_update()).unwrap_or(false) {
+            let _s = crate::prof::span(crate::prof::P::RecvFlush); flush();
+        }
         Ok((done, done, Vec::new()))
     }
 

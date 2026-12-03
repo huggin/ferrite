@@ -159,6 +159,7 @@ pub fn init_idle(idle: Arc<Task>) {
 /// (matches Linux `sched_child_runs_first = 0`: newly forked `State::New`
 /// tasks start at the parent's vruntime and do not preempt immediately).
 pub fn wake(t: &Arc<Task>) {
+    let _s = crate::prof::span(crate::prof::P::Wake);
     let mut rq = RQ.lock();
     let s = t.state();
     if s == State::Sleeping || s == State::New {
@@ -207,6 +208,7 @@ extern "C" fn finish_task_entry() {
 }
 
 pub fn schedule() {
+    let t_in = crate::prof::tsc();
     let irq = cpu::irq_save();
     NEED_RESCHED.store(false, Ordering::Relaxed);
     let now_ns = crate::time::now();
@@ -273,10 +275,14 @@ pub fn schedule() {
     gdt::percpu().current = next_ptr as u64;
     unsafe {
         PREV_DROP = prev_ptr;
+        let t = crate::prof::tsc();
+        crate::prof::add(crate::prof::P::SchedPre, t - t_in);
+        crate::prof::SWITCH_AT.store(t, Ordering::Relaxed);
         switch_stack(prev.ctx_rsp.get(), *n.ctx_rsp.get());
     }
     finish_switch();
     cpu::irq_restore(irq);
+    if crate::prof::ON { crate::prof::add(crate::prof::P::SchedPost, crate::prof::tsc() - crate::prof::SWITCH_AT.load(Ordering::Relaxed)); }
 }
 
 /// Idle loop for the boot context.

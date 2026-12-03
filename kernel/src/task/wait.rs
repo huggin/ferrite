@@ -68,6 +68,12 @@ impl WaitQueue {
     pub fn is_empty(&self) -> bool { self.waiters.load(Ordering::Acquire) == 0 }
 }
 
+/// A wait queue as a `Waker`: smoltcp sockets wake their owner's queue directly.
+impl alloc::task::Wake for WaitQueue {
+    fn wake(self: Arc<Self>) { self.wake_all() }
+    fn wake_by_ref(self: &Arc<Self>) { self.wake_all() }
+}
+
 /// Sleep on `wq` until `cond` yields a value. Interruptible by signals
 /// (returns ERESTARTSYS) and, if `deadline` is set, by the clock (ETIMEDOUT).
 pub fn wait_until<R>(wqs: &[&WaitQueue], deadline: Option<u64>, mut cond: impl FnMut() -> Option<R>) -> KResult<R> {
@@ -80,13 +86,16 @@ pub fn wait_until<R>(wqs: &[&WaitQueue], deadline: Option<u64>, mut cond: impl F
         let flag = timed_out.clone().unwrap();
         crate::time::add_timer(d, alloc::boxed::Box::new(move || { flag.store(true, core::sync::atomic::Ordering::Release); sched::wake(&t); }))
     });
+    let mut spins = 0;
     let r = loop {
+        if spins > 0 { crate::prof::add(crate::prof::P::Respin, 0); }
+        spins += 1;
         cur.set_state(State::Sleeping);
         for w in wqs { w.add(&cur); }
         if let Some(r) = cond() { break Ok(r) }
         if cur.signal_pending() { break Err(ERESTARTSYS) }
         if timed_out.as_ref().map(|f| f.load(core::sync::atomic::Ordering::Acquire)).unwrap_or(false) { break Err(ETIMEDOUT) }
-        sched::schedule();
+        { let _s = crate::prof::span(crate::prof::P::Blocked); sched::schedule(); }
     };
     cur.set_state(State::Running);
     for w in wqs { w.remove(&cur); }

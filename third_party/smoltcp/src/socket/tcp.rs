@@ -2412,7 +2412,7 @@ impl<'a> Socket<'a> {
     /// more data can be sent. According to the Linux kernel implementation, "significant" means
     /// doubling the receive window. The Linux kernel implementation can be found at
     /// <https://elixir.bootlin.com/linux/v6.9.9/source/net/ipv4/tcp.c#L1472>.
-    fn window_to_update(&self) -> bool {
+    pub fn window_to_update(&self) -> bool {
         match self.state {
             State::SynSent
             | State::SynReceived

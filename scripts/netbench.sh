@@ -13,7 +13,7 @@ VCPU=${VCPU:-4}; VHOST=${VHOST:-6}; SRV=${SRV:-8}
 NS=fbench; TAP=ftap0; ME=$(id -un)
 TOOLS=build/tools
 [ -x $TOOLS/netperf/src/netperf ] && [ -x $TOOLS/iperf/src/iperf3 ] || { echo "build netperf/iperf3 under $TOOLS first"; exit 1; }
-cargo build -q --release
+cargo build -q --release $CARGO_FLAGS
 setup() {
   sudo ip netns add $NS 2>/dev/null || true
   sudo ip netns exec $NS ip link set lo up

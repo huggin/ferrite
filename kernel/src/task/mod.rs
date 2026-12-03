@@ -366,6 +366,7 @@ fn exit_to_user_slow(f: &mut TrapFrame) {
         cpu::irq_disable();
         if sched::need_resched() {
             cpu::irq_enable();
+            crate::prof::add(crate::prof::P::Preempt, 0);
             sched::schedule();
             continue;
         }

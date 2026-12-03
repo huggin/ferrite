@@ -27,7 +27,9 @@ impl WakerRegistration {
     }
 
     /// Wake the registered waker, if any.
+    /// ferrite: the waker stays registered (wake_by_ref), so a socket's
+    /// wait queue hears every readiness change without re-registering.
     pub fn wake(&mut self) {
-        self.waker.take().map(|w| w.wake());
+        if let Some(w) = &self.waker { w.wake_by_ref() }
     }
 }

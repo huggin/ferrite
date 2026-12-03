@@ -428,6 +428,7 @@ pub fn sys_getcpu(cpu: u64, node: u64) -> R {
 }
 
 pub fn sys_reboot(m1: u32, m2: u32, cmd: u32) -> R {
+    crate::prof::dump();
     if m1 != 0xfee1dead || ![672274793, 85072278, 369367448, 537993216].contains(&m2) { return Err(EINVAL) }
     match cmd {
         0x4321FEDC | 0xCDEF0123 => crate::power::poweroff(0),
