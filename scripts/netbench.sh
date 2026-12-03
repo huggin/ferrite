@@ -36,9 +36,9 @@ net-up
 H=10.99.0.1
 echo "@@BEGIN"
 ${TESTS:-
-for t in TCP_RR TCP_CRR; do printf "%s\t" \$t; netperf -H \$H -t \$t -l $T -P 0 -- -o THROUGHPUT,MEAN_LATENCY 2>&1 | tail -1; done
-for t in TCP_STREAM TCP_MAERTS; do printf "%s\t" \$t; netperf -H \$H -t \$t -l $T -P 0 -- -o THROUGHPUT 2>&1 | tail -1; done
-printf "UDP_RR\t"; netperf -H \$H -t UDP_RR -l $T -P 0 -- -o THROUGHPUT,MEAN_LATENCY 2>&1 | tail -1
+for t in TCP_RR TCP_CRR; do printf "%s=" \$t; netperf -H \$H -t \$t -l $T -P 0 -- -o THROUGHPUT,MEAN_LATENCY 2>&1 | tail -1; done
+for t in TCP_STREAM TCP_MAERTS; do printf "%s=" \$t; netperf -H \$H -t \$t -l $T -P 0 -- -o THROUGHPUT 2>&1 | tail -1; done
+printf "UDP_RR="; netperf -H \$H -t UDP_RR -l $T -P 0 -- -o THROUGHPUT,MEAN_LATENCY 2>&1 | tail -1
 }
 echo "@@END"
 poweroff -f

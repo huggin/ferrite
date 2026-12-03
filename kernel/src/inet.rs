@@ -32,7 +32,9 @@ const MSG_NOSIGNAL: u32 = 0x4000;
 const POLLIN: u32 = 1; const POLLOUT: u32 = 4; const POLLERR: u32 = 8; const POLLHUP: u32 = 0x10;
 const POLLRDNORM: u32 = 0x40; const POLLWRNORM: u32 = 0x100; const POLLRDHUP: u32 = 0x2000;
 
-const TCP_BUF: usize = 256 * 1024;
+/// Default TCP buffer per direction. 256 KiB capped vhost throughput at
+/// ~60 Gbit/s (window-limited); 1 MiB reached ~87 and 4 MiB gave no more.
+const TCP_BUF: usize = 1024 * 1024;
 const UDP_PKTS: usize = 64;
 const UDP_BUF: usize = 256 * 1024;
 const LISTEN_POOL: usize = 8;
@@ -198,7 +200,8 @@ fn parse_ip(cmdline: &str) -> Option<(Ipv4Address, u8, Option<Ipv4Address>)> {
     Some((a, pre, gw))
 }
 
-const POOL_MAX: usize = 64;
+/// Pooled sockets per size: 16 x 2 MiB for connections, 16 x 128 KiB for listeners.
+const POOL_MAX: usize = 16;
 
 /// A TCP socket with `rb`/`sb` byte buffers, from the pool when sizes match.
 /// TCP timestamp clock (RFC 7323): microseconds since boot, as Linux's
