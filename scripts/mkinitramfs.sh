@@ -40,7 +40,22 @@ for b in $BINS; do
           for l in /usr/lib/libnss_dns.so.2 /usr/lib/libnss_files.so.2 /usr/lib/libresolv.so.2; do [ -e "$l" ] && cp -L "$l" "$ROOT"/usr/lib/; done ;;
   esac
 done
+# ONLY=<glob>: keep only tests whose name (without .sh) matches the glob.
+if [ -n "${ONLY:-}" ]; then
+  for f in "$ROOT"/tests/*; do
+    n=$(basename "$f"); n=${n%.sh}
+    case "$n" in $ONLY) ;; *) rm -f "$f";; esac
+  done
+fi
+# AFTER=<file name>: keep only tests that sort after it (compare.sh resumes
+# past a test that hung the kernel this way).
+if [ -n "${AFTER:-}" ]; then
+  for n in $(ls "$ROOT"/tests | LC_ALL=C sort | LC_ALL=C awk -v a="$AFTER" '$0 <= a'); do
+    rm -f "$ROOT/tests/$n"
+  done
+fi
 echo "root:x:0:0:root:/root:/bin/sh" > "$ROOT"/etc/passwd
 echo "root:x:0:" > "$ROOT"/etc/group
 if [ -n "$INIT" ]; then cp "$INIT" "$ROOT"/init; chmod +x "$ROOT"/init; fi
-(cd "$ROOT" && find . | sort | cpio -o -H newc --quiet) > "$OUT"
+chmod 755 "$ROOT"
+(cd "$ROOT" && find . | sort | cpio -o -H newc -R 0:0 --quiet) > "$OUT"
