@@ -36,6 +36,8 @@ pub struct Process {
     pub shared_pending: AtomicU64,
     pub stopped: AtomicU32,
     pub stop_wq: WaitQueue,
+    /// Parent's pid, kept beside `inner.parent` for a lock-free getppid.
+    ppid: core::sync::atomic::AtomicI32,
 }
 
 static PROCS: SpinLock<BTreeMap<i32, Weak<Process>>> = SpinLock::new(BTreeMap::new());
@@ -60,8 +62,9 @@ fn default_rlimits() -> [(u64, u64); 16] {
 
 impl Process {
     pub fn new(pid: i32, parent: Weak<Process>, pgid: i32, sid: i32) -> Arc<Process> {
+        let ppid = parent.upgrade().map(|p| p.pid).unwrap_or(0);
         let p = Arc::new(Process {
-            pid,
+            pid, ppid: core::sync::atomic::AtomicI32::new(ppid),
             inner: SpinLock::new(ProcInner {
                 parent, children: Vec::new(), threads: Vec::new(), pgid, sid, exit_status: None, exit_signal: 17,
                 group_exiting: None, creds: Creds::default(), stop_report: None, rlimits: default_rlimits(), cutime: 0, ctty: false,
@@ -77,7 +80,7 @@ impl Process {
     }
     pub fn pgid(&self) -> i32 { self.inner.lock().pgid }
     pub fn sid(&self) -> i32 { self.inner.lock().sid }
-    pub fn ppid(&self) -> i32 { self.inner.lock().parent.upgrade().map(|p| p.pid).unwrap_or(0) }
+    #[inline] pub fn ppid(&self) -> i32 { self.ppid.load(Ordering::Relaxed) }
     pub fn creds(&self) -> Creds { self.inner.lock().creds }
 }
 impl Drop for Process {
@@ -215,6 +218,7 @@ fn exit_process(proc: &Arc<Process>, status: i32) {
             let mut ii = init.inner.lock();
             for c in children {
                 c.inner.lock().parent = Arc::downgrade(init);
+                c.ppid.store(init.pid, Ordering::Relaxed);
                 if c.inner.lock().exit_status.is_some() { zombie_to_init = true; }
                 ii.children.push(c);
             }

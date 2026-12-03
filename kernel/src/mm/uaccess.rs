@@ -113,9 +113,14 @@ pub fn cmpxchg32(addr: u64, expected: u32, new: u32) -> KResult<u32> {
 
 /// Read a NUL-terminated string (without the NUL), at most `max` bytes.
 pub fn read_cstr(addr: u64, max: usize) -> KResult<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut a = addr;
+    // common case: short string within one page, one exact allocation
     let mut buf = [0u8; 256];
+    let n = (4096 - (addr & 4095) as usize).min(buf.len());
+    copy_from_user(&mut buf[..n], addr)?;
+    if let Some(z) = buf[..n].iter().position(|&b| b == 0) { return Ok(buf[..z].to_vec()) }
+    let mut out = Vec::with_capacity(512);
+    out.extend_from_slice(&buf[..n]);
+    let mut a = addr + n as u64;
     loop {
         let to_page = 4096 - (a & 4095) as usize;
         let n = to_page.min(buf.len());

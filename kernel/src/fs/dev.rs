@@ -14,7 +14,12 @@ impl Inode for Mem {
         Stat { dev: 5, ino: self.ino, mode: S_IFCHR | 0o666, nlink: 1, rdev: mkdev(1, minor), blksize: 4096, ..Default::default() }
     }
     fn seekable(&self) -> bool { true }
+    fn kind(&self) -> u32 { S_IFCHR }
     fn read_at(&self, _off: u64, buf: &mut IoBuf, _f: Option<&File>) -> KResult<usize> {
+        if let (1 | 2, IoBuf::U(a, n)) = (self.kind, &*buf) {
+            crate::mm::uaccess::clear_user(*a, *n)?;
+            return Ok(*n);
+        }
         match self.kind {
             0 => Ok(0),
             3 | 4 => {

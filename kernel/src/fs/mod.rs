@@ -104,7 +104,9 @@ pub fn dt_of(mode: u32) -> u8 {
 pub trait Inode: Send + Sync + Any {
     fn stat(&self) -> Stat;
     fn mode(&self) -> u32 { self.stat().mode }
-    fn is_dir(&self) -> bool { self.mode() & S_IFMT == S_IFDIR }
+    /// File type bits (S_IFMT); never changes over an inode's life.
+    fn kind(&self) -> u32 { self.mode() & S_IFMT }
+    fn is_dir(&self) -> bool { self.kind() == S_IFDIR }
 
     fn read_at(&self, off: u64, buf: &mut IoBuf, file: Option<&File>) -> KResult<usize> { Err(EINVAL) }
     fn write_at(&self, off: u64, src: &IoSrc, file: Option<&File>) -> KResult<usize> { Err(EINVAL) }
@@ -165,7 +167,8 @@ impl File {
 
     pub fn read(&self, buf: &mut IoBuf) -> KResult<usize> {
         if !self.readable() { return Err(EBADF) }
-        if !self.inode.seekable() { return self.inode.read_at(0, buf, Some(self)) }
+        // character devices ignore the file position (as Linux's do)
+        if !self.inode.seekable() || self.inode.kind() == S_IFCHR { return self.inode.read_at(0, buf, Some(self)) }
         let mut pos = self.pos.lock();
         let n = self.inode.read_at(*pos, buf, Some(self))?;
         *pos += n as u64;
@@ -173,7 +176,7 @@ impl File {
     }
     pub fn write(&self, src: &IoSrc) -> KResult<usize> {
         if !self.writable() { return Err(EBADF) }
-        if !self.inode.seekable() { return self.inode.write_at(0, src, Some(self)) }
+        if !self.inode.seekable() || self.inode.kind() == S_IFCHR { return self.inode.write_at(0, src, Some(self)) }
         let mut pos = self.pos.lock();
         if self.flags() & O_APPEND != 0 { *pos = self.inode.stat().size; }
         let n = self.inode.write_at(*pos, src, Some(self))?;
@@ -223,17 +226,19 @@ impl FdTable {
 
 struct Mount { root: Arc<dyn Inode>, mountpoint: Arc<dyn Inode>, path: Vec<u8>, fstype: &'static str, source: Vec<u8> }
 static MOUNTS: SpinLock<Vec<Mount>> = SpinLock::new(Vec::new());
-static ROOT: SpinLock<Option<Arc<dyn Inode>>> = SpinLock::new(None);
+static ROOT: crate::sync::Once<Arc<dyn Inode>> = crate::sync::Once::new();
 
-pub fn root() -> Arc<dyn Inode> { ROOT.lock().clone().unwrap() }
-pub fn set_root(r: Arc<dyn Inode>) { *ROOT.lock() = Some(r); }
+#[inline] pub fn root() -> Arc<dyn Inode> { ROOT.get().clone() }
+pub fn set_root(r: Arc<dyn Inode>) { ROOT.set(r); }
 
 fn same(a: &Arc<dyn Inode>, b: &Arc<dyn Inode>) -> bool { Arc::as_ptr(a) as *const u8 == Arc::as_ptr(b) as *const u8 }
 
 pub fn mount(path: &[u8], root: Arc<dyn Inode>, fstype: &'static str, source: &[u8]) -> KResult<()> {
     let (mp, canon) = resolve(None, path, true)?;
     if !mp.is_dir() { return Err(ENOTDIR) }
-    MOUNTS.lock().push(Mount { root, mountpoint: mp, path: canon, fstype, source: source.to_vec() });
+    let mut m = MOUNTS.lock();
+    m.push(Mount { root, mountpoint: mp, path: canon, fstype, source: source.to_vec() });
+    publish_mountpoints(&m);
     Ok(())
 }
 pub fn umount(path: &[u8]) -> KResult<()> {
@@ -241,6 +246,7 @@ pub fn umount(path: &[u8]) -> KResult<()> {
     let mut m = MOUNTS.lock();
     let i = m.iter().rposition(|x| x.path == canon).ok_or(EINVAL)?;
     m.remove(i);
+    publish_mountpoints(&m);
     Ok(())
 }
 pub fn mounts_text() -> Vec<u8> {
@@ -254,7 +260,20 @@ pub fn mounts_text() -> Vec<u8> {
     }
     s
 }
+/// Addresses of every mountpoint inode, readable without the mount lock:
+/// most lookups hit no mountpoint and skip MOUNTS entirely.
+static MP_SET: [core::sync::atomic::AtomicUsize; 64] = [const { core::sync::atomic::AtomicUsize::new(0) }; 64];
+fn publish_mountpoints(m: &[Mount]) {
+    use core::sync::atomic::Ordering::Release;
+    for (i, slot) in MP_SET.iter().enumerate() {
+        // more than 64 mounts: usize::MAX forces the slow path
+        let v = if m.len() > MP_SET.len() { usize::MAX } else { m.get(i).map(|x| Arc::as_ptr(&x.mountpoint) as *const u8 as usize).unwrap_or(0) };
+        slot.store(v, Release);
+    }
+}
 fn mounted_on(i: &Arc<dyn Inode>) -> Option<Arc<dyn Inode>> {
+    let me = Arc::as_ptr(i) as *const u8 as usize;
+    if !MP_SET.iter().any(|s| { let v = s.load(core::sync::atomic::Ordering::Acquire); v == me || v == usize::MAX }) { return None }
     MOUNTS.lock().iter().rev().find(|m| same(&m.mountpoint, i)).map(|m| m.root.clone())
 }
 fn mountpoint_of(root: &Arc<dyn Inode>) -> Option<Arc<dyn Inode>> {
@@ -268,47 +287,59 @@ pub const AT_FDCWD: i32 = -100;
 
 /// Resolve `path`. Returns the inode and its canonical absolute path.
 pub fn resolve(start: Option<Start>, path: &[u8], follow: bool) -> KResult<(Arc<dyn Inode>, Vec<u8>)> {
-    resolve_depth(start, path, follow, 0)
+    let (i, p) = resolve_depth(start, path, follow, 0, true)?;
+    Ok((i, p))
+}
+/// Resolve without building the canonical path (stat, access, ...).
+pub fn resolve_inode(start: Option<Start>, path: &[u8], follow: bool) -> KResult<Arc<dyn Inode>> {
+    Ok(resolve_depth(start, path, follow, 0, false)?.0)
 }
 
-fn resolve_depth(start: Option<Start>, path: &[u8], follow: bool, depth: u32) -> KResult<(Arc<dyn Inode>, Vec<u8>)> {
+fn resolve_depth(start: Option<Start>, path: &[u8], follow: bool, depth: u32, want_path: bool) -> KResult<(Arc<dyn Inode>, Vec<u8>)> {
     if path.is_empty() { return Err(ENOENT) }
     if depth > 40 { return Err(ELOOP) }
+    let root = root();
     let (mut cur, mut cpath) = if path[0] == b'/' {
-        (root(), Vec::from(&b"/"[..]))
+        (root.clone(), if want_path { let mut v = Vec::with_capacity(path.len() + 1); v.push(b'/'); v } else { Vec::new() })
     } else {
         match start {
-            Some(s) => (s.inode, s.path),
-            None => { let (i, p) = crate::task::current().cwd(); (i, p) }
+            Some(s) => (s.inode, if want_path { s.path } else { Vec::new() }),
+            None => { let (i, p) = crate::task::current().cwd(); (i, if want_path { p } else { Vec::new() }) }
         }
     };
-    let comps: Vec<&[u8]> = path.split(|&c| c == b'/').filter(|c| !c.is_empty()).collect();
-    let n = comps.len();
-    for (idx, comp) in comps.iter().enumerate() {
-        let last = idx + 1 == n;
+    let mut rest = path;
+    loop {
+        while rest.first() == Some(&b'/') { rest = &rest[1..]; }
+        if rest.is_empty() { break }
+        let end = rest.iter().position(|&c| c == b'/').unwrap_or(rest.len());
+        let comp = &rest[..end];
+        rest = &rest[end..];
+        let last = rest.iter().all(|&c| c == b'/');
         if !cur.is_dir() { return Err(ENOTDIR) }
-        if *comp == b"." { continue }
-        if *comp == b".." {
-            if cpath == b"/" { continue }
+        if comp == b"." { continue }
+        if comp == b".." {
+            if same(&cur, &root) { continue }
             // crossing out of a mounted fs
             let mut c = cur.clone();
             while let Some(mp) = mountpoint_of(&c) { c = mp; }
-            cur = c.parent().unwrap_or_else(root);
-            if let Some(p) = cpath.iter().rposition(|&b| b == b'/') { cpath.truncate(p.max(1)); }
+            cur = c.parent().unwrap_or_else(|| root.clone());
+            if want_path { if let Some(p) = cpath.iter().rposition(|&b| b == b'/') { cpath.truncate(p.max(1)); } }
             continue;
         }
         if comp.len() > 255 { return Err(ENAMETOOLONG) }
         let mut next = cur.lookup(comp)?;
         if let Some(r) = mounted_on(&next) { next = r; }
-        if next.mode() & S_IFMT == S_IFLNK && (!last || follow) {
+        if next.kind() == S_IFLNK && (!last || follow) {
             let target = next.readlink()?;
-            let (t, tp) = resolve_depth(Some(Start { inode: cur.clone(), path: cpath.clone() }), &target, true, depth + 1)?;
+            let (t, tp) = resolve_depth(Some(Start { inode: cur.clone(), path: cpath.clone() }), &target, true, depth + 1, want_path)?;
             cur = t; cpath = tp;
             continue;
         }
         cur = next;
-        if cpath.len() > 1 { cpath.push(b'/'); }
-        cpath.extend_from_slice(comp);
+        if want_path {
+            if cpath.len() > 1 { cpath.push(b'/'); }
+            cpath.extend_from_slice(comp);
+        }
     }
     if path.ends_with(b"/") && !cur.is_dir() { return Err(ENOTDIR) }
     Ok((cur, cpath))

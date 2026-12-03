@@ -63,6 +63,7 @@ impl Drop for TmpFile {
 impl Inode for TmpFile {
     fn stat(&self) -> Stat { let size = self.data.lock().size; self.meta.lock().stat(size) }
     fn mode(&self) -> u32 { self.meta.lock().mode }
+    fn kind(&self) -> u32 { S_IFREG }
 
     fn read_at(&self, off: u64, buf: &mut IoBuf, _f: Option<&File>) -> KResult<usize> {
         let mut done = 0usize;
@@ -194,6 +195,7 @@ impl TmpDir {
 impl Inode for TmpDir {
     fn stat(&self) -> Stat { self.meta.lock().stat(4096) }
     fn mode(&self) -> u32 { self.meta.lock().mode }
+    fn kind(&self) -> u32 { S_IFDIR }
     fn seekable(&self) -> bool { true }
     fn lookup(&self, name: &[u8]) -> KResult<Arc<dyn Inode>> {
         self.entries.lock().get(name).cloned().ok_or(ENOENT)
@@ -313,6 +315,7 @@ impl Symlink {
 impl Inode for Symlink {
     fn stat(&self) -> Stat { self.meta.lock().stat(self.target.len() as u64) }
     fn readlink(&self) -> KResult<Vec<u8>> { Ok(self.target.clone()) }
+    fn kind(&self) -> u32 { S_IFLNK }
     meta_ops!();
 }
 

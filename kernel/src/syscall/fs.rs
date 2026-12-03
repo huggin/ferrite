@@ -24,6 +24,12 @@ pub fn start_at(dirfd: i32, path: &[u8]) -> KResult<Option<Start>> {
     Ok(Some(Start { inode: f.inode.clone(), path: f.path.clone() }))
 }
 
+/// Like `lookup_at` without the canonical path.
+fn inode_at(dirfd: i32, path: &[u8], flags: u32) -> KResult<Arc<dyn Inode>> {
+    if path.is_empty() || (dirfd != AT_FDCWD && path.first() != Some(&b'/')) { return Ok(lookup_at(dirfd, path, flags)?.0) }
+    fs::resolve_inode(None, path, flags & AT_SYMLINK_NOFOLLOW == 0)
+}
+
 /// Resolve (dirfd, path) honoring AT_EMPTY_PATH.
 fn lookup_at(dirfd: i32, path: &[u8], flags: u32) -> KResult<(Arc<dyn Inode>, Vec<u8>)> {
     if path.is_empty() {
@@ -149,8 +155,8 @@ pub fn open_path(dirfd: i32, p: &[u8], flags: u32, mode: u32) -> KResult<Arc<Fil
         let target = l.file.inode.clone();
         return File::new(target, flags, l.file.path.clone());
     }
-    let rdev = inode.stat().rdev;
     let is_chr = m == S_IFCHR;
+    let rdev = if is_chr { inode.stat().rdev } else { 0 };
     let target = match inode.clone().open_target() { Some(r) => r?, None => inode.clone() };
     if flags & O_TRUNC != 0 && acc != O_RDONLY && m == S_IFREG { target.truncate(0)?; }
     let f = File::new(target, flags, canon)?;
@@ -313,14 +319,14 @@ pub fn sys_fstat(fd: i32, buf: u64) -> R { let f = file(fd)?; put_stat(buf, &f.i
 
 pub fn sys_fstatat(dirfd: i32, path: u64, buf: u64, flags: u32) -> R {
     let p = path_arg(path)?;
-    let (i, _) = lookup_at(dirfd, &p, flags)?;
+    let i = inode_at(dirfd, &p, flags)?;
     put_stat(buf, &i.stat())?;
     Ok(0)
 }
 
 pub fn sys_statx(dirfd: i32, path: u64, flags: u32, _mask: u32, buf: u64) -> R {
     let p = path_arg(path)?;
-    let (i, _) = lookup_at(dirfd, &p, flags)?;
+    let i = inode_at(dirfd, &p, flags)?;
     let s = i.stat();
     let mut b = [0u8; 256];
     let w32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_ne_bytes());
@@ -484,7 +490,7 @@ pub fn sys_fchmodat(dirfd: i32, path: u64, mode: u32) -> R {
 pub fn sys_fchmod(fd: i32, mode: u32) -> R { file(fd)?.inode.set_mode(mode)?; Ok(0) }
 pub fn sys_fchownat(dirfd: i32, path: u64, uid: u32, gid: u32, flags: u32) -> R {
     let p = path_arg(path)?;
-    let (i, _) = lookup_at(dirfd, &p, flags)?;
+    let i = inode_at(dirfd, &p, flags)?;
     i.set_owner(uid, gid)?; Ok(0)
 }
 pub fn sys_fchown(fd: i32, uid: u32, gid: u32) -> R { file(fd)?.inode.set_owner(uid, gid)?; Ok(0) }
