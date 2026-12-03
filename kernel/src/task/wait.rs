@@ -5,16 +5,20 @@ use crate::errno::*;
 use crate::sync::SpinLock;
 use super::{current_arc, sched, Task, State};
 
-pub struct WaitQueue { q: SpinLock<VecDeque<Arc<Task>>> }
+/// `generation` counts wakeups; edge-triggered epoll reports an item only
+/// when its queue has been woken since the last report.
+pub struct WaitQueue { q: SpinLock<VecDeque<Arc<Task>>>, generation: core::sync::atomic::AtomicU64 }
 
 impl WaitQueue {
-    pub const fn new() -> Self { Self { q: SpinLock::new(VecDeque::new()) } }
+    pub const fn new() -> Self { Self { q: SpinLock::new(VecDeque::new()), generation: core::sync::atomic::AtomicU64::new(0) } }
+    #[inline] pub fn generation(&self) -> u64 { self.generation.load(core::sync::atomic::Ordering::Acquire) }
     pub fn add(&self, t: &Arc<Task>) {
         let mut q = self.q.lock();
         if !q.iter().any(|x| Arc::ptr_eq(x, t)) { q.push_back(t.clone()); }
     }
     pub fn remove(&self, t: &Arc<Task>) { self.q.lock().retain(|x| !Arc::ptr_eq(x, t)); }
     pub fn wake_all(&self) {
+        self.generation.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
         let mut q = self.q.lock();
         if q.is_empty() { return }
         let v: VecDeque<Arc<Task>> = core::mem::take(&mut *q);
@@ -22,6 +26,7 @@ impl WaitQueue {
         for t in v { sched::wake(&t); }
     }
     pub fn wake_one(&self) {
+        self.generation.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
         let t = self.q.lock().pop_front();
         if let Some(t) = t { sched::wake(&t); }
     }

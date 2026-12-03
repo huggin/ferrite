@@ -126,14 +126,20 @@ pub fn sys_pselect6(n: i32, rd: u64, wr: u64, ex: u64, tmo: u64, sig: u64) -> R 
 
 // ---------------- epoll ----------------
 
-struct Interest { file: Arc<File>, events: u32, data: u64, disabled: bool }
+/// An epoll registration. It holds the file weakly, like Linux: closing the
+/// last descriptor of a watched file closes it and drops the registration.
+struct Interest { file: alloc::sync::Weak<File>, events: u32, data: u64, disabled: bool, seen: u64 }
+const EPOLLET: u32 = 1 << 31;
 pub struct Epoll { items: SpinLock<BTreeMap<i32, Interest>>, wq: WaitQueue, ino: u64 }
 impl Inode for Epoll {
     fn stat(&self) -> Stat { Stat { dev: 11, ino: self.ino, mode: 0o600, nlink: 1, ..Default::default() } }
     fn seekable(&self) -> bool { false }
     fn poll(&self, _f: &File) -> u32 {
         let items = self.items.lock();
-        for it in items.values() { if !it.disabled && it.file.inode.poll(&it.file) & it.events != 0 { return POLLIN } }
+        for it in items.values() {
+            if it.disabled { continue }
+            if let Some(f) = it.file.upgrade() { if f.inode.poll(&f) & it.events != 0 { return POLLIN } }
+        }
         0
     }
     fn wait_queue(&self) -> Option<&WaitQueue> { Some(&self.wq) }
@@ -166,11 +172,14 @@ pub fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, ev: u64) -> R {
             let data = u64::from_ne_bytes(e[4..12].try_into().unwrap());
             if op == 1 && items.contains_key(&fd) { return Err(EEXIST) }
             if op == 3 && !items.contains_key(&fd) { return Err(ENOENT) }
-            items.insert(fd, Interest { file: target, events: events | POLLERR | POLLHUP, data, disabled: false });
+            let seen = target.inode.wait_queue().map(|w| w.generation().wrapping_sub(1)).unwrap_or(0);
+            items.insert(fd, Interest { file: Arc::downgrade(&target), events: events | POLLERR | POLLHUP, data, disabled: false, seen });
         }
         2 => { items.remove(&fd).ok_or(ENOENT)?; }
         _ => return Err(EINVAL),
     }
+    drop(items);
+    ep.wq.wake_all();
     Ok(0)
 }
 
@@ -190,19 +199,27 @@ fn epoll_wait_deadline(epfd: i32, evs: u64, max: i32, deadline: Option<u64>, mas
     let collect = || -> Vec<(u32, u64)> {
         let mut items = ep.items.lock();
         let mut out = Vec::new();
+        items.retain(|_, it| it.file.strong_count() > 0);
         for it in items.values_mut() {
             if it.disabled { continue }
-            let r = it.file.inode.poll(&it.file) & it.events;
-            if r != 0 {
-                out.push((r, it.data));
-                if it.events & EPOLLONESHOT != 0 { it.disabled = true; }
-                if out.len() >= max as usize { break }
+            let Some(f) = it.file.upgrade() else { continue };
+            let r = f.inode.poll(&f) & it.events;
+            if r == 0 { continue }
+            if it.events & EPOLLET != 0 {
+                // edge-triggered: only if the file's queue was woken since we last reported it
+                let g = f.inode.wait_queue().map(|w| w.generation()).unwrap_or(it.seen.wrapping_add(1));
+                if g == it.seen { continue }
+                it.seen = g;
             }
+            out.push((r, it.data));
+            if it.events & EPOLLONESHOT != 0 { it.disabled = true; }
+            if out.len() >= max as usize { break }
         }
         out
     };
-    let wqs_owned: Vec<Arc<File>> = ep.items.lock().values().map(|i| i.file.clone()).collect();
-    let mut wqs: Vec<&WaitQueue> = wqs_owned.iter().filter_map(|f| f.inode.wait_queue()).collect();
+    // wait on the inodes' queues without keeping the files open
+    let wqs_owned: Vec<Arc<dyn Inode>> = ep.items.lock().values().filter_map(|i| i.file.upgrade().map(|f| f.inode.clone())).collect();
+    let mut wqs: Vec<&WaitQueue> = wqs_owned.iter().filter_map(|i| i.wait_queue()).collect();
     wqs.push(&ep.wq);
     let mut ready = collect();
     if ready.is_empty() && deadline.map(|d| d > crate::time::now()).unwrap_or(true) {
