@@ -143,6 +143,9 @@ pub trait Inode: Send + Sync + Any {
     fn readlink(&self) -> KResult<Vec<u8>> { Err(EINVAL) }
     /// Entry at cursor position `pos`; returns the entry and the next cursor.
     fn readdir(&self, pos: u64) -> KResult<Option<(DirEntry, u64)>> { Err(ENOTDIR) }
+    /// Optional zero-allocation batched directory fill into `dst` (Linux dirent/dirent64 layout).
+    /// Returns `Some(Ok((bytes_written, next_pos)))` or `Some(Err(e))` if supported.
+    fn readdir_batch(&self, _pos: u64, _is64: bool, _dst: &mut [u8]) -> Option<KResult<(usize, u64)>> { None }
     fn parent(&self) -> Option<Arc<dyn Inode>> { None }
 
     fn set_mode(&self, mode: u32) -> KResult<()> { Ok(()) }
@@ -437,9 +440,11 @@ pub fn resolve_small(start: Option<Start>, path: &[u8], follow: bool) -> KResult
     Ok((i, SmallPath::from(p)))
 }
 
-fn resolve_depth(start: Option<Start>, path: &[u8], follow: bool, depth: u32, want_path: bool) -> KResult<(Arc<dyn Inode>, Vec<u8>)> {
+/// Iterative path + symlink resolution (Linux `fs/namei.c` style): uses O(1)
+/// kernel stack regardless of symlink nesting depth (up to 40 hops), preventing
+/// symlink-loop kernel stack overflow.
+fn resolve_depth(start: Option<Start>, path: &[u8], follow: bool, _depth: u32, want_path: bool) -> KResult<(Arc<dyn Inode>, Vec<u8>)> {
     if path.is_empty() { return Err(ENOENT) }
-    if depth > 40 { return Err(ELOOP) }
     let root = ROOT.get();
     let (mut cur, mut cpath) = if path[0] == b'/' {
         (root.clone(), if want_path { let mut v = Vec::with_capacity(path.len() + 1); v.push(b'/'); v } else { Vec::new() })
@@ -449,19 +454,61 @@ fn resolve_depth(start: Option<Start>, path: &[u8], follow: bool, depth: u32, wa
             None => { let (i, p) = crate::task::current().cwd(); (i, if want_path { p } else { Vec::new() }) }
         }
     };
-    let mut rest = path;
+    let mut trailing_slash = path.ends_with(b"/");
+    // Stack of remaining (owned_buf, offset) slices for active symlink expansions.
+    let mut owned_stack: Vec<(Vec<u8>, usize)> = Vec::new();
+    let mut cur_buf: Option<(Vec<u8>, usize)> = None;
+    let mut base_off = 0usize;
+    let mut symlinks = 0u32;
+
     loop {
-        while rest.first() == Some(&b'/') { rest = &rest[1..]; }
-        if rest.is_empty() { break }
-        let end = rest.iter().position(|&c| c == b'/').unwrap_or(rest.len());
-        let comp = &rest[..end];
-        rest = &rest[end..];
-        let last = rest.iter().all(|&c| c == b'/');
+        let slice: &[u8] = match &cur_buf {
+            Some((v, o)) => &v[*o..],
+            None => &path[base_off..],
+        };
+        let mut skip = 0usize;
+        while skip < slice.len() && slice[skip] == b'/' { skip += 1; }
+        let rem = &slice[skip..];
+        if rem.is_empty() {
+            if let Some(prev) = owned_stack.pop() {
+                cur_buf = Some(prev);
+                continue;
+            }
+            if cur_buf.is_some() {
+                cur_buf = None;
+                continue;
+            }
+            break;
+        }
+        let end = rem.iter().position(|&c| c == b'/').unwrap_or(rem.len());
+        let comp_start = skip;
+        let comp_end = skip + end;
+        // Advance current cursor past `comp`.
+        match &mut cur_buf {
+            Some((_, o)) => *o += comp_end,
+            None => base_off += comp_end,
+        }
+        // Check if any non-slash component remains in this or outer frames.
+        let has_more_in_cur = match &cur_buf {
+            Some((v, o)) => v[*o..].iter().any(|&c| c != b'/'),
+            None => path[base_off..].iter().any(|&c| c != b'/'),
+        };
+        let has_more_outer = !owned_stack.is_empty() || (cur_buf.is_some() && path[base_off..].iter().any(|&c| c != b'/'));
+        let has_more_slashes = match &cur_buf {
+            Some((v, o)) => !v[*o..].is_empty(),
+            None => !path[base_off..].is_empty(),
+        };
+        let comp_owned;
+        let comp: &[u8] = match &cur_buf {
+            Some((v, o)) => { comp_owned = v[*o - end..*o].to_vec(); &comp_owned }
+            None => &path[base_off - end..base_off],
+        };
+        let _ = comp_start;
+
         if !cur.is_dir() { return Err(ENOTDIR) }
         if comp == b"." { continue }
         if comp == b".." {
-            if same(&cur, &root) { continue }
-            // crossing out of a mounted fs
+            if same(&cur, root) { continue }
             let mut c = cur.clone();
             while let Some(mp) = mountpoint_of(&c) { c = mp; }
             cur = c.parent().unwrap_or_else(|| root.clone());
@@ -471,10 +518,24 @@ fn resolve_depth(start: Option<Start>, path: &[u8], follow: bool, depth: u32, wa
         if comp.len() > 255 { return Err(ENAMETOOLONG) }
         let mut next = cur.lookup(comp)?;
         if let Some(r) = mounted_on(&next) { next = r; }
-        if next.kind() == S_IFLNK && (!rest.is_empty() || follow) {
+        let must_follow = has_more_in_cur || has_more_outer || has_more_slashes || follow;
+        if next.kind() == S_IFLNK && must_follow {
+            symlinks += 1;
+            if symlinks > 40 { return Err(ELOOP) }
             let target = next.readlink()?;
-            let (t, tp) = resolve_depth(Some(Start { inode: cur.clone(), path: cpath.clone() }), &target, true, depth + 1, want_path)?;
-            cur = t; cpath = tp;
+            if target.is_empty() { return Err(ENOENT) }
+            // Save remaining tail of current buffer if any
+            if let Some(prev) = cur_buf.take() {
+                if prev.1 < prev.0.len() { owned_stack.push(prev); }
+            }
+            if target[0] == b'/' {
+                cur = root.clone();
+                if want_path { cpath.clear(); cpath.push(b'/'); }
+            }
+            if !has_more_in_cur && !has_more_outer && target.ends_with(b"/") {
+                trailing_slash = true;
+            }
+            cur_buf = Some((target, 0));
             continue;
         }
         cur = next;
@@ -483,7 +544,7 @@ fn resolve_depth(start: Option<Start>, path: &[u8], follow: bool, depth: u32, wa
             cpath.extend_from_slice(comp);
         }
     }
-    if path.ends_with(b"/") && !cur.is_dir() { return Err(ENOTDIR) }
+    if trailing_slash && !cur.is_dir() { return Err(ENOTDIR) }
     Ok((cur, cpath))
 }
 

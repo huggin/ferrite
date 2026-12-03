@@ -139,6 +139,14 @@ pub fn copy_to_user_nofault(dst: u64, src: &[u8]) -> bool {
     unsafe { uaccess_copy_nofault(dst as *mut u8, src.as_ptr(), src.len()) == 0 }
 }
 
+/// Copy from user address `src` into `dst` without invoking demand-paging on fault
+/// (caller must have already validated `check(src, dst.len())`).
+#[inline(always)]
+pub fn copy_from_user_nofault(dst: &mut [u8], src: u64) -> bool {
+    if dst.is_empty() { return true }
+    unsafe { uaccess_copy_nofault(dst.as_mut_ptr(), src as *const u8, dst.len()) == 0 }
+}
+
 pub fn copy_from_user(dst: &mut [u8], src: u64) -> KResult<()> {
     check(src, dst.len())?;
     if dst.is_empty() { return Ok(()) }

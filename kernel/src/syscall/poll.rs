@@ -1,6 +1,6 @@
 //! poll/select/epoll, eventfd, timerfd, signalfd.
-use alloc::collections::BTreeMap;
-use alloc::sync::Arc;
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -9,7 +9,7 @@ use crate::fs::*;
 use crate::mm::uaccess;
 use crate::sync::SpinLock;
 use crate::task::{current, current_arc, wait::{wait_until, WaitQueue}};
-use super::fs::file;
+use super::fs::{file, with_file};
 use super::R;
 
 /// Woken whenever a signal is sent (signalfd readiness).
@@ -50,17 +50,66 @@ fn wait_ready(files: &[Option<Arc<File>>], events: &[u32], deadline: Option<u64>
 
 fn do_poll(fds: u64, n: u32, deadline: Option<u64>) -> R {
     if n > 65536 { return Err(EINVAL) }
-    let mut ents: Vec<(i32, u16, u16)> = Vec::with_capacity(n as usize);
-    for i in 0..n as u64 { let e: [u8; 8] = uaccess::read(fds + i * 8)?; ents.push((i32::from_ne_bytes(e[0..4].try_into().unwrap()), u16::from_ne_bytes(e[4..6].try_into().unwrap()), 0)); }
+    let nu = n as usize;
+    // Fast zero-alloc stack path for <= 128 fds when the task's FdTable is unshared:
+    // single copy_from_user, lock-free `&File` poll, single copy_to_user when ready or non-blocking.
+    let cur = current();
+    if nu > 0 && nu <= 128 && !cur.files_shared.load(Ordering::Acquire) {
+        let mut raw_uninit = core::mem::MaybeUninit::<[u8; 1024]>::uninit();
+        let raw = unsafe { &mut (&mut *raw_uninit.as_mut_ptr())[..nu * 8] };
+        uaccess::copy_from_user(raw, fds)?;
+        let tbl = unsafe { &*cur.fdt().data_ptr() };
+        let mut cnt = 0i64;
+        for i in 0..nu {
+            let off = i * 8;
+            let fd = i32::from_ne_bytes(raw[off..off + 4].try_into().unwrap());
+            let ev = u16::from_ne_bytes(raw[off + 4..off + 6].try_into().unwrap()) as u32;
+            let rev: u16 = if fd < 0 {
+                0
+            } else {
+                match tbl.get_ref(fd) {
+                    Ok(f) => (f.inode.poll(f) & (ev | POLLERR | POLLHUP | POLLNVAL)) as u16,
+                    Err(_) => POLLNVAL as u16,
+                }
+            };
+            if rev != 0 { cnt += 1; }
+            raw[off + 6..off + 8].copy_from_slice(&rev.to_ne_bytes());
+        }
+        if cnt > 0 || deadline.map(|d| d <= crate::time::now()).unwrap_or(false) {
+            uaccess::copy_to_user(fds, raw)?;
+            return Ok(cnt);
+        }
+        if cur.signal_pending() { return Err(ERESTARTNOHAND) }
+    }
+    let mut ents: Vec<(i32, u16, u16)> = Vec::with_capacity(nu);
+    if nu > 0 {
+        let mut raw = alloc::vec![0u8; nu * 8];
+        uaccess::copy_from_user(&mut raw, fds)?;
+        for i in 0..nu {
+            let off = i * 8;
+            ents.push((
+                i32::from_ne_bytes(raw[off..off + 4].try_into().unwrap()),
+                u16::from_ne_bytes(raw[off + 4..off + 6].try_into().unwrap()),
+                0,
+            ));
+        }
+    }
     let files: Vec<Option<Arc<File>>> = ents.iter().map(|e| if e.0 < 0 { None } else { file(e.0).ok() }).collect();
     let events: Vec<u32> = ents.iter().map(|e| e.1 as u32).collect();
     // negative fds are ignored (revents 0), not POLLNVAL
     let r = wait_ready(&files, &events, deadline)?;
     let mut cnt = 0;
-    for (i, e) in ents.iter().enumerate() {
-        let rev = if e.0 < 0 { 0 } else { r[i] } as u16;
-        if rev != 0 { cnt += 1; }
-        uaccess::write(fds + i as u64 * 8 + 6, &rev)?;
+    if nu > 0 {
+        let mut raw = alloc::vec![0u8; nu * 8];
+        for (i, e) in ents.iter().enumerate() {
+            let rev = if e.0 < 0 { 0 } else { r[i] } as u16;
+            if rev != 0 { cnt += 1; }
+            let off = i * 8;
+            raw[off..off + 4].copy_from_slice(&e.0.to_ne_bytes());
+            raw[off + 4..off + 6].copy_from_slice(&e.1.to_ne_bytes());
+            raw[off + 6..off + 8].copy_from_slice(&rev.to_ne_bytes());
+        }
+        uaccess::copy_to_user(fds, &raw)?;
     }
     Ok(cnt)
 }
@@ -131,17 +180,46 @@ pub fn sys_pselect6(n: i32, rd: u64, wr: u64, ex: u64, tmo: u64, sig: u64) -> R 
 
 /// An epoll registration. It holds the file weakly, like Linux: closing the
 /// last descriptor of a watched file closes it and drops the registration.
-struct Interest { file: alloc::sync::Weak<File>, events: u32, data: u64, disabled: bool, seen: u64 }
+struct Interest { file: Weak<File>, events: u32, data: u64, disabled: bool, seen: u64, in_ready: bool }
+struct EpollInner {
+    items: BTreeMap<i32, Interest>,
+    ready: VecDeque<i32>,
+    /// Watched fds whose inode has no WaitQueue (polled directly; empty in the common case).
+    always_poll: Vec<i32>,
+}
 const EPOLLET: u32 = 1 << 31;
-pub struct Epoll { items: SpinLock<BTreeMap<i32, Interest>>, wq: WaitQueue, ino: u64 }
+pub struct Epoll { inner: SpinLock<EpollInner>, wq: WaitQueue, ino: u64, me: Weak<Epoll> }
+
+impl Epoll {
+    /// Called by a watched inode's `WaitQueue` when its readiness changes.
+    pub fn notify_ready(&self, fd: i32) {
+        let found = {
+            let mut st = self.inner.lock();
+            if let Some(it) = st.items.get_mut(&fd) {
+                if !it.in_ready {
+                    it.in_ready = true;
+                    st.ready.push_back(fd);
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if found { self.wq.wake_all(); }
+    }
+    fn arc(&self) -> Option<Arc<Epoll>> { self.me.upgrade() }
+}
+
 impl Inode for Epoll {
     fn stat(&self) -> Stat { Stat { dev: 11, ino: self.ino, mode: 0o600, nlink: 1, ..Default::default() } }
     fn seekable(&self) -> bool { false }
     fn poll(&self, _f: &File) -> u32 {
-        let items = self.items.lock();
-        for it in items.values() {
-            if it.disabled { continue }
-            if let Some(f) = it.file.upgrade() { if f.inode.poll(&f) & it.events != 0 { return POLLIN } }
+        let st = self.inner.lock();
+        for &fd in st.ready.iter().chain(st.always_poll.iter()) {
+            if let Some(it) = st.items.get(&fd) {
+                if it.disabled { continue }
+                if let Some(f) = it.file.upgrade() { if f.inode.poll(&f) & it.events != 0 { return POLLIN } }
+            }
         }
         0
     }
@@ -151,7 +229,12 @@ impl Inode for Epoll {
 
 pub fn sys_epoll_create1(flags: u32) -> R {
     if flags & !O_CLOEXEC != 0 { return Err(EINVAL) }
-    let e = Arc::new(Epoll { items: SpinLock::new(BTreeMap::new()), wq: WaitQueue::new(), ino: alloc_ino() });
+    let e = Arc::new_cyclic(|me: &Weak<Epoll>| Epoll {
+        inner: SpinLock::new(EpollInner { items: BTreeMap::new(), ready: VecDeque::new(), always_poll: Vec::new() }),
+        wq: WaitQueue::new(),
+        ino: alloc_ino(),
+        me: me.clone(),
+    });
     let f = File::new(e, O_RDWR, b"anon_inode:[eventpoll]".to_vec())?;
     Ok(current().fdt().lock().alloc(f, flags & O_CLOEXEC != 0)? as i64)
 }
@@ -165,7 +248,7 @@ fn epoll_of(fd: i32) -> KResult<Arc<File>> {
 /// Check if adding `target` into `root_ino` would form a cycle or exceed Linux's max nesting depth (5).
 fn epoll_would_loop(root_ino: u64, target: &Epoll, depth: u32) -> bool {
     if target.ino == root_ino || depth >= 5 { return true }
-    let children: Vec<Arc<File>> = target.items.lock().values().filter_map(|it| it.file.upgrade()).collect();
+    let children: Vec<Arc<File>> = target.inner.lock().items.values().filter_map(|it| it.file.upgrade()).collect();
     for f in children {
         if let Some(sub) = f.inode.as_any().downcast_ref::<Epoll>() {
             if epoll_would_loop(root_ino, sub, depth + 1) { return true }
@@ -185,22 +268,52 @@ pub fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, ev: u64) -> R {
             if epoll_would_loop(ep.ino, sub, 1) { return Err(ELOOP) }
         }
     }
-    let mut items = ep.items.lock();
-    items.retain(|_, it| it.file.strong_count() > 0);
     match op {
         1 | 3 => {
             let e: [u8; 12] = uaccess::read(ev)?;
             let events = u32::from_ne_bytes(e[0..4].try_into().unwrap());
             let data = u64::from_ne_bytes(e[4..12].try_into().unwrap());
-            if op == 1 && items.contains_key(&fd) { return Err(EEXIST) }
-            if op == 3 && !items.contains_key(&fd) { return Err(ENOENT) }
             let seen = target.inode.wait_queue().map(|w| w.generation().wrapping_sub(1)).unwrap_or(0);
-            items.insert(fd, Interest { file: Arc::downgrade(&target), events: events | POLLERR | POLLHUP, data, disabled: false, seen });
+            {
+                let mut st = ep.inner.lock();
+                if let Some(existing) = st.items.get(&fd) {
+                    if existing.file.strong_count() == 0 { st.items.remove(&fd); }
+                }
+                if op == 1 && st.items.contains_key(&fd) { return Err(EEXIST) }
+                if op == 3 && !st.items.contains_key(&fd) { return Err(ENOENT) }
+                let was_ready = st.items.get(&fd).map(|it| it.in_ready).unwrap_or(false);
+                st.items.insert(fd, Interest {
+                    file: Arc::downgrade(&target),
+                    events: events | POLLERR | POLLHUP,
+                    data,
+                    disabled: false,
+                    seen,
+                    in_ready: true,
+                });
+                if !was_ready { st.ready.push_back(fd); }
+                if target.inode.wait_queue().is_none() && !st.always_poll.contains(&fd) {
+                    st.always_poll.push(fd);
+                }
+            }
+            if op == 1 {
+                if let (Some(wq), Some(ep_arc)) = (target.inode.wait_queue(), ep.arc()) {
+                    wq.add_epoll(&ep_arc, fd);
+                }
+            }
         }
-        2 => { items.remove(&fd).ok_or(ENOENT)?; }
+        2 => {
+            let removed = {
+                let mut st = ep.inner.lock();
+                st.always_poll.retain(|&x| x != fd);
+                st.items.remove(&fd)
+            };
+            let old = removed.ok_or(ENOENT)?;
+            if let Some(f) = old.file.upgrade() {
+                if let Some(wq) = f.inode.wait_queue() { wq.remove_epoll(ep, fd); }
+            }
+        }
         _ => return Err(EINVAL),
     }
-    drop(items);
     ep.wq.wake_all();
     Ok(0)
 }
@@ -213,50 +326,116 @@ pub fn sys_epoll_pwait2(epfd: i32, evs: u64, max: i32, tmo: u64, mask: u64) -> R
     epoll_wait_deadline(epfd, evs, max, d, mask)
 }
 
+fn epoll_collect_into(ep: &Epoll, max: usize, out: &mut [(u32, u64)]) -> usize {
+    const EPOLLONESHOT: u32 = 1 << 30;
+    let limit = max.min(out.len());
+    let mut n = 0usize;
+    let mut requeue_stack = [0i32; 64];
+    let mut nreq = 0usize;
+    let mut requeue_heap: Vec<i32> = Vec::new();
+    let mut st = ep.inner.lock();
+    // Ensure any waitqueue-less items are checked (normally empty)
+    if !st.always_poll.is_empty() {
+        let mut i = 0;
+        while i < st.always_poll.len() {
+            let fd = st.always_poll[i];
+            let keep = if let Some(it) = st.items.get_mut(&fd) {
+                if it.file.strong_count() == 0 {
+                    false
+                } else {
+                    if !it.in_ready { it.in_ready = true; st.ready.push_back(fd); }
+                    true
+                }
+            } else { false };
+            if keep { i += 1; } else { st.always_poll.swap_remove(i); st.items.remove(&fd); }
+        }
+    }
+    let to_scan = st.ready.len();
+    for _ in 0..to_scan {
+        if n >= limit { break }
+        let Some(fd) = st.ready.pop_front() else { break };
+        let Some(it) = st.items.get_mut(&fd) else { continue };
+        it.in_ready = false;
+        let Some(f) = it.file.upgrade() else {
+            st.items.remove(&fd);
+            continue;
+        };
+        if it.disabled { continue }
+        let r = f.inode.poll(&f) & it.events;
+        if r == 0 { continue }
+        if it.events & EPOLLET != 0 {
+            let g = f.inode.wait_queue().map(|w| w.generation()).unwrap_or(it.seen.wrapping_add(1));
+            if g == it.seen { continue }
+            it.seen = g;
+        }
+        out[n] = (r, it.data);
+        n += 1;
+        if it.events & EPOLLONESHOT != 0 {
+            it.disabled = true;
+        } else if it.events & EPOLLET == 0 {
+            // Level-triggered and still ready: re-arm in ready queue for next epoll_wait.
+            it.in_ready = true;
+            if nreq < requeue_stack.len() { requeue_stack[nreq] = fd; nreq += 1; } else { requeue_heap.push(fd); }
+        }
+    }
+    for &fd in &requeue_stack[..nreq] { st.ready.push_back(fd); }
+    for fd in requeue_heap { st.ready.push_back(fd); }
+    n
+}
+
 fn epoll_wait_deadline(epfd: i32, evs: u64, max: i32, deadline: Option<u64>, mask: u64) -> R {
     if max <= 0 { return Err(EINVAL) }
+    let maxu = (max as usize).min(4096);
+    // Fast zero-alloc path when mask == 0 and maxu <= 64 and ready immediately (O(ready), zero heap alloc!)
+    if mask == 0 && maxu <= 64 {
+        let fast = with_file(epfd, |ef| {
+            let ep = ef.inode.as_any().downcast_ref::<Epoll>().ok_or(EINVAL)?;
+            let mut out_uninit = core::mem::MaybeUninit::<[(u32, u64); 64]>::uninit();
+            let out = unsafe { &mut (&mut *out_uninit.as_mut_ptr())[..maxu] };
+            let n = epoll_collect_into(ep, maxu, out);
+            if n > 0 {
+                let mut raw_uninit = core::mem::MaybeUninit::<[u8; 64 * 12]>::uninit();
+                let raw = unsafe { &mut (&mut *raw_uninit.as_mut_ptr())[..n * 12] };
+                for i in 0..n {
+                    let off = i * 12;
+                    raw[off..off + 4].copy_from_slice(&out[i].0.to_ne_bytes());
+                    raw[off + 4..off + 12].copy_from_slice(&out[i].1.to_ne_bytes());
+                }
+                uaccess::copy_to_user(evs, raw)?;
+                return Ok(Some(n as i64));
+            }
+            if deadline.map(|d| d <= crate::time::now()).unwrap_or(false) {
+                return Ok(Some(0));
+            }
+            Ok(None)
+        })?;
+        if let Some(n) = fast { return Ok(n) }
+    }
     let ef = epoll_of(epfd)?;
     let ep = ef.inode.as_any().downcast_ref::<Epoll>().unwrap();
-    const EPOLLONESHOT: u32 = 1 << 30;
-    let collect = || -> Vec<(u32, u64)> {
-        let mut items = ep.items.lock();
-        let mut out = Vec::new();
-        items.retain(|_, it| it.file.strong_count() > 0);
-        for it in items.values_mut().rev() {
-            if it.disabled { continue }
-            let Some(f) = it.file.upgrade() else { continue };
-            let r = f.inode.poll(&f) & it.events;
-            if r == 0 { continue }
-            if it.events & EPOLLET != 0 {
-                // edge-triggered: only if the file's queue was woken since we last reported it
-                let g = f.inode.wait_queue().map(|w| w.generation()).unwrap_or(it.seen.wrapping_add(1));
-                if g == it.seen { continue }
-                it.seen = g;
-            }
-            out.push((r, it.data));
-            if it.events & EPOLLONESHOT != 0 { it.disabled = true; }
-            if out.len() >= max as usize { break }
-        }
-        out
+    let collect_vec = || -> Vec<(u32, u64)> {
+        let mut buf = alloc::vec![(0u32, 0u64); maxu];
+        let n = epoll_collect_into(ep, maxu, &mut buf);
+        buf.truncate(n);
+        buf
     };
-    // wait on the inodes' queues without keeping the files open
-    let wqs_owned: Vec<Arc<dyn Inode>> = ep.items.lock().values().filter_map(|i| i.file.upgrade().map(|f| f.inode.clone())).collect();
-    let mut wqs: Vec<&WaitQueue> = wqs_owned.iter().filter_map(|i| i.wait_queue()).collect();
-    wqs.push(&ep.wq);
     let ready = with_sigmask(mask, || {
-        let ready = collect();
+        let ready = collect_vec();
         if !ready.is_empty() { return Ok(ready) }
         if current().signal_pending() { return Err(EINTR) }
         if deadline.map(|d| d <= crate::time::now()).unwrap_or(false) { return Ok(ready) }
-        match wait_until(&wqs, deadline, || { let v = collect(); if v.is_empty() { None } else { Some(v) } }) {
+        match wait_until(&[&ep.wq], deadline, || { let v = collect_vec(); if v.is_empty() { None } else { Some(v) } }) {
             Ok(v) => Ok(v), Err(ETIMEDOUT) => Ok(Vec::new()), Err(_) => Err(EINTR),
         }
     })?;
-    for (i, (r, d)) in ready.iter().enumerate() {
-        let mut b = [0u8; 12];
-        b[0..4].copy_from_slice(&r.to_ne_bytes());
-        b[4..12].copy_from_slice(&d.to_ne_bytes());
-        uaccess::copy_to_user(evs + i as u64 * 12, &b)?;
+    if !ready.is_empty() {
+        let mut raw = alloc::vec![0u8; ready.len() * 12];
+        for (i, &(r, d)) in ready.iter().enumerate() {
+            let off = i * 12;
+            raw[off..off + 4].copy_from_slice(&r.to_ne_bytes());
+            raw[off + 4..off + 12].copy_from_slice(&d.to_ne_bytes());
+        }
+        uaccess::copy_to_user(evs, &raw)?;
     }
     Ok(ready.len() as i64)
 }
@@ -419,11 +598,11 @@ impl Inode for SignalFd {
                     info
                 } else {
                     if g.pending & (1 << (sig - 1)) != 0 { g.pending &= !(1 << (sig - 1)); } else { cur.proc.shared_pending.fetch_and(!(1 << (sig - 1)), Ordering::AcqRel); }
-                    g.info[(sig - 1) as usize]
+                    g.take_info(sig)
                 }
             } else {
                 if g.pending & (1 << (sig - 1)) != 0 { g.pending &= !(1 << (sig - 1)); } else { cur.proc.shared_pending.fetch_and(!(1 << (sig - 1)), Ordering::AcqRel); }
-                g.info[(sig - 1) as usize]
+                g.take_info(sig)
             };
             Some(Ok(si))
         })??;

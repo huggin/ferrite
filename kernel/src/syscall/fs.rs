@@ -17,7 +17,7 @@ pub fn file(fd: i32) -> KResult<Arc<File>> { current().fdt().lock().get(fd) }
 /// Borrow `&File` without locking or refcounting when the task's FdTable is
 /// unshared (Linux `__fget_light`); falls back to `file(fd)` for CLONE_FILES.
 #[inline(always)]
-fn with_file<T>(fd: i32, f: impl FnOnce(&File) -> KResult<T>) -> KResult<T> {
+pub(super) fn with_file<T>(fd: i32, f: impl FnOnce(&File) -> KResult<T>) -> KResult<T> {
     let cur = current();
     if !cur.files_shared.load(core::sync::atomic::Ordering::Acquire) {
         let tbl = unsafe { &*cur.fdt().data_ptr() };
@@ -67,6 +67,7 @@ pub fn sys_write(fd: i32, buf: u64, len: usize) -> R {
 }
 pub fn sys_pread(fd: i32, buf: u64, len: usize, off: i64) -> R {
     if off < 0 { return Err(EINVAL) }
+    uaccess::check(buf, len)?;
     with_file(fd, |f| {
         if !f.seekable { return Err(ESPIPE) }
         if !f.readable() { return Err(EBADF) }
@@ -76,6 +77,7 @@ pub fn sys_pread(fd: i32, buf: u64, len: usize, off: i64) -> R {
 }
 pub fn sys_pwrite(fd: i32, buf: u64, len: usize, off: i64) -> R {
     if off < 0 { return Err(EINVAL) }
+    uaccess::check(buf, len)?;
     with_file(fd, |f| {
         if !f.seekable { return Err(ESPIPE) }
         if !f.writable() { return Err(EBADF) }
@@ -257,21 +259,22 @@ pub fn sys_close_range(first: u32, last: u32, flags: u32) -> R {
 }
 
 pub fn sys_lseek(fd: i32, off: i64, whence: u32) -> R {
-    let f = file(fd)?;
-    if !f.seekable { return Err(ESPIPE) }
-    if f.kind == S_IFCHR { return Ok(0) }
-    let mut pos = f.pos.lock();
-    let new = match whence {
-        0 => off,
-        1 => *pos as i64 + off,
-        2 => f.inode.stat().size as i64 + off,
-        3 => { if off as u64 >= f.inode.stat().size { return Err(ENXIO) } off } // SEEK_DATA
-        4 => { let s = f.inode.stat().size as i64; if off >= s { return Err(ENXIO) } s } // SEEK_HOLE
-        _ => return Err(EINVAL),
-    };
-    if new < 0 { return Err(EINVAL) }
-    *pos = new as u64;
-    Ok(new)
+    with_file(fd, |f| {
+        if !f.seekable { return Err(ESPIPE) }
+        if f.kind == S_IFCHR { return Ok(0) }
+        let mut pos = f.pos.lock();
+        let new = match whence {
+            0 => off,
+            1 => *pos as i64 + off,
+            2 => f.inode.stat().size as i64 + off,
+            3 => { if off as u64 >= f.inode.stat().size { return Err(ENXIO) } off } // SEEK_DATA
+            4 => { let s = f.inode.stat().size as i64; if off >= s { return Err(ENXIO) } s } // SEEK_HOLE
+            _ => return Err(EINVAL),
+        };
+        if new < 0 { return Err(EINVAL) }
+        *pos = new as u64;
+        Ok(new)
+    })
 }
 
 pub fn sys_dup(fd: i32) -> R {
@@ -316,6 +319,31 @@ const F_DUPFD_CLOEXEC: u32 = 1030; const F_SETPIPE_SZ: u32 = 1031; const F_GETPI
 const F_ADD_SEALS: u32 = 1033; const F_GET_SEALS: u32 = 1034; const F_OFD_GETLK: u32 = 36; const F_OFD_SETLK: u32 = 37; const F_OFD_SETLKW: u32 = 38;
 
 pub fn sys_fcntl(fd: i32, cmd: u32, arg: u64) -> R {
+    // Fast lock-free / single-lock paths avoiding `current().files()` Arc clone.
+    match cmd {
+        F_GETFL => return with_file(fd, |f| Ok(f.flags() as i64 | 0o100000)), // O_LARGEFILE
+        F_SETFL => {
+            return with_file(fd, |f| {
+                let keep = f.flags() & !(O_APPEND | O_NONBLOCK | 0o20000 | 0o40000 | 0o1000000);
+                f.flags.store(keep | (arg as u32 & (O_APPEND | O_NONBLOCK | 0o20000 | 0o40000 | 0o1000000)), core::sync::atomic::Ordering::Relaxed);
+                Ok(0)
+            });
+        }
+        F_GETFD => {
+            let t = current().fdt().lock();
+            if fd < 0 { return Err(EBADF) }
+            let e = t.fds.get(fd as usize).and_then(|e| e.as_ref()).ok_or(EBADF)?;
+            return Ok(e.cloexec as i64);
+        }
+        F_SETFD => {
+            let mut t = current().fdt().lock();
+            if fd < 0 { return Err(EBADF) }
+            let e = t.fds.get_mut(fd as usize).and_then(|e| e.as_mut()).ok_or(EBADF)?;
+            e.cloexec = arg & 1 != 0;
+            return Ok(0);
+        }
+        _ => {}
+    }
     let ft = current().files();
     match cmd {
         F_DUPFD | F_DUPFD_CLOEXEC => {
@@ -520,33 +548,46 @@ pub fn sys_fstatfs(fd: i32, buf: u64) -> R { let f = file(fd)?; statfs_for(&f.in
 // ---------------- directories ----------------
 
 pub fn sys_getdents(fd: i32, buf: u64, len: usize, is64: bool) -> R {
-    let f = file(fd)?;
-    if !f.inode.is_dir() { return Err(ENOTDIR) }
-    if f.inode.stat().nlink == 0 { return Err(ENOENT) }
-    let mut pos = f.pos.lock();
-    let mut out: Vec<u8> = Vec::with_capacity(len.min(32768));
-    loop {
-        let Some((e, next)) = f.inode.readdir(*pos)? else { break };
-        let nl = e.name.len();
-        let reclen = if is64 { (19 + nl + 1 + 7) & !7 } else { (18 + nl + 2 + 7) & !7 };
-        if out.len() + reclen > len { if out.is_empty() { return Err(EINVAL) } break }
-        let start = out.len();
-        out.resize(start + reclen, 0);
-        let r = &mut out[start..];
-        r[0..8].copy_from_slice(&e.ino.to_ne_bytes());
-        r[8..16].copy_from_slice(&next.to_ne_bytes());
-        r[16..18].copy_from_slice(&(reclen as u16).to_ne_bytes());
-        if is64 {
-            r[18] = e.typ;
-            r[19..19 + nl].copy_from_slice(&e.name);
-        } else {
-            r[18..18 + nl].copy_from_slice(&e.name);
-            r[reclen - 1] = e.typ;
+    with_file(fd, |f| {
+        if f.kind != S_IFDIR { return Err(ENOTDIR) }
+        if f.inode.stat().nlink == 0 { return Err(ENOENT) }
+        let mut pos = f.pos.lock();
+        // Use an uninitialized 4 KiB stack buffer for batched dir reads (avoids
+        // heap alloc + full-buffer zeroing; Linux allows returning <= len bytes).
+        let batch_cap = len.min(4096);
+        let mut stack_uninit = core::mem::MaybeUninit::<[u8; 4096]>::uninit();
+        let stack_buf = unsafe { &mut (&mut *stack_uninit.as_mut_ptr())[..batch_cap] };
+        if let Some(res) = f.inode.readdir_batch(*pos, is64, stack_buf) {
+            let (written, next_pos) = res?;
+            if written > 0 { uaccess::copy_to_user(buf, &stack_buf[..written])?; }
+            *pos = next_pos;
+            return Ok(written as i64);
         }
-        *pos = next;
-    }
-    uaccess::copy_to_user(buf, &out)?;
-    Ok(out.len() as i64)
+        let cap = len.min(32768);
+        let mut out: Vec<u8> = Vec::with_capacity(cap);
+        loop {
+            let Some((e, next)) = f.inode.readdir(*pos)? else { break };
+            let nl = e.name.len();
+            let reclen = if is64 { (19 + nl + 1 + 7) & !7 } else { (18 + nl + 2 + 7) & !7 };
+            if out.len() + reclen > len { if out.is_empty() { return Err(EINVAL) } break }
+            let start = out.len();
+            out.resize(start + reclen, 0);
+            let r = &mut out[start..];
+            r[0..8].copy_from_slice(&e.ino.to_ne_bytes());
+            r[8..16].copy_from_slice(&next.to_ne_bytes());
+            r[16..18].copy_from_slice(&(reclen as u16).to_ne_bytes());
+            if is64 {
+                r[18] = e.typ;
+                r[19..19 + nl].copy_from_slice(&e.name);
+            } else {
+                r[18..18 + nl].copy_from_slice(&e.name);
+                r[reclen - 1] = e.typ;
+            }
+            *pos = next;
+        }
+        uaccess::copy_to_user(buf, &out)?;
+        Ok(out.len() as i64)
+    })
 }
 
 pub fn sys_getcwd(buf: u64, size: usize) -> R {

@@ -108,7 +108,7 @@ pub fn send_proc(p: &Arc<Process>, sig: u32, info: Option<SigInfo>) {
             if ignored && s.mask & bit(sig) == 0 { return }
             let si = info.unwrap_or_else(|| default_info(sig));
             if sig >= 32 { s.rt_queue.push((sig, si)); }
-            s.info[(sig - 1) as usize] = si;
+            s.set_info(sig, si);
             drop(s);
             p.shared_pending.fetch_or(bit(sig), Ordering::AcqRel);
             cur.kick_signals();
@@ -125,7 +125,7 @@ pub fn send_proc(p: &Arc<Process>, sig: u32, info: Option<SigInfo>) {
         let mut s = t.sig.lock();
         let si = info.unwrap_or_else(|| default_info(sig));
         if sig >= 32 { s.rt_queue.push((sig, si)); }
-        s.info[(sig - 1) as usize] = si;
+        s.set_info(sig, si);
     }
     p.shared_pending.fetch_or(bit(sig), Ordering::AcqRel);
     for t in threads.iter() { t.kick_signals(); }
@@ -150,7 +150,7 @@ pub fn send_task(t: &Arc<Task>, sig: u32, info: Option<SigInfo>) {
         if ignored && s.mask & bit(sig) == 0 { return }
         let si = info.unwrap_or_else(|| default_info(sig));
         if sig >= 32 { s.rt_queue.push((sig, si)); }
-        s.info[(sig - 1) as usize] = si;
+        s.set_info(sig, si);
         s.pending |= bit(sig);
     }
     t.kick_signals();
@@ -216,7 +216,7 @@ pub fn force(f: &TrapFrame, sig: u32, code: i32, addr: u64) {
     }
     let _ = f;
     let mut s = cur.sig.lock();
-    s.info[(sig - 1) as usize] = info;
+    s.set_info(sig, info);
     s.pending |= bit(sig);
     cur.kick_signals();
 }
@@ -225,9 +225,16 @@ pub fn force_segv(f: &TrapFrame, addr: u64, maperr: bool) {
     force(f, SIGSEGV, if maperr { 1 } else { 2 }, addr);
 }
 
-/// CPU exception from user mode → signal; from kernel → panic.
+/// CPU exception from user mode → signal; from kernel → uaccess fixup or panic.
 pub fn exception(f: &mut TrapFrame) {
     if !f.from_user() {
+        // Defense in depth: a non-canonical user pointer in uaccess raises #GP (13).
+        if f.vector == 13 {
+            if let Some(fix) = uaccess::fixup_nofault(f.rip).or_else(|| uaccess::fixup_for(f.rip)) {
+                f.rip = fix;
+                return;
+            }
+        }
         panic!("kernel exception {} err={:#x} rip={:#x} rsp={:#x}", f.vector, f.err, f.rip, f.rsp);
     }
     let (sig, code) = match f.vector {
@@ -275,11 +282,11 @@ pub fn deliver(f: &mut TrapFrame) -> bool {
                 info
             } else {
                 if s.pending & bit(sig) != 0 { s.pending &= !bit(sig); } else { cur.proc.shared_pending.fetch_and(!bit(sig), Ordering::AcqRel); }
-                s.info[(sig - 1) as usize]
+                s.take_info(sig)
             }
         } else {
             if s.pending & bit(sig) != 0 { s.pending &= !bit(sig); } else { cur.proc.shared_pending.fetch_and(!bit(sig), Ordering::AcqRel); }
-            s.info[(sig - 1) as usize]
+            s.take_info(sig)
         };
         (sig, si)
     };

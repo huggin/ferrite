@@ -216,8 +216,13 @@ pub fn exit_thread(status: i32) -> ! {
         pi.threads.retain(|t| !Arc::ptr_eq(t, &cur));
         pi.threads.is_empty()
     };
-    // drop resources we can release now
-    let old_files = cur.set_files(Arc::new(RawSpinLock::new(FdTable::new())));
+    // drop resources we can release now (reuse shared empty FdTable to avoid heap alloc on exit)
+    let empty_fdt = EMPTY_FDT.try_get().cloned().unwrap_or_else(|| {
+        let f = Arc::new(RawSpinLock::new(FdTable::new()));
+        EMPTY_FDT.set(f.clone());
+        f
+    });
+    let old_files = cur.set_files(empty_fdt);
     drop(old_files);
     if last { exit_process(&proc, status); }
     // switch to kernel page tables before dropping our mm
@@ -234,6 +239,7 @@ pub fn exit_thread(status: i32) -> ! {
 }
 
 pub static KERNEL_MM: crate::sync::Once<Arc<Mm>> = crate::sync::Once::new();
+static EMPTY_FDT: crate::sync::Once<Arc<RawSpinLock<FdTable>>> = crate::sync::Once::new();
 
 fn exit_process(proc: &Arc<Process>, status: i32) {
     crate::fs::locks::release_all_posix(proc.pid);

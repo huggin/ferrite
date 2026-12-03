@@ -49,6 +49,7 @@ macro_rules! meta_ops {
 // ---------------- regular files ----------------
 
 pub struct TmpFile {
+    pub ino: u64,
     pub meta: RawSpinLock<Meta>,
     data: RawSpinLock<FileData>,
     size: AtomicU64,
@@ -59,8 +60,11 @@ struct FileData { pages: Vec<usize>, size: u64 }
 
 impl TmpFile {
     pub fn new(mode: u32) -> Arc<Self> {
+        let m = Meta::new(S_IFREG | (mode & 0o7777));
+        let ino = m.ino;
         Arc::new(TmpFile {
-            meta: RawSpinLock::new(Meta::new(S_IFREG | (mode & 0o7777))),
+            ino,
+            meta: RawSpinLock::new(m),
             data: RawSpinLock::new(FileData { pages: Vec::new(), size: 0 }),
             size: AtomicU64::new(0),
             writers: AtomicU32::new(0),
@@ -262,7 +266,7 @@ impl Inode for TmpFile {
 
 struct TmpDirEntries {
     by_name: BTreeMap<Vec<u8>, (u64, Arc<dyn Inode>)>,
-    by_cookie: BTreeMap<u64, Vec<u8>>,
+    by_cookie: BTreeMap<u64, (Vec<u8>, Arc<dyn Inode>)>,
     next_cookie: u64,
 }
 impl TmpDirEntries {
@@ -271,7 +275,7 @@ impl TmpDirEntries {
         if let Some((old_c, _)) = self.by_name.remove(&name) { self.by_cookie.remove(&old_c); }
         let c = self.next_cookie;
         self.next_cookie += 1;
-        self.by_cookie.insert(c, name.clone());
+        self.by_cookie.insert(c, (name.clone(), i.clone()));
         self.by_name.insert(name, (c, i));
     }
     fn remove(&mut self, name: &[u8]) -> Option<Arc<dyn Inode>> {
@@ -284,13 +288,16 @@ impl TmpDirEntries {
     fn is_empty(&self) -> bool { self.by_name.is_empty() }
 }
 
-pub struct TmpDir { pub meta: RawSpinLock<Meta>, entries: RawSpinLock<TmpDirEntries>, parent: RawSpinLock<Weak<dyn Inode>>, unlinked: AtomicBool, me: Weak<TmpDir> }
+pub struct TmpDir { pub ino: u64, pub meta: RawSpinLock<Meta>, entries: RawSpinLock<TmpDirEntries>, parent: RawSpinLock<Weak<dyn Inode>>, unlinked: AtomicBool, me: Weak<TmpDir> }
 
 impl TmpDir {
     pub fn new_root() -> Arc<Self> { Self::new_root_mode(0o755) }
     pub fn new_root_mode(mode: u32) -> Arc<Self> {
+        let m = Meta { nlink: 2, ..Meta::new(S_IFDIR | (mode & 0o7777)) };
+        let ino = m.ino;
         let d = Arc::new_cyclic(|me: &Weak<TmpDir>| TmpDir {
-            meta: RawSpinLock::new(Meta { nlink: 2, ..Meta::new(S_IFDIR | (mode & 0o7777)) }),
+            ino,
+            meta: RawSpinLock::new(m),
             entries: RawSpinLock::new(TmpDirEntries::new()),
             parent: RawSpinLock::new(Weak::<TmpDir>::new()),
             unlinked: AtomicBool::new(false),
@@ -300,8 +307,11 @@ impl TmpDir {
     }
     fn new_child(parent: &Arc<TmpDir>, mode: u32) -> Arc<Self> {
         let w: Weak<dyn Inode> = Arc::downgrade(parent) as Weak<dyn Inode>;
+        let m = Meta { nlink: 2, ..Meta::new(S_IFDIR | (mode & 0o7777)) };
+        let ino = m.ino;
         Arc::new_cyclic(|me: &Weak<TmpDir>| TmpDir {
-            meta: RawSpinLock::new(Meta { nlink: 2, ..Meta::new(S_IFDIR | (mode & 0o7777)) }),
+            ino,
+            meta: RawSpinLock::new(m),
             entries: RawSpinLock::new(TmpDirEntries::new()),
             parent: RawSpinLock::new(w),
             unlinked: AtomicBool::new(false),
@@ -506,13 +516,67 @@ impl Inode for TmpDir {
         }
         let e = self.entries.lock();
         match e.by_cookie.range(pos..).next() {
-            Some((&cookie, name)) => {
-                let i = e.get(name).unwrap();
+            Some((&cookie, (name, i))) => {
                 let st = i.stat();
                 Ok(Some((DirEntry { ino: st.ino, typ: dt_of(st.mode), name: name.clone() }, cookie + 1)))
             }
             None => Ok(None),
         }
+    }
+    fn readdir_batch(&self, mut pos: u64, is64: bool, dst: &mut [u8]) -> Option<KResult<(usize, u64)>> {
+        if self.unlinked.load(Ordering::Relaxed) { return Some(Ok((0, pos))) }
+        let mut off = 0usize;
+        let emit = |dst: &mut [u8], off: &mut usize, ino: u64, next: u64, typ: u8, name: &[u8]| -> Option<()> {
+            let nl = name.len();
+            let reclen = if is64 { (19 + nl + 1 + 7) & !7 } else { (18 + nl + 2 + 7) & !7 };
+            if *off + reclen > dst.len() { return None }
+            let r = &mut dst[*off..*off + reclen];
+            r[0..8].copy_from_slice(&ino.to_ne_bytes());
+            r[8..16].copy_from_slice(&next.to_ne_bytes());
+            r[16..18].copy_from_slice(&(reclen as u16).to_ne_bytes());
+            if is64 {
+                r[18] = typ;
+                r[19..19 + nl].copy_from_slice(name);
+                r[19 + nl..reclen].fill(0);
+            } else {
+                r[18..18 + nl].copy_from_slice(name);
+                r[18 + nl..reclen - 1].fill(0);
+                r[reclen - 1] = typ;
+            }
+            *off += reclen;
+            Some(())
+        };
+        if pos == 0 {
+            if emit(dst, &mut off, self.ino, 1, DT_DIR, b".").is_none() {
+                return Some(Err(EINVAL));
+            }
+            pos = 1;
+        }
+        if pos == 1 {
+            let ino = self.parent().map(|p| {
+                if let Some(td) = p.as_any().downcast_ref::<TmpDir>() { td.ino } else { p.stat().ino }
+            }).unwrap_or(self.ino);
+            if emit(dst, &mut off, ino, 2, DT_DIR, b"..").is_none() {
+                return Some(if off == 0 { Err(EINVAL) } else { Ok((off, pos)) });
+            }
+            pos = 2;
+        }
+        let e = self.entries.lock();
+        for (&cookie, (name, i)) in e.by_cookie.range(pos..) {
+            let (ino, typ) = if let Some(tf) = i.as_any().downcast_ref::<TmpFile>() {
+                (tf.ino, DT_REG)
+            } else if let Some(td) = i.as_any().downcast_ref::<TmpDir>() {
+                (td.ino, DT_DIR)
+            } else {
+                let st = i.stat();
+                (st.ino, dt_of(st.mode))
+            };
+            if emit(dst, &mut off, ino, cookie + 1, typ, name).is_none() {
+                return Some(if off == 0 { Err(EINVAL) } else { Ok((off, pos)) });
+            }
+            pos = cookie + 1;
+        }
+        Some(Ok((off, pos)))
     }
     fn parent(&self) -> Option<Arc<dyn Inode>> { self.parent.lock().upgrade() }
     meta_ops!();

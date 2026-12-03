@@ -95,10 +95,50 @@ pub struct Creds { pub uid: u32, pub euid: u32, pub suid: u32, pub gid: u32, pub
 pub struct ThreadSig {
     pub mask: u64,
     pub pending: u64,
-    pub info: [SigInfo; 64],
+    /// Inline 1-slot cache for the common single-pending-signal case (zero heap alloc);
+    /// spills to `extra_info` only if multiple distinct signals are queued simultaneously.
+    last_info: (u32, SigInfo),
+    extra_info: Vec<(u32, SigInfo)>,
     pub rt_queue: Vec<(u32, SigInfo)>,
     pub altstack: (u64, u64, i32), // sp, size, flags
     pub saved_mask: Option<u64>,   // restore after handler (sigsuspend/ppoll)
+}
+
+impl ThreadSig {
+    pub const fn new() -> Self {
+        Self {
+            mask: 0,
+            pending: 0,
+            last_info: (0, SigInfo { signo: 0, errno: 0, code: 0, pid: 0, uid: 0, status: 0, addr: 0, value: 0, timerid: 0, overrun: 0 }),
+            extra_info: Vec::new(),
+            rt_queue: Vec::new(),
+            altstack: (0, 0, 2),
+            saved_mask: None,
+        }
+    }
+    #[inline]
+    pub fn set_info(&mut self, sig: u32, si: SigInfo) {
+        if self.last_info.0 == 0 || self.last_info.0 == sig {
+            self.last_info = (sig, si);
+            return;
+        }
+        if let Some((_, slot)) = self.extra_info.iter_mut().find(|(s, _)| *s == sig) {
+            *slot = si;
+        } else {
+            self.extra_info.push((sig, si));
+        }
+    }
+    #[inline]
+    pub fn take_info(&mut self, sig: u32) -> SigInfo {
+        if self.last_info.0 == sig {
+            self.last_info.0 = 0;
+            return self.last_info.1;
+        }
+        if let Some(i) = self.extra_info.iter().position(|(s, _)| *s == sig) {
+            return self.extra_info.swap_remove(i).1;
+        }
+        SigInfo { signo: sig as i32, ..Default::default() }
+    }
 }
 
 pub struct Task {
@@ -163,7 +203,7 @@ impl Task {
             tid, kstack, ctx_rsp: UnsafeCell::new(0), state: AtomicU32::new(State::New as u32),
             proc, mm: SpinLock::new(mm), pml4: AtomicU64::new(pml4), mm_ptr,
             files: SpinLock::new(files), files_ptr, files_shared: AtomicBool::new(false), user_flags: UserFlags::new(), exec_killed: AtomicBool::new(false), fs: SpinLock::new(fs),
-            sig: SpinLock::new(ThreadSig { mask: 0, pending: 0, info: [SigInfo::default(); 64], rt_queue: Vec::new(), altstack: (0, 0, 2), saved_mask: None }),
+            sig: SpinLock::new(ThreadSig::new()),
             fpu: UnsafeCell::new(MaybeUninit::uninit()),
             fs_base: AtomicU64::new(0), gs_base: AtomicU64::new(0),
             clear_child_tid: AtomicU64::new(0), robust_list: AtomicU64::new(0),

@@ -89,13 +89,20 @@ pub fn sys_rt_sigaction(sig: u32, act: u64, old: u64, size: u64) -> R {
 pub fn sys_rt_sigprocmask(how: u32, set: u64, old: u64, size: u64) -> R {
     if size != 8 { return Err(EINVAL) }
     let cur = current();
-    let prev = cur.sig.lock().mask;
-    if set != 0 {
-        let s: u64 = uaccess::read(set)?;
+    let new_set = if set != 0 { Some(uaccess::read::<u64>(set)?) } else { None };
+    let prev = {
         let mut g = cur.sig.lock();
-        g.mask = match how { 0 => prev | s, 1 => prev & !s, 2 => s, _ => return Err(EINVAL) } & !UNBLOCKABLE;
-        cur.kick_signals();
-    }
+        let prev = g.mask;
+        if let Some(s) = new_set {
+            let next = match how { 0 => prev | s, 1 => prev & !s, 2 => s, _ => return Err(EINVAL) } & !UNBLOCKABLE;
+            g.mask = next;
+            if prev & !next != 0 {
+                // Only kick signal check if at least one signal was unblocked.
+                cur.kick_signals();
+            }
+        }
+        prev
+    };
     if old != 0 { uaccess::write(old, &prev)?; }
     Ok(0)
 }
@@ -152,11 +159,11 @@ pub fn sys_rt_sigtimedwait(set: u64, info: u64, timeout: u64, size: u64) -> R {
                 info
             } else {
                 if g.pending & bit(sig) != 0 { g.pending &= !bit(sig); } else { cur.proc.shared_pending.fetch_and(!bit(sig), Ordering::AcqRel); }
-                g.info[(sig - 1) as usize]
+                g.take_info(sig)
             }
         } else {
             if g.pending & bit(sig) != 0 { g.pending &= !bit(sig); } else { cur.proc.shared_pending.fetch_and(!bit(sig), Ordering::AcqRel); }
-            g.info[(sig - 1) as usize]
+            g.take_info(sig)
         };
         Some((sig, si))
     };

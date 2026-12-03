@@ -47,6 +47,7 @@ pub struct MmInner {
     pub brk_start: u64,
     pub brk: u64,
     pub mmap_base: u64,
+    pub free_hint: u64,
     pub exe: Option<Arc<dyn Inode>>,
     pub exe_path: Vec<u8>,
     pub arg: (u64, u64),
@@ -80,6 +81,7 @@ impl Mm {
             pcid: paging::alloc_pcid(),
             inner: RawSpinLock::new(MmInner {
                 vmas: BTreeMap::new(), brk_start: 0, brk: 0, mmap_base: 0x7f00_0000_0000,
+                free_hint: 0x7f00_0000_0000,
                 exe: None, exe_path: Vec::new(), arg: (0, 0), env: (0, 0),
             }),
         }))
@@ -99,6 +101,7 @@ impl Mm {
             ci.brk_start = inner.brk_start;
             ci.brk = inner.brk;
             ci.mmap_base = inner.mmap_base;
+            ci.free_hint = inner.free_hint;
             ci.exe = inner.exe.clone();
             if let Some(ref e) = ci.exe {
                 if let Some(tf) = e.as_any().downcast_ref::<crate::fs::tmpfs::TmpFile>() { let _ = tf.deny_write(); }
@@ -123,10 +126,19 @@ impl Mm {
     }
 
     /// Choose an address for a new mapping of `len` bytes (top-down).
-    /// Large mappings (>= 2 MiB) prefer 2 MiB alignment so THP covers the
-    /// entire region without misaligned 4 KiB head/tail faults.
+    /// Checks `free_hint` first in O(log N) (like Linux `free_area_cache`),
+    /// avoiding O(N) VMA scans when hundreds of mappings exist.
+    /// Large mappings (>= 2 MiB) prefer 2 MiB alignment for THP coverage.
     fn get_unmapped(inner: &MmInner, len: u64, hint: u64) -> KResult<u64> {
         if hint != 0 && hint + len <= USER_END && is_free(&inner.vmas, hint, hint + len) { return Ok(hint) }
+        // O(log N) fast path: check immediately below `free_hint`
+        let fh = inner.free_hint.min(inner.mmap_base);
+        if fh >= len + 0x10000 {
+            let cand = if len >= HUGE { (fh - len) & !(HUGE - 1) } else { fh - len };
+            if cand >= 0x10000 && is_free(&inner.vmas, cand, cand + len) {
+                return Ok(cand);
+            }
+        }
         if len >= HUGE {
             let mut top = inner.mmap_base;
             for (_, v) in inner.vmas.range(..inner.mmap_base).rev() {
@@ -161,7 +173,9 @@ impl Mm {
             self.unmap_locked(&mut inner, addr, len);
             addr
         } else {
-            Self::get_unmapped(&inner, len, addr & !4095)?
+            let s = Self::get_unmapped(&inner, len, addr & !4095)?;
+            if s < inner.mmap_base { inner.free_hint = s; }
+            s
         };
         let vma = Vma { start, end: start + len, prot, flags: flags & (MAP_SHARED | MAP_PRIVATE | MAP_GROWSDOWN), file, pgoff: off / 4096, name };
         inner.vmas.insert(start, vma);
@@ -193,6 +207,9 @@ impl Mm {
 
     fn unmap_locked(&self, inner: &mut MmInner, start: u64, len: u64) {
         let end = start + len;
+        if end <= inner.mmap_base && end > inner.free_hint {
+            inner.free_hint = end;
+        }
         // Fast path: exact single-VMA unmap (common case for munmap) — zero split, zero heap alloc.
         if let Some(v) = inner.vmas.get(&start) {
             if v.end == end {
@@ -224,20 +241,33 @@ impl Mm {
         Self::split_at(&mut inner, start);
         Self::split_at(&mut inner, end);
         for (_, v) in inner.vmas.range_mut(start..end) { v.prot = prot; }
-        // fix up existing PTEs
+        // fix up existing PTEs (skipping unmapped upper tables; invlpg for <= 4 pages, single flush_all otherwise)
         let mut a = start;
+        let use_invlpg = (end - start) <= 4 * 4096;
+        let mut modified = false;
         while a < end {
-            if let Some(pte) = paging::walk(self.pml4, a, false) {
-                let e = *pte;
-                if e & (P | SW_PROTNONE) != 0 {
-                    let pa = e & ADDR_MASK;
-                    let keep_w = e & W != 0 && prot & PROT_WRITE != 0;
-                    *pte = pa | pte_flags(prot, keep_w);
-                }
+            let l4 = table(self.pml4)[((a >> 39) & 511) as usize];
+            if l4 & P == 0 { a = ((a >> 39) + 1) << 39; continue }
+            let l3 = table(l4 & ADDR_MASK)[((a >> 30) & 511) as usize];
+            if l3 & P == 0 { a = ((a >> 30) + 1) << 30; continue }
+            let pd = &mut table(l3 & ADDR_MASK)[((a >> 21) & 511) as usize];
+            if *pd & P == 0 { a = ((a >> 21) + 1) << 21; continue }
+            if *pd & PS != 0 {
+                if paging::split_huge(pd).is_none() { a += 4096; continue }
+            }
+            let pt = table(*pd & ADDR_MASK);
+            let i = ((a >> 12) & 511) as usize;
+            let e = pt[i];
+            if e & (P | SW_PROTNONE) != 0 {
+                let pa = e & ADDR_MASK;
+                let keep_w = e & W != 0 && prot & PROT_WRITE != 0;
+                pt[i] = pa | pte_flags(prot, keep_w);
+                if use_invlpg { unsafe { cpu::invlpg(a) }; }
+                modified = true;
             }
             a += 4096;
         }
-        flush_all();
+        if modified && !use_invlpg { flush_all(); }
         Ok(())
     }
 

@@ -1,7 +1,8 @@
 //! Wait queues and the sleep/wake protocol.
 use alloc::collections::VecDeque;
-use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use crate::errno::*;
 use crate::sync::SpinLock;
 use super::{current_arc, sched, Task, State};
@@ -12,13 +13,61 @@ pub struct WaitQueue {
     q: SpinLock<VecDeque<Arc<Task>>>,
     waiters: AtomicU32,
     generation: AtomicU64,
+    has_watchers: AtomicBool,
+    watchers: SpinLock<Vec<(Weak<crate::syscall::poll::Epoll>, i32)>>,
 }
 
 impl WaitQueue {
     pub const fn new() -> Self {
-        Self { q: SpinLock::new(VecDeque::new()), waiters: AtomicU32::new(0), generation: AtomicU64::new(0) }
+        Self {
+            q: SpinLock::new(VecDeque::new()),
+            waiters: AtomicU32::new(0),
+            generation: AtomicU64::new(0),
+            has_watchers: AtomicBool::new(false),
+            watchers: SpinLock::new(Vec::new()),
+        }
     }
     #[inline] pub fn generation(&self) -> u64 { self.generation.load(Ordering::Acquire) }
+    pub fn add_epoll(&self, ep: &Arc<crate::syscall::poll::Epoll>, fd: i32) {
+        let mut w = self.watchers.lock();
+        let ptr = Arc::as_ptr(ep);
+        w.retain(|(e, f)| e.strong_count() > 0 && !(e.as_ptr() == ptr && *f == fd));
+        w.push((Arc::downgrade(ep), fd));
+        self.has_watchers.store(true, Ordering::Release);
+    }
+    pub fn remove_epoll(&self, ep: &crate::syscall::poll::Epoll, fd: i32) {
+        if !self.has_watchers.load(Ordering::Acquire) { return }
+        let mut w = self.watchers.lock();
+        let ptr = ep as *const crate::syscall::poll::Epoll;
+        w.retain(|(e, f)| e.strong_count() > 0 && !(e.as_ptr() == ptr && *f == fd));
+        if w.is_empty() { self.has_watchers.store(false, Ordering::Release); }
+    }
+    #[inline(always)]
+    fn notify_watchers(&self) {
+        if self.has_watchers.load(Ordering::Acquire) {
+            self.notify_watchers_slow();
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn notify_watchers_slow(&self) {
+        let mut live: Vec<(Arc<crate::syscall::poll::Epoll>, i32)> = Vec::new();
+        {
+            let mut w = self.watchers.lock();
+            w.retain(|(e, fd)| {
+                if let Some(ep) = e.upgrade() {
+                    live.push((ep, *fd));
+                    true
+                } else {
+                    false
+                }
+            });
+            if w.is_empty() { self.has_watchers.store(false, Ordering::Release); }
+        }
+        for (ep, fd) in live {
+            ep.notify_ready(fd);
+        }
+    }
     pub fn add(&self, t: &Arc<Task>) {
         let mut q = self.q.lock();
         if !q.iter().any(|x| Arc::ptr_eq(x, t)) {
@@ -35,6 +84,7 @@ impl WaitQueue {
     #[inline]
     pub fn wake_all(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
+        self.notify_watchers();
         if self.waiters.load(Ordering::Acquire) == 0 { return }
         let mut q = self.q.lock();
         let len = q.len();
@@ -58,6 +108,7 @@ impl WaitQueue {
     #[inline]
     pub fn wake_one(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
+        self.notify_watchers();
         if self.waiters.load(Ordering::Acquire) == 0 { return }
         let mut q = self.q.lock();
         let t = q.pop_front();
