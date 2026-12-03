@@ -1,0 +1,369 @@
+//! POSIX signals with Linux x86_64 rt_sigframe layout.
+use alloc::sync::Arc;
+use core::sync::atomic::Ordering;
+use crate::arch::trap::TrapFrame;
+use crate::errno::*;
+use crate::mm::uaccess;
+use super::process::{self, find_proc, Process};
+use super::*;
+
+pub const SIGHUP: u32 = 1; pub const SIGINT: u32 = 2; pub const SIGQUIT: u32 = 3; pub const SIGILL: u32 = 4;
+pub const SIGTRAP: u32 = 5; pub const SIGABRT: u32 = 6; pub const SIGBUS: u32 = 7; pub const SIGFPE: u32 = 8;
+pub const SIGKILL: u32 = 9; pub const SIGUSR1: u32 = 10; pub const SIGSEGV: u32 = 11; pub const SIGUSR2: u32 = 12;
+pub const SIGPIPE: u32 = 13; pub const SIGALRM: u32 = 14; pub const SIGTERM: u32 = 15; pub const SIGSTKFLT: u32 = 16;
+pub const SIGCHLD: u32 = 17; pub const SIGCONT: u32 = 18; pub const SIGSTOP: u32 = 19; pub const SIGTSTP: u32 = 20;
+pub const SIGTTIN: u32 = 21; pub const SIGTTOU: u32 = 22; pub const SIGURG: u32 = 23; pub const SIGXCPU: u32 = 24;
+pub const SIGXFSZ: u32 = 25; pub const SIGVTALRM: u32 = 26; pub const SIGPROF: u32 = 27; pub const SIGWINCH: u32 = 28;
+pub const SIGIO: u32 = 29; pub const SIGPWR: u32 = 30; pub const SIGSYS: u32 = 31;
+
+pub const SIG_DFL: u64 = 0;
+pub const SIG_IGN: u64 = 1;
+pub const SA_NOCLDSTOP: u64 = 1;
+pub const SA_NOCLDWAIT: u64 = 2;
+pub const SA_SIGINFO: u64 = 4;
+pub const SA_RESTORER: u64 = 0x0400_0000;
+pub const SA_ONSTACK: u64 = 0x0800_0000;
+pub const SA_RESTART: u64 = 0x1000_0000;
+pub const SA_NODEFER: u64 = 0x4000_0000;
+pub const SA_RESETHAND: u64 = 0x8000_0000;
+
+pub const UNBLOCKABLE: u64 = (1 << (SIGKILL - 1)) | (1 << (SIGSTOP - 1));
+#[inline] pub const fn bit(sig: u32) -> u64 { 1 << (sig - 1) }
+
+#[derive(Clone, Copy, Default, Debug)]
+#[repr(C)]
+pub struct SigAction { pub handler: u64, pub flags: u64, pub restorer: u64, pub mask: u64 }
+
+/// Kernel-side siginfo (serialized to the 128-byte Linux layout on delivery).
+#[derive(Clone, Copy, Default, Debug)]
+pub struct SigInfo { pub signo: i32, pub errno: i32, pub code: i32, pub pid: i32, pub uid: u32, pub status: i32, pub addr: u64, pub value: u64, pub timerid: i32, pub overrun: i32 }
+
+impl SigInfo {
+    pub fn to_bytes(&self) -> [u8; 128] {
+        let mut b = [0u8; 128];
+        b[0..4].copy_from_slice(&self.signo.to_ne_bytes());
+        b[4..8].copy_from_slice(&self.errno.to_ne_bytes());
+        b[8..12].copy_from_slice(&self.code.to_ne_bytes());
+        match self.signo as u32 {
+            SIGSEGV | SIGBUS | SIGILL | SIGFPE | SIGTRAP => b[16..24].copy_from_slice(&self.addr.to_ne_bytes()),
+            SIGCHLD => {
+                b[16..20].copy_from_slice(&self.pid.to_ne_bytes());
+                b[20..24].copy_from_slice(&self.uid.to_ne_bytes());
+                b[24..28].copy_from_slice(&self.status.to_ne_bytes());
+            }
+            _ if self.code == -2 => { // SI_TIMER
+                b[16..20].copy_from_slice(&self.timerid.to_ne_bytes());
+                b[20..24].copy_from_slice(&self.overrun.to_ne_bytes());
+                b[24..32].copy_from_slice(&self.value.to_ne_bytes());
+            }
+            _ => {
+                b[16..20].copy_from_slice(&self.pid.to_ne_bytes());
+                b[20..24].copy_from_slice(&self.uid.to_ne_bytes());
+                b[24..32].copy_from_slice(&self.value.to_ne_bytes());
+            }
+        }
+        b
+    }
+}
+
+#[derive(PartialEq)]
+enum Default_ { Term, Ign, Core, Stop, Cont }
+fn default_action(sig: u32) -> Default_ {
+    match sig {
+        SIGCHLD | SIGURG | SIGWINCH => Default_::Ign,
+        SIGCONT => Default_::Cont,
+        SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU => Default_::Stop,
+        SIGQUIT | SIGILL | SIGTRAP | SIGABRT | SIGBUS | SIGFPE | SIGSEGV | SIGXCPU | SIGXFSZ | SIGSYS => Default_::Core,
+        _ => Default_::Term,
+    }
+}
+
+fn is_ignored(p: &Process, sig: u32) -> bool {
+    let a = p.sigactions.lock()[(sig - 1) as usize];
+    a.handler == SIG_IGN || (a.handler == SIG_DFL && default_action(sig) == Default_::Ign)
+}
+
+fn default_info(sig: u32) -> SigInfo {
+    let cur = current();
+    SigInfo { signo: sig as i32, code: 0, pid: cur.proc.pid, uid: cur.proc.creds().uid, ..Default::default() }
+}
+
+/// Process-directed signal.
+pub fn send_proc(p: &Arc<Process>, sig: u32, info: Option<SigInfo>) {
+    if sig == 0 { return }
+    if sig == SIGCONT || sig == SIGKILL { continue_proc(p); }
+    if matches!(sig, SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU) {
+        p.shared_pending.fetch_and(!bit(SIGCONT), Ordering::AcqRel);
+    }
+    if sig == SIGCONT {
+        p.shared_pending.fetch_and(!(bit(SIGSTOP) | bit(SIGTSTP) | bit(SIGTTIN) | bit(SIGTTOU)), Ordering::AcqRel);
+    }
+    if is_ignored(p, sig) && sig != SIGKILL { return }
+    let threads: alloc::vec::Vec<Arc<Task>> = p.inner.lock().threads.clone();
+    if let Some(t) = threads.first() {
+        t.sig.lock().info[(sig - 1) as usize] = info.unwrap_or_else(|| default_info(sig));
+    }
+    p.shared_pending.fetch_or(bit(sig), Ordering::AcqRel);
+    crate::syscall::poll::SIGNAL_WQ.wake_all();
+    // wake a thread that does not block it
+    for t in threads.iter() {
+        let unblocked = t.sig.lock().mask & bit(sig) == 0 || sig == SIGKILL;
+        if unblocked { super::sched::wake(t); if sig != SIGKILL { break } }
+    }
+}
+
+/// Thread-directed signal.
+pub fn send_task(t: &Arc<Task>, sig: u32, info: Option<SigInfo>) {
+    if sig == 0 { return }
+    if sig == SIGCONT || sig == SIGKILL { continue_proc(&t.proc); }
+    if is_ignored(&t.proc, sig) && sig != SIGKILL { return }
+    {
+        let mut s = t.sig.lock();
+        s.info[(sig - 1) as usize] = info.unwrap_or_else(|| default_info(sig));
+        s.pending |= bit(sig);
+    }
+    crate::syscall::poll::SIGNAL_WQ.wake_all();
+    super::sched::wake(t);
+}
+
+fn continue_proc(p: &Arc<Process>) {
+    if p.stopped.swap(0, Ordering::AcqRel) != 0 {
+        p.inner.lock().stop_report = Some(0xffff);
+        p.stop_wq.wake_all();
+        if let Some(par) = p.inner.lock().parent.upgrade() { par.child_wq.wake_all(); }
+    }
+}
+
+pub fn kill(pid: i32, sig: u32) -> KResult<()> {
+    if sig > 64 { return Err(EINVAL) }
+    let cur = current();
+    if pid > 0 {
+        let p = find_proc(pid).ok_or(ESRCH)?;
+        if p.inner.lock().exit_status.is_some() { return Ok(()) }
+        send_proc(&p, sig, None);
+        return Ok(());
+    }
+    let pgid = if pid == 0 { cur.proc.pgid() } else if pid == -1 { -1 } else { -pid };
+    let mut any = false;
+    for p in process::all_procs() {
+        if p.inner.lock().exit_status.is_some() { continue }
+        if pgid == -1 { if p.pid == 1 || p.pid == cur.proc.pid { continue } }
+        else if p.pgid() != pgid { continue }
+        send_proc(&p, sig, None);
+        any = true;
+    }
+    if any { Ok(()) } else { Err(ESRCH) }
+}
+
+/// Synchronous fault → signal.
+pub fn force(f: &TrapFrame, sig: u32, code: i32, addr: u64) {
+    let cur = current_arc();
+    let info = SigInfo { signo: sig as i32, code, addr, ..Default::default() };
+    // a blocked or ignored synchronous signal kills the process (Linux semantics)
+    {
+        let mut acts = cur.proc.sigactions.lock();
+        let a = &mut acts[(sig - 1) as usize];
+        let blocked = cur.sig.lock().mask & bit(sig) != 0;
+        if blocked || a.handler == SIG_IGN { a.handler = SIG_DFL; cur.sig.lock().mask &= !bit(sig); }
+    }
+    let _ = f;
+    let mut s = cur.sig.lock();
+    s.info[(sig - 1) as usize] = info;
+    s.pending |= bit(sig);
+}
+
+pub fn force_segv(f: &TrapFrame, addr: u64, maperr: bool) {
+    force(f, SIGSEGV, if maperr { 1 } else { 2 }, addr);
+}
+
+/// CPU exception from user mode → signal; from kernel → panic.
+pub fn exception(f: &mut TrapFrame) {
+    if !f.from_user() {
+        panic!("kernel exception {} err={:#x} rip={:#x} rsp={:#x}", f.vector, f.err, f.rip, f.rsp);
+    }
+    let (sig, code) = match f.vector {
+        0 => (SIGFPE, 1),          // FPE_INTDIV
+        1 | 3 => (SIGTRAP, 1),
+        4 => (SIGSEGV, 128),
+        5 => (SIGSEGV, 128),
+        6 => (SIGILL, 2),          // ILL_ILLOPN
+        7 => (SIGSEGV, 128),
+        13 => (SIGSEGV, 128),      // SI_KERNEL
+        16 => (SIGFPE, 0),
+        17 => (SIGBUS, 2),
+        19 => (SIGFPE, simd_code()),
+        _ => (SIGSEGV, 128),
+    };
+    force(f, sig, code, if sig == SIGSEGV { 0 } else { f.rip });
+}
+fn simd_code() -> i32 { 7 } // FPE_FLTINV approximation
+
+const FRAME_FP_SIZE: u64 = 512;
+
+/// Deliver one pending signal. Returns true if something was done.
+pub fn deliver(f: &mut TrapFrame) -> bool {
+    let cur = current_arc();
+    let (sig, info) = {
+        let mut s = cur.sig.lock();
+        let shared = cur.proc.shared_pending.load(Ordering::Acquire);
+        let ready = (s.pending | shared) & (!s.mask | UNBLOCKABLE);
+        if ready == 0 { return false }
+        // synchronous signals first, then lowest number
+        let sync_mask = bit(SIGSEGV) | bit(SIGBUS) | bit(SIGILL) | bit(SIGFPE) | bit(SIGTRAP);
+        let pick = if ready & sync_mask & s.pending != 0 { ready & sync_mask & s.pending } else { ready };
+        let sig = pick.trailing_zeros() + 1;
+        if s.pending & bit(sig) != 0 { s.pending &= !bit(sig); } else { cur.proc.shared_pending.fetch_and(!bit(sig), Ordering::AcqRel); }
+        (sig, s.info[(sig - 1) as usize])
+    };
+    let act = cur.proc.sigactions.lock()[(sig - 1) as usize];
+    let in_syscall = f.vector == u64::MAX;
+    if act.handler == SIG_IGN || (act.handler == SIG_DFL && default_action(sig) == Default_::Ign) || (act.handler == SIG_DFL && default_action(sig) == Default_::Cont) {
+        return true;
+    }
+    if act.handler == SIG_DFL {
+        match default_action(sig) {
+            Default_::Stop => {
+                do_stop(&cur, sig);
+                return true;
+            }
+            Default_::Core => process::exit_group(sig as i32 | 0x80),
+            _ => process::exit_group(sig as i32),
+        }
+    }
+    // syscall restart handling
+    if in_syscall {
+        let r = f.rax as i64;
+        if r == -(ERESTARTSYS.0 as i64) {
+            if act.flags & SA_RESTART != 0 { f.rax = f.err; f.rip -= 2; } else { f.rax = (-(EINTR.0 as i64)) as u64; }
+        } else if r == -(ERESTARTNOHAND.0 as i64) || r == -(ERESTART_RESTARTBLOCK.0 as i64) {
+            f.rax = (-(EINTR.0 as i64)) as u64;
+        } else if r == -(ERESTARTNOINTR.0 as i64) {
+            f.rax = f.err; f.rip -= 2;
+        }
+        f.vector = 0;
+    }
+    if setup_frame(&cur, f, sig, &act, &info).is_err() {
+        process::exit_group(SIGSEGV as i32 | 0x80);
+    }
+    if act.flags & SA_RESETHAND != 0 {
+        cur.proc.sigactions.lock()[(sig - 1) as usize].handler = SIG_DFL;
+    }
+    true
+}
+
+fn do_stop(cur: &Arc<Task>, sig: u32) {
+    let p = cur.proc.clone();
+    p.stopped.store(sig, Ordering::Release);
+    p.inner.lock().stop_report = Some(0x7f | ((sig as i32) << 8));
+    if let Some(par) = p.inner.lock().parent.upgrade() {
+        let act = par.sigactions.lock()[(SIGCHLD - 1) as usize];
+        if act.flags & SA_NOCLDSTOP == 0 {
+            let info = SigInfo { signo: SIGCHLD as i32, code: 5, pid: p.pid, status: sig as i32, ..Default::default() };
+            send_proc(&par, SIGCHLD, Some(info));
+        }
+        par.child_wq.wake_all();
+    }
+    let _ = super::wait::wait_until(&[&p.stop_wq], None, || {
+        if p.stopped.load(Ordering::Acquire) == 0 || cur.sig.lock().pending & bit(SIGKILL) != 0 { Some(()) } else { None }
+    });
+    // an ERESTARTSYS here just means a signal arrived; loop in exit_to_user handles it
+}
+
+fn setup_frame(cur: &Task, f: &mut TrapFrame, sig: u32, act: &SigAction, info: &SigInfo) -> KResult<()> {
+    let (mask, alt) = { let s = cur.sig.lock(); (s.saved_mask.unwrap_or(s.mask), s.altstack) };
+    let mut sp = f.rsp;
+    let on_alt = sp > alt.0 && sp <= alt.0 + alt.1;
+    if act.flags & SA_ONSTACK != 0 && alt.2 & 2 == 0 && !on_alt {
+        sp = alt.0 + alt.1;
+    } else {
+        sp -= 128; // red zone
+    }
+    // FP state
+    sp = (sp - FRAME_FP_SIZE) & !63;
+    let fp_addr = sp;
+    cur.save_user_state();
+    uaccess::copy_to_user(fp_addr, unsafe { &(*cur.fpu.get()).0 })?;
+    // rt_sigframe: pretcode(8) + ucontext(304) + siginfo(128)
+    const FRAME: u64 = 8 + 304 + 128;
+    sp = ((sp - FRAME) & !15) - 8;
+    let mut b = [0u8; FRAME as usize];
+    let put = |b: &mut [u8], off: usize, v: u64| b[off..off + 8].copy_from_slice(&v.to_ne_bytes());
+    put(&mut b, 0, act.restorer);
+    // ucontext at 8
+    let uc = 8;
+    put(&mut b, uc, 2 | 4); // UC_SIGCONTEXT_SS | UC_STRICT_RESTORE_SS
+    put(&mut b, uc + 8, 0);
+    put(&mut b, uc + 16, alt.0);
+    b[uc + 24..uc + 28].copy_from_slice(&(if on_alt { 1i32 } else if alt.1 == 0 { 2 } else { 0 }).to_ne_bytes());
+    put(&mut b, uc + 32, alt.1);
+    // sigcontext at uc+40
+    let sc = uc + 40;
+    let regs = [f.r8, f.r9, f.r10, f.r11, f.r12, f.r13, f.r14, f.r15, f.rdi, f.rsi, f.rbp, f.rbx, f.rdx, f.rax, f.rcx, f.rsp, f.rip, f.rflags];
+    for (i, r) in regs.iter().enumerate() { put(&mut b, sc + i * 8, *r); }
+    let segs: u64 = (f.cs & 0xffff) | ((f.ss & 0xffff) << 48);
+    put(&mut b, sc + 144, segs);
+    put(&mut b, sc + 152, if f.vector == 14 { f.err } else { 0 }); // err
+    put(&mut b, sc + 160, if f.vector == u64::MAX { 0 } else { f.vector }); // trapno
+    put(&mut b, sc + 168, mask);
+    put(&mut b, sc + 176, info.addr);
+    put(&mut b, sc + 184, fp_addr);
+    // uc_sigmask at uc + 40 + 256
+    put(&mut b, uc + 40 + 256, mask);
+    // siginfo at 8 + 304
+    b[312..440].copy_from_slice(&info.to_bytes());
+    uaccess::copy_to_user(sp, &b)?;
+
+    f.rsp = sp;
+    f.rip = act.handler;
+    f.rdi = sig as u64;
+    f.rsi = sp + 312;
+    f.rdx = sp + 8;
+    f.rax = 0;
+    f.rflags &= !((1 << 8) | (1 << 10) | (1 << 18)); // TF, DF, AC
+    f.cs = crate::arch::gdt::UCS as u64;
+    f.ss = crate::arch::gdt::UDS as u64;
+    {
+        let mut s = cur.sig.lock();
+        s.saved_mask = None;
+        s.mask |= act.mask;
+        if act.flags & SA_NODEFER == 0 { s.mask |= bit(sig); }
+        s.mask &= !UNBLOCKABLE;
+    }
+    // fresh FPU state for the handler
+    unsafe { *cur.fpu.get() = FpuArea::initial(); }
+    cur.restore_user_state();
+    Ok(())
+}
+
+pub fn sigreturn(f: &mut TrapFrame) -> KResult<u64> {
+    let cur = current();
+    let frame = f.rsp - 8;
+    let mut b = [0u8; 440];
+    uaccess::copy_from_user(&mut b, frame)?;
+    let get = |off: usize| u64::from_ne_bytes(b[off..off + 8].try_into().unwrap());
+    let sc = 8 + 40;
+    f.r8 = get(sc); f.r9 = get(sc + 8); f.r10 = get(sc + 16); f.r11 = get(sc + 24);
+    f.r12 = get(sc + 32); f.r13 = get(sc + 40); f.r14 = get(sc + 48); f.r15 = get(sc + 56);
+    f.rdi = get(sc + 64); f.rsi = get(sc + 72); f.rbp = get(sc + 80); f.rbx = get(sc + 88);
+    f.rdx = get(sc + 96); f.rax = get(sc + 104); f.rcx = get(sc + 112); f.rsp = get(sc + 120);
+    f.rip = get(sc + 128);
+    let user_flags = 0x40dd5; // CF PF AF ZF SF TF DF OF AC... (FIX_EFLAGS)
+    f.rflags = (f.rflags & !user_flags) | (get(sc + 136) & user_flags) | (1 << 9);
+    f.cs = crate::arch::gdt::UCS as u64;
+    f.ss = crate::arch::gdt::UDS as u64;
+    let fp = get(sc + 184);
+    if fp != 0 {
+        let mut area = FpuArea([0; 512]);
+        uaccess::copy_from_user(&mut area.0, fp)?;
+        // sanitize MXCSR reserved bits
+        let mx = u32::from_ne_bytes(area.0[24..28].try_into().unwrap()) & 0xffff;
+        area.0[24..28].copy_from_slice(&mx.to_ne_bytes());
+        unsafe { *cur.fpu.get() = area; }
+        cur.restore_user_state();
+    }
+    let mask = get(8 + 40 + 256);
+    cur.sig.lock().mask = mask & !UNBLOCKABLE;
+    // uc_stack restore (sigaltstack) ignored on purpose; flags kept
+    f.vector = 0; // do not restart
+    Ok(f.rax)
+}

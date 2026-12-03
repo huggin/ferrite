@@ -1,0 +1,130 @@
+#![no_std]
+#![no_main]
+#![allow(dead_code)]
+
+extern crate alloc;
+
+#[macro_use]
+mod console;
+mod arch;
+mod bootinfo;
+mod errno;
+mod fs;
+mod irq;
+mod mm;
+mod net;
+mod power;
+mod random;
+mod sync;
+mod syscall;
+mod sysfs;
+mod task;
+mod time;
+mod tty;
+mod vdso;
+
+use alloc::sync::Arc;
+use arch::cpu;
+use fs::Inode;
+
+static CMDLINE: sync::Once<&'static str> = sync::Once::new();
+pub fn cmdline() -> &'static str { CMDLINE.try_get().copied().unwrap_or("") }
+
+fn cpu_features() {
+    let (_, b7, _, _) = cpu::cpuid(7, 0);
+    let mut cr4 = cpu::read_cr4();
+    if b7 & 1 != 0 { cr4 |= 1 << 16; }       // FSGSBASE
+    if b7 & (1 << 7) != 0 { cr4 |= 1 << 20; } // SMEP
+    if b7 & (1 << 20) != 0 { cr4 |= 1 << 21; } // SMAP
+    unsafe { cpu::write_cr4(cr4) };
+    // PAT: entry 1 = WC (used by ioremap(wc)), others Linux defaults
+    unsafe { cpu::wrmsr(cpu::MSR_PAT, 0x0007_0406_0007_0106) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kmain(start_info: u64) -> ! {
+    console::init();
+    let bi = bootinfo::parse_pvh(start_info);
+    CMDLINE.set(bi.cmdline);
+    let ram = &bi.ram[..bi.nram];
+    for r in ram { println!("ram: {:#x}-{:#x}", r.0, r.1); }
+    let max_phys = ram.iter().map(|r| r.1).max().unwrap_or(0);
+    mm::frame::init(ram);
+    mm::paging::init(max_phys);
+    arch::gdt::init_bsp();
+    arch::trap::init();
+    arch::syscall::init();
+    cpu_features();
+    time::init();
+    random::init();
+    mm::vm::init();
+    let (ioapic, cpus) = bootinfo::madt(bi.rsdp);
+    irq::init(ioapic);
+    let (np, nf) = mm::frame::stats();
+    println!("ferrite: {} MiB RAM ({} MiB free), TSC {} MHz, {} CPU(s), cmdline '{}'",
+        np * 4 / 1024, nf * 4 / 1024, time::tsc_khz() / 1000, cpus.len().max(1), bi.cmdline);
+
+    // root filesystem: tmpfs + initramfs
+    let root = fs::tmpfs::TmpDir::new_root();
+    fs::set_root(root.clone());
+    let devdir = fs::tmpfs::TmpDir::new_root();
+    fs::dev::init(&devdir);
+    syscall::fs::set_devtmpfs(devdir.clone());
+    sysfs::init();
+    if bi.initrd.1 > 0 {
+        let data = unsafe { core::slice::from_raw_parts(mm::p2v(bi.initrd.0) as *const u8, bi.initrd.1 as usize) };
+        match fs::cpio::unpack(data) {
+            Ok(n) => println!("ferrite: initramfs: {} entries", n),
+            Err(e) => println!("ferrite: initramfs unpack failed: {:?}", e),
+        }
+    }
+    for d in [&b"dev"[..], b"proc", b"sys", b"tmp", b"run"] { let _ = root.create(d, fs::S_IFDIR | 0o755, 0); }
+    let _ = fs::mount(b"/dev", devdir, "devtmpfs", b"devtmpfs");
+    tty::init();
+
+    // tasks: the boot context becomes the idle task
+    let kmm = mm::vm::Mm::new().expect("kernel mm");
+    task::process::KERNEL_MM.set(kmm.clone());
+    let idle_proc = task::process::Process::new(0, alloc::sync::Weak::new(), 0, 0);
+    let idle_fs = Arc::new(sync::SpinLock::new(task::FsCtx { cwd: fs::root(), cwd_path: b"/".to_vec(), umask: 0o022 }));
+    let idle = task::Task::new(0, idle_proc, kmm, Arc::new(sync::SpinLock::new(fs::FdTable::new())), idle_fs);
+    idle.set_state(task::State::Running);
+    task::sched::init_idle(idle);
+
+    let init_path: &[u8] = bi.cmdline.split(' ').find_map(|a| a.strip_prefix("init=")).map(|s| s.as_bytes()).unwrap_or(b"/init");
+    start_init(init_path);
+    task::sched::idle_loop();
+}
+
+fn start_init(path: &[u8]) {
+    let t = task::exec::spawn_init(path);
+    // run execve on behalf of init, from the boot context
+    let saved = arch::gdt::percpu().current;
+    arch::gdt::percpu().current = Arc::as_ptr(&t) as u64;
+    {
+        let files = t.files();
+        let mut ft = files.lock();
+        for _ in 0..3 {
+            let con = fs::File::new(tty::console(), fs::O_RDWR, b"/dev/console".to_vec()).unwrap();
+            ft.alloc(con, false).unwrap();
+        }
+    }
+    let mut frame = arch::trap::TrapFrame::default();
+    let argv = alloc::vec![path.to_vec()];
+    let envp = alloc::vec![b"HOME=/".to_vec(), b"TERM=linux".to_vec()];
+    if let Err(e) = task::exec::execve(&mut frame, path, argv, envp) {
+        panic!("cannot exec init {:?}: {:?}", core::str::from_utf8(path), e);
+    }
+    t.prime(&frame);
+    arch::gdt::percpu().current = saved;
+    unsafe { cpu::write_cr3(mm::paging::kernel_pml4()) };
+    task::sched::wake(&t);
+}
+
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    cpu::irq_disable();
+    unsafe { console::force_unlock() };
+    println!("\nKERNEL PANIC: {}", info);
+    power::poweroff(0x7f);
+}

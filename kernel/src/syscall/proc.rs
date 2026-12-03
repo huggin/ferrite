@@ -1,0 +1,346 @@
+//! Process, signal, credential and futex syscalls.
+use core::sync::atomic::Ordering;
+use crate::arch::trap::TrapFrame;
+use crate::errno::*;
+use crate::mm::uaccess;
+use crate::task::{self, current, current_arc, futex, process::{self, *}, signal::{self, *}};
+use super::R;
+
+pub fn sys_clone(f: &mut TrapFrame, flags: u64, stack: u64, ptid: u64, ctid: u64, tls: u64) -> R {
+    let a = CloneArgs { flags: flags & !0xff, stack, parent_tid: ptid, child_tid: ctid, tls, exit_signal: (flags & 0xff) as u32 };
+    Ok(process::clone(f, a)? as i64)
+}
+
+pub fn sys_clone3(f: &mut TrapFrame, args: u64, size: usize) -> R {
+    if size < 64 { return Err(EINVAL) }
+    let a: [u64; 8] = uaccess::read(args)?;
+    // flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls
+    let stack = if a[5] != 0 { a[5] + a[6] } else { 0 };
+    let ca = CloneArgs { flags: a[0], stack, parent_tid: a[3], child_tid: a[2], tls: a[7], exit_signal: a[4] as u32 };
+    Ok(process::clone(f, ca)? as i64)
+}
+
+pub fn sys_execve(f: &mut TrapFrame, dirfd: i32, path: u64, argv: u64, envp: u64, flags: u32) -> R {
+    let p = uaccess::read_cstr(path, 4096)?;
+    let argv = uaccess::read_strv(argv)?;
+    let envp = uaccess::read_strv(envp)?;
+    let p = if dirfd != crate::fs::AT_FDCWD && p.first() != Some(&b'/') {
+        let fl = super::fs::file(dirfd)?;
+        if p.is_empty() && flags & 0x1000 != 0 { fl.path.clone() } else { crate::fs::join(&fl.path, &p) }
+    } else { p };
+    task::exec::execve(f, &p, argv, envp)?;
+    Ok(0)
+}
+
+pub fn sys_wait4(pid: i32, status: u64, options: u32, rusage: u64) -> R {
+    let target = if pid == -1 { WaitTarget::Any } else if pid > 0 { WaitTarget::Pid(pid) } else if pid == 0 { WaitTarget::Pgid(current().proc.pgid()) } else { WaitTarget::Pgid(-pid) };
+    let (p, st, _) = process::wait(target, options | WEXITED)?;
+    if p > 0 && status != 0 { uaccess::write(status, &st)?; }
+    if rusage != 0 { uaccess::clear_user(rusage, 144)?; }
+    Ok(p as i64)
+}
+
+pub fn sys_waitid(idtype: u32, id: i32, info: u64, options: u32, rusage: u64) -> R {
+    let target = match idtype { 0 => WaitTarget::Any, 1 => WaitTarget::Pid(id), 2 => WaitTarget::Pgid(if id == 0 { current().proc.pgid() } else { id }), _ => return Err(EINVAL) };
+    if options & (WEXITED | WUNTRACED | WCONTINUED) == 0 { return Err(EINVAL) }
+    let (p, st, _) = process::wait(target, options)?;
+    if info != 0 {
+        let mut si = SigInfo::default();
+        if p > 0 {
+            si.signo = SIGCHLD as i32;
+            si.pid = p;
+            if st & 0x7f == 0 { si.code = 1; si.status = (st >> 8) & 0xff; }
+            else if st == 0xffff { si.code = 6; si.status = SIGCONT as i32; }
+            else if st & 0xff == 0x7f { si.code = 5; si.status = (st >> 8) & 0xff; }
+            else { si.code = if st & 0x80 != 0 { 3 } else { 2 }; si.status = st & 0x7f; }
+            uaccess::copy_to_user(info, &si.to_bytes())?;
+        } else {
+            uaccess::clear_user(info, 128)?;
+        }
+    }
+    if rusage != 0 { uaccess::clear_user(rusage, 144)?; }
+    Ok(0)
+}
+
+pub fn sys_rt_sigaction(sig: u32, act: u64, old: u64, size: u64) -> R {
+    if sig == 0 || sig > 64 || size != 8 { return Err(EINVAL) }
+    let cur = current();
+    let prev = cur.proc.sigactions.lock()[(sig - 1) as usize];
+    if act != 0 {
+        if sig == SIGKILL || sig == SIGSTOP { return Err(EINVAL) }
+        let mut a: SigAction = uaccess::read(act)?;
+        a.mask &= !UNBLOCKABLE;
+        cur.proc.sigactions.lock()[(sig - 1) as usize] = a;
+        // setting SIG_IGN discards pending instances
+        if a.handler == SIG_IGN || (a.handler == SIG_DFL && matches!(sig, SIGCHLD | SIGURG | SIGWINCH)) {
+            cur.proc.shared_pending.fetch_and(!bit(sig), Ordering::AcqRel);
+            for t in cur.proc.inner.lock().threads.iter() { t.sig.lock().pending &= !bit(sig); }
+        }
+    }
+    if old != 0 { uaccess::write(old, &prev)?; }
+    Ok(0)
+}
+
+pub fn sys_rt_sigprocmask(how: u32, set: u64, old: u64, size: u64) -> R {
+    if size != 8 { return Err(EINVAL) }
+    let cur = current();
+    let prev = cur.sig.lock().mask;
+    if set != 0 {
+        let s: u64 = uaccess::read(set)?;
+        let mut g = cur.sig.lock();
+        g.mask = match how { 0 => prev | s, 1 => prev & !s, 2 => s, _ => return Err(EINVAL) } & !UNBLOCKABLE;
+    }
+    if old != 0 { uaccess::write(old, &prev)?; }
+    Ok(0)
+}
+
+pub fn sys_rt_sigpending(set: u64) -> R {
+    let cur = current();
+    let p = cur.sig.lock().pending | cur.proc.shared_pending.load(Ordering::Acquire);
+    let m = cur.sig.lock().mask;
+    uaccess::write(set, &(p & m))?;
+    Ok(0)
+}
+
+pub fn sys_rt_sigsuspend(set: u64, size: u64) -> R {
+    if size != 8 { return Err(EINVAL) }
+    let s: u64 = uaccess::read(set)?;
+    let cur = current_arc();
+    {
+        let mut g = cur.sig.lock();
+        g.saved_mask = Some(g.mask);
+        g.mask = s & !UNBLOCKABLE;
+    }
+    static Q: task::wait::WaitQueue = task::wait::WaitQueue::new();
+    let _ = task::wait::wait_until::<()>(&[&Q], None, || None);
+    // saved_mask is restored by signal delivery (it is put in the frame)
+    Err(ERESTARTNOHAND)
+}
+
+pub fn sys_pause() -> R {
+    static Q: task::wait::WaitQueue = task::wait::WaitQueue::new();
+    let _ = task::wait::wait_until::<()>(&[&Q], None, || None);
+    Err(ERESTARTNOHAND)
+}
+
+pub fn sys_rt_sigtimedwait(set: u64, info: u64, timeout: u64, size: u64) -> R {
+    if size != 8 { return Err(EINVAL) }
+    let s: u64 = uaccess::read::<u64>(set)? & !UNBLOCKABLE;
+    let deadline = if timeout != 0 { let t: [i64; 2] = uaccess::read(timeout)?; Some(crate::time::now() + (t[0] as u64) * 1_000_000_000 + t[1] as u64) } else { None };
+    let cur = current_arc();
+    static Q: task::wait::WaitQueue = task::wait::WaitQueue::new();
+    // temporarily unblock nothing: we poll pending bits of the wanted set
+    let take = || {
+        let mut g = cur.sig.lock();
+        let shared = cur.proc.shared_pending.load(Ordering::Acquire);
+        let ready = (g.pending | shared) & s;
+        if ready == 0 { return None }
+        let sig = ready.trailing_zeros() + 1;
+        if g.pending & bit(sig) != 0 { g.pending &= !bit(sig); } else { cur.proc.shared_pending.fetch_and(!bit(sig), Ordering::AcqRel); }
+        Some((sig, g.info[(sig - 1) as usize]))
+    };
+    // wake on any signal: signal_pending() wakes us only for unblocked signals, so
+    // temporarily unblock the waited set (Linux does the same)
+    let old_mask = { let mut g = cur.sig.lock(); let m = g.mask; g.mask &= !s; m };
+    let r = task::wait::wait_until(&[&Q], deadline, || take());
+    cur.sig.lock().mask = old_mask;
+    let r = match r { Ok(v) => Some(v), Err(ETIMEDOUT) => return Err(EAGAIN), Err(_) => take() };
+    match r {
+        Some((sig, si)) => { if info != 0 { uaccess::copy_to_user(info, &si.to_bytes())?; } Ok(sig as i64) }
+        None => Err(EINTR),
+    }
+}
+
+pub fn sys_rt_sigqueueinfo(pid: i32, sig: u32, info: u64) -> R {
+    let mut b = [0u8; 128];
+    uaccess::copy_from_user(&mut b, info)?;
+    let p = process::find_proc(pid).ok_or(ESRCH)?;
+    let si = SigInfo { signo: sig as i32, code: i32::from_ne_bytes(b[8..12].try_into().unwrap()), pid: i32::from_ne_bytes(b[16..20].try_into().unwrap()), value: u64::from_ne_bytes(b[24..32].try_into().unwrap()), ..Default::default() };
+    send_proc(&p, sig, Some(si));
+    Ok(0)
+}
+
+pub fn sys_sigaltstack(ss: u64, old: u64) -> R {
+    let cur = current();
+    let (sp, size, flags) = cur.sig.lock().altstack;
+    let rsp = cur.frame().rsp;
+    let on = size != 0 && rsp > sp && rsp <= sp + size;
+    if old != 0 {
+        let mut b = [0u8; 24];
+        b[0..8].copy_from_slice(&sp.to_ne_bytes());
+        b[8..12].copy_from_slice(&(if on { 1i32 } else { flags }).to_ne_bytes());
+        b[16..24].copy_from_slice(&size.to_ne_bytes());
+        uaccess::copy_to_user(old, &b)?;
+    }
+    if ss != 0 {
+        if on { return Err(EPERM) }
+        let b: [u64; 3] = uaccess::read(ss)?;
+        let fl = b[1] as i32;
+        if fl & !(2 | (1 << 31)) != 0 { return Err(EINVAL) }
+        if fl & 2 != 0 { cur.sig.lock().altstack = (0, 0, 2); }
+        else {
+            if b[2] < 2048 { return Err(ENOMEM) }
+            cur.sig.lock().altstack = (b[0], b[2], 0);
+        }
+    }
+    Ok(0)
+}
+
+pub fn sys_tgkill(tgid: i32, tid: i32, sig: u32) -> R {
+    if sig > 64 || tid <= 0 { return Err(EINVAL) }
+    let t = task::find_task(tid).ok_or(ESRCH)?;
+    if tgid != -1 && t.pid() != tgid { return Err(ESRCH) }
+    send_task(&t, sig, None);
+    Ok(0)
+}
+pub fn sys_pidfd_send_signal(_fd: i32, _sig: u32) -> R { Err(ENOSYS) }
+
+pub fn sys_arch_prctl(code: u32, addr: u64) -> R {
+    let cur = current();
+    match code {
+        0x1001 => { cur.gs_base.store(addr, Ordering::Relaxed); unsafe { crate::arch::cpu::wrmsr(crate::arch::cpu::MSR_KERNEL_GS_BASE, addr) }; Ok(0) }
+        0x1002 => { if addr >= crate::mm::USER_END { return Err(EPERM) } cur.fs_base.store(addr, Ordering::Relaxed); unsafe { crate::arch::cpu::wrmsr(crate::arch::cpu::MSR_FS_BASE, addr) }; Ok(0) }
+        0x1003 => { uaccess::write(addr, &unsafe { crate::arch::cpu::rdmsr(crate::arch::cpu::MSR_FS_BASE) })?; Ok(0) }
+        0x1004 => { uaccess::write(addr, &cur.gs_base.load(Ordering::Relaxed))?; Ok(0) }
+        0x3001 => Err(EINVAL), // ARCH_CET_STATUS
+        0x1011 => Ok(0),        // ARCH_GET_CPUID
+        _ => Err(EINVAL),
+    }
+}
+
+pub fn sys_prctl(op: u32, a2: u64, _a3: u64) -> R {
+    let cur = current();
+    match op {
+        15 => { // PR_SET_NAME
+            let n = uaccess::read_cstr(a2, 64).unwrap_or_default();
+            let mut c = [0u8; 16]; let l = n.len().min(15); c[..l].copy_from_slice(&n[..l]);
+            *cur.comm.lock() = c; Ok(0)
+        }
+        16 => { let c = *cur.comm.lock(); uaccess::copy_to_user(a2, &c)?; Ok(0) }
+        1 | 2 | 3 | 4 | 8 | 36 | 37 | 38 | 39 | 22 | 21 | 24 | 23 | 47 | 59 => Ok(0),
+        _ => Err(EINVAL),
+    }
+}
+
+const FUTEX_WAIT: u32 = 0; const FUTEX_WAKE: u32 = 1; const FUTEX_REQUEUE: u32 = 3; const FUTEX_CMP_REQUEUE: u32 = 4;
+const FUTEX_WAKE_OP: u32 = 5; const FUTEX_WAIT_BITSET: u32 = 9; const FUTEX_WAKE_BITSET: u32 = 10;
+
+pub fn sys_futex(addr: u64, op: u32, val: u32, timeout: u64, addr2: u64, val3: u32) -> R {
+    let private = op & 128 != 0;
+    let realtime = op & 256 != 0;
+    match op & 127 {
+        FUTEX_WAIT | FUTEX_WAIT_BITSET => {
+            let deadline = if timeout != 0 {
+                let t: [i64; 2] = uaccess::read(timeout)?;
+                if t[0] < 0 || t[1] < 0 || t[1] >= 1_000_000_000 { return Err(EINVAL) }
+                let ns = t[0] as u64 * 1_000_000_000 + t[1] as u64;
+                Some(if op & 127 == FUTEX_WAIT { crate::time::now() + ns } else if realtime { (ns.saturating_sub(crate::time::realtime())) + crate::time::now() } else { ns })
+            } else { None };
+            let bs = if op & 127 == FUTEX_WAIT { u32::MAX } else { val3 };
+            futex::wait(addr, val, deadline, bs, private)
+        }
+        FUTEX_WAKE => futex::wake_shared(addr, val, u32::MAX, private),
+        FUTEX_WAKE_BITSET => { if val3 == 0 { return Err(EINVAL) } futex::wake_shared(addr, val, val3, private) }
+        FUTEX_REQUEUE => futex::requeue(addr, val, timeout as u32, addr2, None, private),
+        FUTEX_CMP_REQUEUE => futex::requeue(addr, val, timeout as u32, addr2, Some(val3), private),
+        FUTEX_WAKE_OP => futex::wake_op(addr, val, addr2, timeout as u32, val3, private),
+        _ => Err(ENOSYS),
+    }
+}
+pub fn sys_get_robust_list(tid: i32, head: u64, len: u64) -> R {
+    let t = if tid == 0 { current_arc() } else { task::find_task(tid).ok_or(ESRCH)? };
+    uaccess::write(head, &t.robust_list.load(Ordering::Relaxed))?;
+    uaccess::write(len, &24u64)?;
+    Ok(0)
+}
+
+pub fn sys_setresuid(r: u32, e: u32, s: u32) -> R {
+    let cur = current();
+    let mut pi = cur.proc.inner.lock();
+    let c = &mut pi.creds;
+    if c.euid != 0 {
+        for v in [r, e, s] { if v != u32::MAX && v != c.uid && v != c.euid && v != c.suid { return Err(EPERM) } }
+    }
+    if r != u32::MAX { c.uid = r } if e != u32::MAX { c.euid = e } if s != u32::MAX { c.suid = s }
+    Ok(0)
+}
+pub fn sys_setresgid(r: u32, e: u32, s: u32) -> R {
+    let cur = current();
+    let mut pi = cur.proc.inner.lock();
+    let c = &mut pi.creds;
+    if r != u32::MAX { c.gid = r } if e != u32::MAX { c.egid = e } if s != u32::MAX { c.sgid = s }
+    Ok(0)
+}
+pub fn sys_getresuid(r: u64, e: u64, s: u64) -> R { let c = current().proc.creds(); uaccess::write(r, &c.uid)?; uaccess::write(e, &c.euid)?; uaccess::write(s, &c.suid)?; Ok(0) }
+pub fn sys_getresgid(r: u64, e: u64, s: u64) -> R { let c = current().proc.creds(); uaccess::write(r, &c.gid)?; uaccess::write(e, &c.egid)?; uaccess::write(s, &c.sgid)?; Ok(0) }
+pub fn sys_getpgid(pid: i32) -> R { let p = if pid == 0 { current().proc.clone() } else { process::find_proc(pid).ok_or(ESRCH)? }; Ok(p.pgid() as i64) }
+pub fn sys_getsid(pid: i32) -> R { let p = if pid == 0 { current().proc.clone() } else { process::find_proc(pid).ok_or(ESRCH)? }; Ok(p.sid() as i64) }
+pub fn sys_capget(hdr: u64, data: u64) -> R {
+    let mut h: [u32; 2] = uaccess::read(hdr)?;
+    if h[0] != 0x20080522 && h[0] != 0x20071026 && h[0] != 0x19980330 { h[0] = 0x20080522; uaccess::write(hdr, &h)?; return Err(EINVAL) }
+    if data != 0 {
+        let full = if current().proc.creds().euid == 0 { u32::MAX } else { 0 };
+        let d: [u32; 6] = [full, full, 0, full & 0x1ff, full & 0x1ff, 0];
+        uaccess::write(data, &d)?;
+    }
+    Ok(0)
+}
+
+pub fn sys_prlimit(pid: i32, res: u32, new: u64, old: u64) -> R {
+    if res >= 16 { return Err(EINVAL) }
+    let p = if pid == 0 { current().proc.clone() } else { process::find_proc(pid).ok_or(ESRCH)? };
+    let prev = p.inner.lock().rlimits[res as usize];
+    if new != 0 {
+        let n: [u64; 2] = uaccess::read(new)?;
+        if n[0] > n[1] { return Err(EINVAL) }
+        p.inner.lock().rlimits[res as usize] = (n[0], n[1]);
+        if res == 7 { current().files().lock().limit = n[0].min(1 << 20) as usize; }
+    }
+    if old != 0 { uaccess::write(old, &[prev.0, prev.1])?; }
+    Ok(0)
+}
+
+pub fn sys_getrusage(_who: i32, buf: u64) -> R {
+    let mut b = [0u64; 18];
+    let t = crate::time::now();
+    b[0] = t / 1_000_000_000; b[1] = (t / 1000) % 1_000_000;
+    uaccess::write(buf, &b)?;
+    Ok(0)
+}
+pub fn sys_times(buf: u64) -> R {
+    let ticks = crate::time::now() / 10_000_000;
+    if buf != 0 { uaccess::write(buf, &[ticks, 0u64, 0, 0])?; }
+    Ok(ticks as i64)
+}
+
+pub fn sys_sched_misc(nr: u64, a: [u64; 6]) -> R {
+    match nr {
+        142 | 144 => Ok(0),                          // sched_setparam / setscheduler
+        143 => { uaccess::write(a[1], &0i32)?; Ok(0) } // getparam
+        145 => Ok(0),                                // getscheduler: SCHED_OTHER
+        146 => Ok(if a[0] == 1 || a[0] == 2 { 99 } else { 0 }),
+        147 => Ok(0),
+        148 => { uaccess::write(a[1], &[0i64, 4_000_000])?; Ok(0) }
+        _ => Err(ENOSYS),
+    }
+}
+pub fn sys_sched_getaffinity(_pid: i32, len: usize, mask: u64) -> R {
+    if len < 8 { return Err(EINVAL) }
+    uaccess::write(mask, &1u64)?;
+    Ok(8)
+}
+pub fn sys_getcpu(cpu: u64, node: u64) -> R {
+    if cpu != 0 { uaccess::write(cpu, &0u32)?; }
+    if node != 0 { uaccess::write(node, &0u32)?; }
+    Ok(0)
+}
+
+pub fn sys_reboot(m1: u32, m2: u32, cmd: u32) -> R {
+    if m1 != 0xfee1dead || ![672274793, 85072278, 369367448, 537993216].contains(&m2) { return Err(EINVAL) }
+    match cmd {
+        0x4321FEDC | 0xCDEF0123 => crate::power::poweroff(0),
+        0x01234567 | 0xA1B2C3D4 => crate::power::reboot(),
+        0 | 0x89ABCDEF => Ok(0),
+        _ => Err(EINVAL),
+    }
+}

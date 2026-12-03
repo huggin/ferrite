@@ -1,0 +1,648 @@
+//! File and filesystem syscalls.
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use crate::errno::*;
+use crate::fs::{self, *};
+use crate::mm::uaccess::{self, read_cstr};
+use crate::task::{self, current};
+use super::R;
+
+pub const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
+pub const AT_REMOVEDIR: u32 = 0x200;
+pub const AT_SYMLINK_FOLLOW: u32 = 0x400;
+pub const AT_EMPTY_PATH: u32 = 0x1000;
+
+pub fn file(fd: i32) -> KResult<Arc<File>> { current().files().lock().get(fd) }
+
+fn path_arg(p: u64) -> KResult<Vec<u8>> { read_cstr(p, 4096) }
+
+/// Lookup base for *at() calls.
+pub fn start_at(dirfd: i32, path: &[u8]) -> KResult<Option<Start>> {
+    if dirfd == AT_FDCWD || path.first() == Some(&b'/') { return Ok(None) }
+    let f = file(dirfd)?;
+    if !f.inode.is_dir() { return Err(ENOTDIR) }
+    Ok(Some(Start { inode: f.inode.clone(), path: f.path.clone() }))
+}
+
+/// Resolve (dirfd, path) honoring AT_EMPTY_PATH.
+fn lookup_at(dirfd: i32, path: &[u8], flags: u32) -> KResult<(Arc<dyn Inode>, Vec<u8>)> {
+    if path.is_empty() {
+        if flags & AT_EMPTY_PATH == 0 { return Err(ENOENT) }
+        if dirfd == AT_FDCWD { return Ok(current().cwd()) }
+        let f = file(dirfd)?;
+        return Ok((f.inode.clone(), f.path.clone()));
+    }
+    let start = start_at(dirfd, path)?;
+    fs::resolve(start, path, flags & AT_SYMLINK_NOFOLLOW == 0)
+}
+
+pub fn sys_read(fd: i32, buf: u64, len: usize) -> R {
+    let f = file(fd)?;
+    uaccess::check(buf, len)?;
+    if f.inode.is_dir() { return Err(EISDIR) }
+    Ok(f.read(&mut IoBuf::U(buf, len))? as i64)
+}
+pub fn sys_write(fd: i32, buf: u64, len: usize) -> R {
+    let f = file(fd)?;
+    uaccess::check(buf, len)?;
+    Ok(f.write(&IoSrc::U(buf, len))? as i64)
+}
+pub fn sys_pread(fd: i32, buf: u64, len: usize, off: i64) -> R {
+    let f = file(fd)?;
+    if off < 0 { return Err(EINVAL) }
+    if !f.inode.seekable() { return Err(ESPIPE) }
+    if !f.readable() { return Err(EBADF) }
+    if f.inode.is_dir() { return Err(EISDIR) }
+    Ok(f.inode.read_at(off as u64, &mut IoBuf::U(buf, len), Some(&f))? as i64)
+}
+pub fn sys_pwrite(fd: i32, buf: u64, len: usize, off: i64) -> R {
+    let f = file(fd)?;
+    if off < 0 { return Err(EINVAL) }
+    if !f.inode.seekable() { return Err(ESPIPE) }
+    if !f.writable() { return Err(EBADF) }
+    Ok(f.inode.write_at(off as u64, &IoSrc::U(buf, len), Some(&f))? as i64)
+}
+
+fn iovecs(iov: u64, cnt: usize) -> KResult<Vec<(u64, usize)>> {
+    if cnt > 1024 { return Err(EINVAL) }
+    let mut v = Vec::with_capacity(cnt);
+    for i in 0..cnt {
+        let e: [u64; 2] = uaccess::read(iov + i as u64 * 16)?;
+        if e[1] as i64 > isize::MAX as i64 { return Err(EINVAL) }
+        v.push((e[0], e[1] as usize));
+    }
+    Ok(v)
+}
+pub fn sys_readv(fd: i32, iov: u64, cnt: usize, off: Option<i64>) -> R {
+    let f = file(fd)?;
+    let mut total = 0i64;
+    for (b, l) in iovecs(iov, cnt)? {
+        if l == 0 { continue }
+        let n = match off {
+            Some(o) => f.inode.read_at(o as u64 + total as u64, &mut IoBuf::U(b, l), Some(&f)),
+            None => f.read(&mut IoBuf::U(b, l)),
+        };
+        match n { Ok(n) => { total += n as i64; if n < l { break } } Err(e) => { if total == 0 { return Err(e) } break } }
+    }
+    Ok(total)
+}
+pub fn sys_writev(fd: i32, iov: u64, cnt: usize, off: Option<i64>) -> R {
+    let f = file(fd)?;
+    let mut total = 0i64;
+    for (b, l) in iovecs(iov, cnt)? {
+        if l == 0 { continue }
+        let n = match off {
+            Some(o) => f.inode.write_at(o as u64 + total as u64, &IoSrc::U(b, l), Some(&f)),
+            None => f.write(&IoSrc::U(b, l)),
+        };
+        match n { Ok(n) => { total += n as i64; if n < l { break } } Err(e) => { if total == 0 { return Err(e) } break } }
+    }
+    Ok(total)
+}
+
+pub fn sys_openat(dirfd: i32, path: u64, flags: u32, mode: u32) -> R {
+    let p = path_arg(path)?;
+    let f = open_path(dirfd, &p, flags, mode)?;
+    let fd = current().files().lock().alloc(f, flags & O_CLOEXEC != 0)?;
+    Ok(fd as i64)
+}
+
+pub fn open_path(dirfd: i32, p: &[u8], flags: u32, mode: u32) -> KResult<Arc<File>> {
+    if p.is_empty() { return Err(ENOENT) }
+    let start = start_at(dirfd, p)?;
+    let follow = flags & O_NOFOLLOW == 0;
+    let (inode, canon) = if flags & O_CREAT != 0 {
+        let (dir, dpath, name) = fs::resolve_parent(start, p)?;
+        if name == b"." || name == b".." || p.ends_with(b"/") { return Err(EISDIR) }
+        match dir.lookup(&name) {
+            Ok(i) => {
+                if flags & O_EXCL != 0 { return Err(EEXIST) }
+                if i.mode() & S_IFMT == S_IFLNK {
+                    if !follow { return Err(ELOOP) }
+                    fs::resolve(Some(Start { inode: dir.clone(), path: dpath.clone() }), &name, true)?
+                } else { (i, fs::join(&dpath, &name)) }
+            }
+            Err(ENOENT) => {
+                let um = task::current().umask();
+                (dir.create(&name, S_IFREG | (mode & 0o7777 & !um), 0)?, fs::join(&dpath, &name))
+            }
+            Err(e) => return Err(e),
+        }
+    } else {
+        fs::resolve(start, p, follow)?
+    };
+    let m = inode.mode() & S_IFMT;
+    if m == S_IFLNK && flags & O_PATH == 0 { return Err(ELOOP) }
+    if flags & O_DIRECTORY != 0 && m != S_IFDIR { return Err(ENOTDIR) }
+    let acc = flags & O_ACCMODE;
+    if m == S_IFDIR && (acc != O_RDONLY || flags & O_CREAT != 0) && flags & O_PATH == 0 { return Err(EISDIR) }
+    if flags & O_PATH != 0 { return File::new(inode, flags, canon) }
+    // permission check (root bypasses all but needs no check)
+    let creds = current().proc.creds();
+    if creds.euid != 0 {
+        let st = inode.stat();
+        let bits = if st.uid == creds.euid { st.mode >> 6 } else if st.gid == creds.egid { st.mode >> 3 } else { st.mode } & 7;
+        if (acc != O_WRONLY && bits & 4 == 0) || (acc != O_RDONLY && bits & 2 == 0) { return Err(EACCES) }
+    }
+    // magic /proc/self/fd links reopen the same object
+    if let Some(l) = inode.as_any().downcast_ref::<fs::proc::FdLink>() {
+        let target = l.file.inode.clone();
+        return File::new(target, flags, l.file.path.clone());
+    }
+    let rdev = inode.stat().rdev;
+    let is_chr = m == S_IFCHR;
+    let target = match inode.clone().open_target() { Some(r) => r?, None => inode.clone() };
+    if flags & O_TRUNC != 0 && acc != O_RDONLY && m == S_IFREG { target.truncate(0)?; }
+    let f = File::new(target, flags, canon)?;
+    // acquiring a controlling terminal (never via /dev/console, like Linux)
+    if is_chr && rdev == ((4 << 8) | 64) && flags & O_NOCTTY == 0 {
+        let cur = current();
+        let leader = { let pi = cur.proc.inner.lock(); pi.sid == cur.proc.pid && !pi.ctty };
+        if leader { let _ = f.inode.ioctl(&f, 0x540E, 0); }
+    }
+    Ok(f)
+}
+
+pub fn sys_close(fd: i32) -> R { current().files().lock().close(fd)?; Ok(0) }
+
+pub fn sys_close_range(first: u32, last: u32, flags: u32) -> R {
+    let ft = current().files();
+    let mut t = ft.lock();
+    let end = (last as usize).min(t.fds.len().saturating_sub(1));
+    for fd in first as usize..=end {
+        if fd >= t.fds.len() { break }
+        if flags & 4 != 0 { if let Some(e) = t.fds[fd].as_mut() { e.cloexec = true; } } else { t.fds[fd] = None; }
+    }
+    Ok(0)
+}
+
+pub fn sys_lseek(fd: i32, off: i64, whence: u32) -> R {
+    let f = file(fd)?;
+    if !f.inode.seekable() { return Err(ESPIPE) }
+    let mut pos = f.pos.lock();
+    let new = match whence {
+        0 => off,
+        1 => *pos as i64 + off,
+        2 => f.inode.stat().size as i64 + off,
+        3 => { if off as u64 >= f.inode.stat().size { return Err(ENXIO) } off } // SEEK_DATA
+        4 => { let s = f.inode.stat().size as i64; if off >= s { return Err(ENXIO) } s } // SEEK_HOLE
+        _ => return Err(EINVAL),
+    };
+    if new < 0 { return Err(EINVAL) }
+    *pos = new as u64;
+    Ok(new)
+}
+
+pub fn sys_dup(fd: i32) -> R {
+    let ft = current().files();
+    let mut t = ft.lock();
+    let f = t.get(fd)?;
+    Ok(t.alloc(f, false)? as i64)
+}
+pub fn sys_dup3(old: i32, new: i32, flags: u32, dup2: bool) -> R {
+    let ft = current().files();
+    let mut t = ft.lock();
+    let f = t.get(old)?;
+    if old == new { return if dup2 { Ok(new as i64) } else { Err(EINVAL) } }
+    if new < 0 || new as usize >= t.limit { return Err(EBADF) }
+    let prev = t.set(new as usize, f, flags & O_CLOEXEC != 0);
+    drop(t);
+    drop(prev);
+    Ok(new as i64)
+}
+
+pub fn sys_pipe2(fds: u64, flags: u32) -> R {
+    let p = pipe::Pipe::new();
+    let r = File::new(p.clone(), O_RDONLY | (flags & O_NONBLOCK), Vec::new())?;
+    let w = File::new(p, O_WRONLY | (flags & O_NONBLOCK), Vec::new())?;
+    let ft = current().files();
+    let mut t = ft.lock();
+    let a = t.alloc(r, flags & O_CLOEXEC != 0)?;
+    let b = match t.alloc(w, flags & O_CLOEXEC != 0) { Ok(b) => b, Err(e) => { let _ = t.close(a); return Err(e) } };
+    drop(t);
+    if let Err(e) = uaccess::write(fds, &[a, b]) {
+        let mut t = ft.lock(); let _ = t.close(a); let _ = t.close(b);
+        return Err(e);
+    }
+    Ok(0)
+}
+
+const F_DUPFD: u32 = 0; const F_GETFD: u32 = 1; const F_SETFD: u32 = 2; const F_GETFL: u32 = 3; const F_SETFL: u32 = 4;
+const F_GETLK: u32 = 5; const F_SETLK: u32 = 6; const F_SETLKW: u32 = 7; const F_SETOWN: u32 = 8; const F_GETOWN: u32 = 9;
+const F_DUPFD_CLOEXEC: u32 = 1030; const F_SETPIPE_SZ: u32 = 1031; const F_GETPIPE_SZ: u32 = 1032;
+const F_ADD_SEALS: u32 = 1033; const F_GET_SEALS: u32 = 1034; const F_OFD_GETLK: u32 = 36; const F_OFD_SETLK: u32 = 37; const F_OFD_SETLKW: u32 = 38;
+
+pub fn sys_fcntl(fd: i32, cmd: u32, arg: u64) -> R {
+    let ft = current().files();
+    match cmd {
+        F_DUPFD | F_DUPFD_CLOEXEC => {
+            let mut t = ft.lock();
+            let f = t.get(fd)?;
+            if arg as usize >= t.limit { return Err(EINVAL) }
+            Ok(t.alloc_from(arg as usize, f, cmd == F_DUPFD_CLOEXEC)? as i64)
+        }
+        F_GETFD => { let t = ft.lock(); t.get(fd)?; Ok(t.fds[fd as usize].as_ref().unwrap().cloexec as i64) }
+        F_SETFD => { let mut t = ft.lock(); t.get(fd)?; t.fds[fd as usize].as_mut().unwrap().cloexec = arg & 1 != 0; Ok(0) }
+        F_GETFL => { let f = file(fd)?; Ok(f.flags() as i64 | 0o100000) } // O_LARGEFILE
+        F_SETFL => {
+            let f = file(fd)?;
+            let keep = f.flags() & !(O_APPEND | O_NONBLOCK | 0o20000 | 0o40000 | 0o1000000);
+            f.flags.store(keep | (arg as u32 & (O_APPEND | O_NONBLOCK | 0o20000 | 0o40000 | 0o1000000)), core::sync::atomic::Ordering::Relaxed);
+            Ok(0)
+        }
+        F_GETLK | F_OFD_GETLK => {
+            file(fd)?;
+            let mut l: [u8; 32] = uaccess::read(arg)?;
+            l[0..2].copy_from_slice(&2u16.to_ne_bytes()); // F_UNLCK
+            uaccess::write(arg, &l)?;
+            Ok(0)
+        }
+        F_SETLK | F_SETLKW | F_OFD_SETLK | F_OFD_SETLKW => { file(fd)?; Ok(0) }
+        F_SETOWN | F_GETOWN => { file(fd)?; Ok(0) }
+        F_GETPIPE_SZ | F_SETPIPE_SZ => {
+            let f = file(fd)?;
+            let p = f.inode.as_any().downcast_ref::<pipe::Pipe>().ok_or(EBADF)?;
+            if cmd == F_SETPIPE_SZ { if arg > 1 << 20 { return Err(EPERM) } Ok(p.set_cap((arg as usize).next_power_of_two()) as i64) } else { Ok(p.cap() as i64) }
+        }
+        F_ADD_SEALS => { file(fd)?; Ok(0) }
+        F_GET_SEALS => { file(fd)?; Ok(0) }
+        _ => Err(EINVAL),
+    }
+}
+
+pub fn sys_flock(fd: i32, _op: u32) -> R { file(fd)?; Ok(0) }
+
+pub fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> R {
+    let f = file(fd)?;
+    match cmd {
+        0x5421 => { // FIONBIO
+            let v: i32 = uaccess::read(arg)?;
+            let fl = f.flags();
+            f.flags.store(if v != 0 { fl | O_NONBLOCK } else { fl & !O_NONBLOCK }, core::sync::atomic::Ordering::Relaxed);
+            Ok(0)
+        }
+        0x5451 | 0x5450 => {
+            let ft = current().files();
+            let mut t = ft.lock();
+            t.fds[fd as usize].as_mut().unwrap().cloexec = cmd == 0x5451;
+            Ok(0)
+        }
+        0x541B if f.inode.mode() & S_IFMT == S_IFREG => {
+            let pos = *f.pos.lock();
+            let n = f.inode.stat().size.saturating_sub(pos) as i32;
+            uaccess::write(arg, &n)?; Ok(0)
+        }
+        _ => f.inode.ioctl(&f, cmd, arg),
+    }
+}
+
+// ---------------- stat ----------------
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct KStat { dev: u64, ino: u64, nlink: u64, mode: u32, uid: u32, gid: u32, _pad0: u32, rdev: u64, size: i64, blksize: i64, blocks: i64, atime: i64, atime_ns: i64, mtime: i64, mtime_ns: i64, ctime: i64, ctime_ns: i64, _unused: [i64; 3] }
+
+fn put_stat(addr: u64, s: &Stat) -> KResult<()> {
+    let k = KStat { dev: s.dev, ino: s.ino, nlink: s.nlink as u64, mode: s.mode, uid: s.uid, gid: s.gid, _pad0: 0, rdev: s.rdev, size: s.size as i64,
+        blksize: s.blksize as i64, blocks: s.blocks as i64, atime: s.atime.0, atime_ns: s.atime.1, mtime: s.mtime.0, mtime_ns: s.mtime.1,
+        ctime: s.ctime.0, ctime_ns: s.ctime.1, _unused: [0; 3] };
+    uaccess::write(addr, &k)
+}
+
+pub fn sys_fstat(fd: i32, buf: u64) -> R { let f = file(fd)?; put_stat(buf, &f.inode.stat())?; Ok(0) }
+
+pub fn sys_fstatat(dirfd: i32, path: u64, buf: u64, flags: u32) -> R {
+    let p = path_arg(path)?;
+    let (i, _) = lookup_at(dirfd, &p, flags)?;
+    put_stat(buf, &i.stat())?;
+    Ok(0)
+}
+
+pub fn sys_statx(dirfd: i32, path: u64, flags: u32, _mask: u32, buf: u64) -> R {
+    let p = path_arg(path)?;
+    let (i, _) = lookup_at(dirfd, &p, flags)?;
+    let s = i.stat();
+    let mut b = [0u8; 256];
+    let w32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_ne_bytes());
+    let w64 = |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_ne_bytes());
+    w32(&mut b, 0, 0x7ff); // STATX_BASIC_STATS
+    w32(&mut b, 4, s.blksize);
+    w32(&mut b, 16, s.nlink);
+    w32(&mut b, 20, s.uid);
+    w32(&mut b, 24, s.gid);
+    b[28..30].copy_from_slice(&(s.mode as u16).to_ne_bytes());
+    w64(&mut b, 32, s.ino);
+    w64(&mut b, 40, s.size);
+    w64(&mut b, 48, s.blocks);
+    for (o, t) in [(64, s.atime), (96, s.ctime), (112, s.mtime), (80, s.ctime)] {
+        w64(&mut b, o, t.0 as u64); w32(&mut b, o + 8, t.1 as u32);
+    }
+    w32(&mut b, 128, (s.rdev >> 8) as u32 & 0xfff);
+    w32(&mut b, 132, (s.rdev & 0xff) as u32);
+    w32(&mut b, 136, (s.dev >> 8) as u32);
+    w32(&mut b, 140, (s.dev & 0xff) as u32);
+    uaccess::copy_to_user(buf, &b)?;
+    Ok(0)
+}
+
+fn statfs_for(i: &Arc<dyn Inode>, buf: u64) -> R {
+    let (total, free) = crate::mm::frame::stats();
+    let magic = i.fs_magic();
+    let v: [u64; 15] = [magic, 4096, total as u64, free as u64, free as u64, 1 << 20, 1 << 19, 0, 255, 4096, 0x20, 0, 0, 0, 0];
+    uaccess::write(buf, &v)?;
+    Ok(0)
+}
+pub fn sys_statfs(path: u64, buf: u64) -> R { let p = path_arg(path)?; let (i, _) = fs::resolve(None, &p, true)?; statfs_for(&i, buf) }
+pub fn sys_fstatfs(fd: i32, buf: u64) -> R { let f = file(fd)?; statfs_for(&f.inode, buf) }
+
+// ---------------- directories ----------------
+
+pub fn sys_getdents(fd: i32, buf: u64, len: usize, is64: bool) -> R {
+    let f = file(fd)?;
+    if !f.inode.is_dir() { return Err(ENOTDIR) }
+    let mut pos = f.pos.lock();
+    let mut out: Vec<u8> = Vec::with_capacity(len.min(32768));
+    loop {
+        let Some((e, next)) = f.inode.readdir(*pos)? else { break };
+        let nl = e.name.len();
+        let reclen = if is64 { (19 + nl + 1 + 7) & !7 } else { (18 + nl + 2 + 7) & !7 };
+        if out.len() + reclen > len { if out.is_empty() { return Err(EINVAL) } break }
+        let start = out.len();
+        out.resize(start + reclen, 0);
+        let r = &mut out[start..];
+        r[0..8].copy_from_slice(&e.ino.to_ne_bytes());
+        r[8..16].copy_from_slice(&next.to_ne_bytes());
+        r[16..18].copy_from_slice(&(reclen as u16).to_ne_bytes());
+        if is64 {
+            r[18] = e.typ;
+            r[19..19 + nl].copy_from_slice(&e.name);
+        } else {
+            r[18..18 + nl].copy_from_slice(&e.name);
+            r[reclen - 1] = e.typ;
+        }
+        *pos = next;
+    }
+    uaccess::copy_to_user(buf, &out)?;
+    Ok(out.len() as i64)
+}
+
+pub fn sys_getcwd(buf: u64, size: usize) -> R {
+    let (_, p) = current().cwd();
+    if p.len() + 1 > size { return Err(ERANGE) }
+    uaccess::copy_to_user(buf, &p)?;
+    uaccess::copy_to_user(buf + p.len() as u64, &[0])?;
+    Ok(p.len() as i64 + 1)
+}
+
+fn set_cwd(i: Arc<dyn Inode>, p: Vec<u8>) -> R {
+    if !i.is_dir() { return Err(ENOTDIR) }
+    let fsc = current().fs.lock().clone();
+    let mut g = fsc.lock();
+    g.cwd = i; g.cwd_path = p;
+    Ok(0)
+}
+pub fn sys_chdir(path: u64) -> R { let p = path_arg(path)?; let (i, c) = fs::resolve(None, &p, true)?; set_cwd(i, c) }
+pub fn sys_fchdir(fd: i32) -> R { let f = file(fd)?; set_cwd(f.inode.clone(), f.path.clone()) }
+pub fn sys_chroot(path: u64) -> R { let p = path_arg(path)?; let (i, _) = fs::resolve(None, &p, true)?; if !i.is_dir() { return Err(ENOTDIR) } Ok(0) }
+
+pub fn sys_mkdirat(dirfd: i32, path: u64, mode: u32) -> R {
+    let p = path_arg(path)?;
+    let (d, _, name) = fs::resolve_parent(start_at(dirfd, &p)?, &p)?;
+    if name == b"." || name == b".." { return Err(EEXIST) }
+    let um = current().umask();
+    d.create(&name, S_IFDIR | (mode & 0o7777 & !um), 0)?;
+    Ok(0)
+}
+
+pub fn sys_mknodat(dirfd: i32, path: u64, mode: u32, dev: u64) -> R {
+    let p = path_arg(path)?;
+    let (d, _, name) = fs::resolve_parent(start_at(dirfd, &p)?, &p)?;
+    let um = current().umask();
+    let typ = if mode & S_IFMT == 0 { S_IFREG } else { mode & S_IFMT };
+    d.create(&name, typ | (mode & 0o7777 & !um), dev)?;
+    Ok(0)
+}
+
+pub fn sys_unlinkat(dirfd: i32, path: u64, flags: u32) -> R {
+    let p = path_arg(path)?;
+    let (d, _, name) = fs::resolve_parent(start_at(dirfd, &p)?, &p)?;
+    if flags & AT_REMOVEDIR != 0 {
+        if name == b"." { return Err(EINVAL) }
+        if name == b".." { return Err(ENOTEMPTY) }
+    }
+    d.unlink(&name, flags & AT_REMOVEDIR != 0)?;
+    Ok(0)
+}
+
+pub fn sys_renameat2(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> R {
+    let o = path_arg(op)?;
+    let n = path_arg(np)?;
+    let (odir, _, oname) = fs::resolve_parent(start_at(od, &o)?, &o)?;
+    let (ndir, _, nname) = fs::resolve_parent(start_at(nd, &n)?, &n)?;
+    if flags & 1 != 0 && ndir.lookup(&nname).is_ok() { return Err(EEXIST) }
+    if flags & !1 != 0 { return Err(EINVAL) }
+    if oname == b"." || oname == b".." || nname == b"." || nname == b".." { return Err(EBUSY) }
+    odir.rename(&oname, &ndir, &nname)?;
+    Ok(0)
+}
+
+pub fn sys_linkat(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> R {
+    let o = path_arg(op)?;
+    let n = path_arg(np)?;
+    let (target, _) = lookup_at(od, &o, if flags & AT_SYMLINK_FOLLOW != 0 { flags & AT_EMPTY_PATH } else { AT_SYMLINK_NOFOLLOW | (flags & AT_EMPTY_PATH) })?;
+    if target.is_dir() { return Err(EPERM) }
+    let (d, _, name) = fs::resolve_parent(start_at(nd, &n)?, &n)?;
+    d.link(&name, &target)?;
+    Ok(0)
+}
+
+pub fn sys_symlinkat(target: u64, nd: i32, np: u64) -> R {
+    let t = path_arg(target)?;
+    let n = path_arg(np)?;
+    if t.is_empty() { return Err(ENOENT) }
+    let (d, _, name) = fs::resolve_parent(start_at(nd, &n)?, &n)?;
+    d.symlink(&name, &t)?;
+    Ok(0)
+}
+
+pub fn sys_readlinkat(dirfd: i32, path: u64, buf: u64, size: usize) -> R {
+    let p = path_arg(path)?;
+    if size == 0 { return Err(EINVAL) }
+    let (i, _) = lookup_at(dirfd, &p, AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)?;
+    if i.mode() & S_IFMT != S_IFLNK { return Err(EINVAL) }
+    let t = i.readlink()?;
+    let n = t.len().min(size);
+    uaccess::copy_to_user(buf, &t[..n])?;
+    Ok(n as i64)
+}
+
+pub fn sys_fchmodat(dirfd: i32, path: u64, mode: u32) -> R {
+    let p = path_arg(path)?;
+    let (i, _) = lookup_at(dirfd, &p, 0)?;
+    i.set_mode(mode)?; Ok(0)
+}
+pub fn sys_fchmod(fd: i32, mode: u32) -> R { file(fd)?.inode.set_mode(mode)?; Ok(0) }
+pub fn sys_fchownat(dirfd: i32, path: u64, uid: u32, gid: u32, flags: u32) -> R {
+    let p = path_arg(path)?;
+    let (i, _) = lookup_at(dirfd, &p, flags)?;
+    i.set_owner(uid, gid)?; Ok(0)
+}
+pub fn sys_fchown(fd: i32, uid: u32, gid: u32) -> R { file(fd)?.inode.set_owner(uid, gid)?; Ok(0) }
+pub fn sys_umask(m: u32) -> R {
+    let fsc = current().fs.lock().clone();
+    let mut g = fsc.lock();
+    let old = g.umask;
+    g.umask = m & 0o777;
+    Ok(old as i64)
+}
+
+pub fn sys_faccessat(dirfd: i32, path: u64, mode: u32, flags: u32) -> R {
+    let p = path_arg(path)?;
+    let (i, _) = lookup_at(dirfd, &p, flags & (AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH))?;
+    if mode == 0 { return Ok(0) }
+    let st = i.stat();
+    let c = current().proc.creds();
+    let uid = if flags & 0x200 != 0 { c.euid } else { c.uid };
+    if uid == 0 {
+        if mode & 1 != 0 && st.mode & 0o111 == 0 && st.mode & S_IFMT != S_IFDIR { return Err(EACCES) }
+        return Ok(0);
+    }
+    let bits = if st.uid == uid { st.mode >> 6 } else if st.gid == c.gid { st.mode >> 3 } else { st.mode } & 7;
+    if mode & bits != mode { return Err(EACCES) }
+    Ok(0)
+}
+
+fn ts_arg(addr: u64, idx: usize) -> KResult<Option<(i64, i64)>> {
+    let t: [i64; 2] = uaccess::read(addr + idx as u64 * 16)?;
+    const UTIME_NOW: i64 = (1 << 30) - 1;
+    const UTIME_OMIT: i64 = (1 << 30) - 2;
+    if t[1] == UTIME_OMIT { return Ok(None) }
+    if t[1] == UTIME_NOW { let n = crate::time::realtime(); return Ok(Some(((n / 1_000_000_000) as i64, (n % 1_000_000_000) as i64))) }
+    if t[1] < 0 || t[1] >= 1_000_000_000 { return Err(EINVAL) }
+    Ok(Some((t[0], t[1])))
+}
+fn now_pair() -> (i64, i64) { let n = crate::time::realtime(); ((n / 1_000_000_000) as i64, (n % 1_000_000_000) as i64) }
+
+pub fn sys_utimensat(dirfd: i32, path: u64, times: u64, flags: u32) -> R {
+    let i = if path == 0 { file(dirfd)?.inode.clone() } else { let p = path_arg(path)?; lookup_at(dirfd, &p, flags)?.0 };
+    let (a, m) = if times == 0 { (Some(now_pair()), Some(now_pair())) } else { (ts_arg(times, 0)?, ts_arg(times, 1)?) };
+    i.set_times(a, m)?;
+    Ok(0)
+}
+pub fn sys_utimes(dirfd: i32, path: u64, tv: u64) -> R {
+    let p = path_arg(path)?;
+    let (i, _) = lookup_at(dirfd, &p, 0)?;
+    if tv == 0 { i.set_times(Some(now_pair()), Some(now_pair()))?; return Ok(0) }
+    let t: [i64; 4] = uaccess::read(tv)?;
+    i.set_times(Some((t[0], t[1] * 1000)), Some((t[2], t[3] * 1000)))?;
+    Ok(0)
+}
+pub fn sys_utime(path: u64, buf: u64) -> R {
+    let p = path_arg(path)?;
+    let (i, _) = fs::resolve(None, &p, true)?;
+    if buf == 0 { i.set_times(Some(now_pair()), Some(now_pair()))?; return Ok(0) }
+    let t: [i64; 2] = uaccess::read(buf)?;
+    i.set_times(Some((t[0], 0)), Some((t[1], 0)))?;
+    Ok(0)
+}
+
+pub fn sys_truncate(path: u64, len: i64) -> R {
+    if len < 0 { return Err(EINVAL) }
+    let p = path_arg(path)?;
+    let (i, _) = fs::resolve(None, &p, true)?;
+    if i.is_dir() { return Err(EISDIR) }
+    i.truncate(len as u64)?; Ok(0)
+}
+pub fn sys_ftruncate(fd: i32, len: i64) -> R {
+    if len < 0 { return Err(EINVAL) }
+    let f = file(fd)?;
+    if !f.writable() { return Err(EINVAL) }
+    f.inode.truncate(len as u64)?; Ok(0)
+}
+pub fn sys_fallocate(fd: i32, mode: u32, off: i64, len: i64) -> R {
+    let f = file(fd)?;
+    if off < 0 || len <= 0 { return Err(EINVAL) }
+    if mode != 0 { return Err(EOPNOTSUPP) }
+    let end = (off + len) as u64;
+    if end > f.inode.stat().size { f.inode.truncate(end)?; }
+    Ok(0)
+}
+
+pub fn sys_sendfile(out: i32, inp: i32, offp: u64, count: usize) -> R {
+    let fi = file(inp)?;
+    let fo = file(out)?;
+    let mut off: Option<i64> = if offp != 0 { Some(uaccess::read(offp)?) } else { None };
+    let mut buf = alloc::vec![0u8; count.min(65536)];
+    let mut total = 0usize;
+    while total < count {
+        let want = (count - total).min(buf.len());
+        let n = match off {
+            Some(o) => fi.inode.read_at(o as u64, &mut IoBuf::K(&mut buf[..want]), Some(&fi))?,
+            None => fi.read(&mut IoBuf::K(&mut buf[..want]))?,
+        };
+        if n == 0 { break }
+        let w = fo.write(&IoSrc::K(&buf[..n]))?;
+        total += w;
+        if let Some(o) = off.as_mut() { *o += w as i64; }
+        if w < n { break }
+    }
+    if let Some(o) = off { uaccess::write(offp, &o)?; }
+    Ok(total as i64)
+}
+
+pub fn sys_copy_file_range(fdin: i32, offin: u64, fdout: i32, offout: u64, len: usize) -> R {
+    let fi = file(fdin)?;
+    let fo = file(fdout)?;
+    let mut oi: Option<i64> = if offin != 0 { Some(uaccess::read(offin)?) } else { None };
+    let mut oo: Option<i64> = if offout != 0 { Some(uaccess::read(offout)?) } else { None };
+    let mut buf = alloc::vec![0u8; len.min(65536)];
+    let mut total = 0;
+    while total < len {
+        let want = (len - total).min(buf.len());
+        let n = match oi { Some(o) => fi.inode.read_at(o as u64, &mut IoBuf::K(&mut buf[..want]), Some(&fi))?, None => fi.read(&mut IoBuf::K(&mut buf[..want]))? };
+        if n == 0 { break }
+        let w = match oo { Some(o) => fo.inode.write_at(o as u64, &IoSrc::K(&buf[..n]), Some(&fo))?, None => fo.write(&IoSrc::K(&buf[..n]))? };
+        total += w;
+        if let Some(o) = oi.as_mut() { *o += w as i64; }
+        if let Some(o) = oo.as_mut() { *o += w as i64; }
+        if w < n { break }
+    }
+    if let Some(o) = oi { uaccess::write(offin, &o)?; }
+    if let Some(o) = oo { uaccess::write(offout, &o)?; }
+    Ok(total as i64)
+}
+
+pub fn sys_memfd_create(name: u64, flags: u32) -> R {
+    let n = read_cstr(name, 249)?;
+    let f = tmpfs::TmpFile::new(0o777);
+    let mut path = b"/memfd:".to_vec();
+    path.extend_from_slice(&n);
+    path.extend_from_slice(b" (deleted)");
+    let file = File::new(f, O_RDWR, path)?;
+    Ok(current().files().lock().alloc(file, flags & 1 != 0)? as i64)
+}
+
+// ---------------- mounts ----------------
+
+static DEVTMPFS: crate::sync::Once<Arc<dyn Inode>> = crate::sync::Once::new();
+pub fn set_devtmpfs(d: Arc<dyn Inode>) { DEVTMPFS.set(d); }
+
+pub fn sys_mount(src: u64, target: u64, fstype: u64, _flags: u64, _data: u64) -> R {
+    let t = path_arg(target)?;
+    let typ = if fstype != 0 { read_cstr(fstype, 64)? } else { Vec::new() };
+    let source = if src != 0 { read_cstr(src, 4096)? } else { b"none".to_vec() };
+    let (root, name): (Arc<dyn Inode>, &'static str) = match &typ[..] {
+        b"proc" => (fs::proc::new_root(), "proc"),
+        b"tmpfs" | b"ramfs" => (tmpfs::TmpDir::new_root(), "tmpfs"),
+        b"devtmpfs" => (DEVTMPFS.get().clone(), "devtmpfs"),
+        b"sysfs" => (crate::sysfs::root(), "sysfs"),
+        b"devpts" => (tmpfs::TmpDir::new_root(), "devpts"),
+        b"cgroup2" | b"cgroup" | b"mqueue" | b"debugfs" | b"securityfs" | b"pstore" | b"bpf" | b"tracefs" | b"configfs" | b"fusectl" | b"hugetlbfs" =>
+            (tmpfs::TmpDir::new_root(), "tmpfs"),
+        b"" => return Ok(0), // remount / bind: accept
+        _ => return Err(ENODEV),
+    };
+    fs::mount(&t, root, name, &source)?;
+    Ok(0)
+}
+pub fn sys_umount(target: u64, _flags: u32) -> R { let t = path_arg(target)?; fs::umount(&t)?; Ok(0) }

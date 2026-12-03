@@ -1,0 +1,449 @@
+//! User address spaces: VMAs, demand paging, copy-on-write, fork, teardown.
+use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use crate::arch::cpu;
+use crate::arch::trap::TrapFrame;
+use crate::errno::*;
+use crate::fs::Inode;
+use crate::sync::SpinLock;
+use super::paging::{self, table, A, ADDR_MASK, D, NX, P, U, W};
+use super::{frame, page_ptr, PAGE_SIZE, USER_END};
+
+pub const PROT_READ: u32 = 1;
+pub const PROT_WRITE: u32 = 2;
+pub const PROT_EXEC: u32 = 4;
+pub const MAP_SHARED: u32 = 0x01;
+pub const MAP_PRIVATE: u32 = 0x02;
+pub const MAP_FIXED: u32 = 0x10;
+pub const MAP_ANONYMOUS: u32 = 0x20;
+pub const MAP_GROWSDOWN: u32 = 0x100;
+pub const MAP_NORESERVE: u32 = 0x4000;
+pub const MAP_POPULATE: u32 = 0x8000;
+pub const MAP_FIXED_NOREPLACE: u32 = 0x100000;
+
+/// PTE software bit: page is mapped but PROT_NONE (P cleared, frame kept).
+const SW_PROTNONE: u64 = 1 << 9;
+
+#[derive(Clone)]
+pub struct Vma {
+    pub start: u64,
+    pub end: u64,
+    pub prot: u32,
+    pub flags: u32,
+    pub file: Option<Arc<dyn Inode>>,
+    pub pgoff: u64, // file offset of `start`, in pages
+    pub name: VmaName,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum VmaName { None, Heap, Stack, Vdso, Vvar }
+
+impl Vma {
+    fn shared(&self) -> bool { self.flags & MAP_SHARED != 0 }
+}
+
+pub struct MmInner {
+    pub vmas: BTreeMap<u64, Vma>,
+    pub brk_start: u64,
+    pub brk: u64,
+    pub mmap_base: u64,
+    pub exe: Option<Arc<dyn Inode>>,
+    pub exe_path: Vec<u8>,
+    pub arg: (u64, u64),
+    pub env: (u64, u64),
+}
+
+pub struct Mm {
+    pub pml4: u64,
+    pub inner: SpinLock<MmInner>,
+}
+
+static ZERO_PFN: crate::sync::Once<usize> = crate::sync::Once::new();
+pub fn init() { ZERO_PFN.set(frame::alloc_zeroed().unwrap()); }
+fn zero_pfn() -> usize { *ZERO_PFN.get() }
+
+#[inline]
+fn pte_flags(prot: u32, writable: bool) -> u64 {
+    let mut f = P | U | A;
+    if writable && prot & PROT_WRITE != 0 { f |= W | D; }
+    if prot & PROT_EXEC == 0 { f |= NX; }
+    if prot == 0 { f = SW_PROTNONE | NX; }
+    f
+}
+
+impl Mm {
+    pub fn new() -> KResult<Arc<Mm>> {
+        let pml4 = paging::new_user_pml4().ok_or(ENOMEM)?;
+        Ok(Arc::new(Mm {
+            pml4,
+            inner: SpinLock::new(MmInner {
+                vmas: BTreeMap::new(), brk_start: 0, brk: 0, mmap_base: 0x7f00_0000_0000,
+                exe: None, exe_path: Vec::new(), arg: (0, 0), env: (0, 0),
+            }),
+        }))
+    }
+
+    pub fn activate(&self) { unsafe { cpu::write_cr3(self.pml4) } }
+
+    /// Copy-on-write duplicate for fork.
+    pub fn fork(&self) -> KResult<Arc<Mm>> {
+        let child = Mm::new()?;
+        let inner = self.inner.lock();
+        {
+            let mut ci = child.inner.lock();
+            ci.vmas = inner.vmas.clone();
+            ci.brk_start = inner.brk_start;
+            ci.brk = inner.brk;
+            ci.mmap_base = inner.mmap_base;
+            ci.exe = inner.exe.clone();
+            ci.exe_path = inner.exe_path.clone();
+            ci.arg = inner.arg;
+            ci.env = inner.env;
+        }
+        let src = table(self.pml4);
+        let dst = table(child.pml4);
+        for i in 0..256 {
+            if src[i] & P == 0 { continue }
+            dst[i] = copy_level(src[i] & ADDR_MASK, 3, (i as u64) << 39, &inner.vmas)? | (src[i] & !ADDR_MASK);
+        }
+        drop(inner);
+        flush_all();
+        Ok(child)
+    }
+
+    pub fn find(&self, inner: &MmInner, addr: u64) -> Option<Vma> {
+        find_vma(&inner.vmas, addr).cloned()
+    }
+
+    /// Choose an address for a new mapping of `len` bytes (top-down).
+    fn get_unmapped(inner: &MmInner, len: u64, hint: u64) -> KResult<u64> {
+        if hint != 0 && hint + len <= USER_END && is_free(&inner.vmas, hint, hint + len) { return Ok(hint) }
+        let mut top = inner.mmap_base;
+        // walk VMAs downward from mmap_base
+        for (_, v) in inner.vmas.range(..inner.mmap_base).rev() {
+            if v.end <= top && top - v.end >= len { return Ok(top - len) }
+            top = top.min(v.start);
+        }
+        if top >= len + 0x10000 { return Ok(top - len) }
+        Err(ENOMEM)
+    }
+
+    pub fn mmap(&self, addr: u64, len: u64, prot: u32, flags: u32, file: Option<Arc<dyn Inode>>, off: u64, name: VmaName) -> KResult<u64> {
+        if len == 0 { return Err(EINVAL) }
+        let len = (len + 4095) & !4095;
+        let mut inner = self.inner.lock();
+        let start = if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 {
+            if addr & 4095 != 0 || addr + len > USER_END { return Err(EINVAL) }
+            if flags & MAP_FIXED_NOREPLACE != 0 && !is_free(&inner.vmas, addr, addr + len) { return Err(EEXIST) }
+            self.unmap_locked(&mut inner, addr, len);
+            addr
+        } else {
+            Self::get_unmapped(&inner, len, addr & !4095)?
+        };
+        let vma = Vma { start, end: start + len, prot, flags: flags & (MAP_SHARED | MAP_PRIVATE | MAP_GROWSDOWN), file, pgoff: off / 4096, name };
+        inner.vmas.insert(start, vma);
+        if flags & MAP_POPULATE != 0 {
+            for a in (start..start + len).step_by(PAGE_SIZE) { let _ = self.fault_locked(&mut inner, a, false, false); }
+        }
+        Ok(start)
+    }
+
+    pub fn munmap(&self, addr: u64, len: u64) -> KResult<()> {
+        if addr & 4095 != 0 || len == 0 { return Err(EINVAL) }
+        let len = (len + 4095) & !4095;
+        let mut inner = self.inner.lock();
+        self.unmap_locked(&mut inner, addr, len);
+        Ok(())
+    }
+
+    /// Split VMAs at `a` (so a VMA starts exactly at `a` if one spans it).
+    fn split_at(inner: &mut MmInner, a: u64) {
+        let Some((&s, v)) = inner.vmas.range(..a).next_back() else { return };
+        if v.end <= a { return }
+        let mut right = v.clone();
+        right.pgoff += (a - s) / 4096;
+        right.start = a;
+        inner.vmas.get_mut(&s).unwrap().end = a;
+        inner.vmas.insert(a, right);
+    }
+
+    fn unmap_locked(&self, inner: &mut MmInner, start: u64, len: u64) {
+        let end = start + len;
+        Self::split_at(inner, start);
+        Self::split_at(inner, end);
+        let keys: Vec<u64> = inner.vmas.range(start..end).map(|(k, _)| *k).collect();
+        for k in keys { inner.vmas.remove(&k); }
+        zap_range(self.pml4, start, end);
+    }
+
+    pub fn mprotect(&self, start: u64, len: u64, prot: u32) -> KResult<()> {
+        if start & 4095 != 0 { return Err(EINVAL) }
+        let end = start + ((len + 4095) & !4095);
+        let mut inner = self.inner.lock();
+        // must be fully mapped
+        let mut a = start;
+        while a < end {
+            match find_vma(&inner.vmas, a) { Some(v) => a = v.end, None => return Err(ENOMEM) }
+        }
+        Self::split_at(&mut inner, start);
+        Self::split_at(&mut inner, end);
+        for (_, v) in inner.vmas.range_mut(start..end) { v.prot = prot; }
+        // fix up existing PTEs
+        let mut a = start;
+        while a < end {
+            if let Some(pte) = paging::walk(self.pml4, a, false) {
+                let e = *pte;
+                if e & (P | SW_PROTNONE) != 0 {
+                    let pa = e & ADDR_MASK;
+                    let keep_w = e & W != 0 && prot & PROT_WRITE != 0;
+                    *pte = pa | pte_flags(prot, keep_w);
+                }
+            }
+            a += 4096;
+        }
+        flush_all();
+        Ok(())
+    }
+
+    pub fn brk(&self, new: u64) -> u64 {
+        let mut inner = self.inner.lock();
+        let cur = inner.brk;
+        if new == 0 || new < inner.brk_start { return cur }
+        let old_end = (cur + 4095) & !4095;
+        let new_end = (new + 4095) & !4095;
+        if new_end > old_end {
+            if !is_free(&inner.vmas, old_end, new_end) { return cur }
+            // extend the heap VMA (or create it)
+            let heap = inner.vmas.values_mut().find(|v| v.name == VmaName::Heap && v.end == old_end).map(|v| v.start);
+            match heap {
+                Some(s) => inner.vmas.get_mut(&s).unwrap().end = new_end,
+                None => { inner.vmas.insert(old_end, Vma { start: old_end, end: new_end, prot: PROT_READ | PROT_WRITE, flags: MAP_PRIVATE, file: None, pgoff: 0, name: VmaName::Heap }); }
+            }
+        } else if new_end < old_end {
+            self.unmap_locked(&mut inner, new_end, old_end - new_end);
+        }
+        inner.brk = new;
+        new
+    }
+
+    /// Handle a fault at `addr`. Returns Err(EFAULT) if it is a real SIGSEGV.
+    pub fn fault(&self, addr: u64, write: bool, exec: bool) -> KResult<()> {
+        let mut inner = self.inner.lock();
+        self.fault_locked(&mut inner, addr, write, exec)
+    }
+
+    fn fault_locked(&self, inner: &mut MmInner, addr: u64, write: bool, exec: bool) -> KResult<()> {
+        let page = addr & !4095;
+        let vma = match find_vma(&inner.vmas, addr) {
+            Some(v) => v.clone(),
+            None => {
+                // stack growth: a GROWSDOWN vma just above
+                let (s, v) = inner.vmas.range(addr..).next().map(|(s, v)| (*s, v.clone())).ok_or(EFAULT)?;
+                if v.flags & MAP_GROWSDOWN == 0 || s - page > 256 << 20 { return Err(EFAULT) }
+                let mut nv = v.clone();
+                inner.vmas.remove(&s);
+                nv.start = page;
+                inner.vmas.insert(page, nv.clone());
+                nv
+            }
+        };
+        if write && vma.prot & PROT_WRITE == 0 { return Err(EFAULT) }
+        if exec && vma.prot & PROT_EXEC == 0 { return Err(EFAULT) }
+        if vma.prot == 0 { return Err(EFAULT) }
+        let pte = paging::walk(self.pml4, page, true).ok_or(ENOMEM)?;
+        let e = *pte;
+        if e & P != 0 {
+            if !write || e & W != 0 {
+                // spurious (another path already fixed it)
+                unsafe { cpu::invlpg(page) };
+                return Ok(());
+            }
+            // write to a read-only present page in a writable VMA: COW or shared upgrade
+            let pfn = ((e & ADDR_MASK) >> 12) as usize;
+            if vma.shared() || (frame::refcount(pfn) == 1 && pfn != zero_pfn()) {
+                *pte = e | W | D;
+            } else {
+                let np = if pfn == zero_pfn() { frame::alloc_zeroed().ok_or(ENOMEM)? } else {
+                    let np = frame::alloc_page().ok_or(ENOMEM)?;
+                    unsafe { core::ptr::copy_nonoverlapping(page_ptr(pfn), page_ptr(np), PAGE_SIZE) };
+                    np
+                };
+                *pte = ((np as u64) << 12) | pte_flags(vma.prot, true);
+                frame::put(pfn);
+            }
+            unsafe { cpu::invlpg(page) };
+            return Ok(());
+        }
+        // not present: populate
+        let new = if let Some(f) = &vma.file {
+            let idx = vma.pgoff + (page - vma.start) / 4096;
+            let fp = f.get_page(idx)?; // takes a reference
+            if vma.shared() {
+                ((fp as u64) << 12) | pte_flags(vma.prot, true)
+            } else if write {
+                let np = frame::alloc_page().ok_or(ENOMEM)?;
+                unsafe { core::ptr::copy_nonoverlapping(page_ptr(fp), page_ptr(np), PAGE_SIZE) };
+                frame::put(fp);
+                ((np as u64) << 12) | pte_flags(vma.prot, true)
+            } else {
+                ((fp as u64) << 12) | pte_flags(vma.prot, false)
+            }
+        } else if write || vma.shared() {
+            let np = frame::alloc_zeroed().ok_or(ENOMEM)?;
+            ((np as u64) << 12) | pte_flags(vma.prot, true)
+        } else {
+            frame::get(zero_pfn());
+            ((zero_pfn() as u64) << 12) | pte_flags(vma.prot, false)
+        };
+        *pte = new;
+        Ok(())
+    }
+
+    /// Write bytes into this (not necessarily active) address space, faulting pages in.
+    pub fn write_bytes(&self, mut addr: u64, mut data: &[u8]) -> KResult<()> {
+        let mut inner = self.inner.lock();
+        while !data.is_empty() {
+            let page = addr & !4095;
+            let off = (addr & 4095) as usize;
+            let n = data.len().min(4096 - off);
+            self.fault_locked(&mut inner, page, true, false)?;
+            let pte = paging::walk(self.pml4, page, false).ok_or(EFAULT)?;
+            let pfn = ((*pte & ADDR_MASK) >> 12) as usize;
+            unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), page_ptr(pfn).add(off), n) };
+            data = &data[n..];
+            addr += n as u64;
+        }
+        Ok(())
+    }
+
+    /// Install a specific frame (takes the caller's reference).
+    pub fn map_frame(&self, va: u64, pfn: usize, prot: u32) -> KResult<()> {
+        let pte = paging::walk(self.pml4, va, true).ok_or(ENOMEM)?;
+        if *pte & (P | SW_PROTNONE) != 0 { frame::put(((*pte & ADDR_MASK) >> 12) as usize); }
+        *pte = ((pfn as u64) << 12) | pte_flags(prot, true);
+        Ok(())
+    }
+
+    /// Read bytes from this address space (for /proc/pid/cmdline etc).
+    pub fn read_bytes(&self, mut addr: u64, len: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let _inner = self.inner.lock();
+        while out.len() < len {
+            let page = addr & !4095;
+            let off = (addr & 4095) as usize;
+            let n = (len - out.len()).min(4096 - off);
+            let Some(pte) = paging::walk(self.pml4, page, false) else { break };
+            if *pte & P == 0 { break }
+            let pfn = ((*pte & ADDR_MASK) >> 12) as usize;
+            out.extend_from_slice(unsafe { core::slice::from_raw_parts(page_ptr(pfn).add(off), n) });
+            addr += n as u64;
+        }
+        out
+    }
+}
+
+impl Drop for Mm {
+    fn drop(&mut self) {
+        let t = table(self.pml4);
+        for i in 0..256 {
+            if t[i] & P != 0 { free_level(t[i] & ADDR_MASK, 3); }
+        }
+        frame::put((self.pml4 >> 12) as usize);
+    }
+}
+
+fn find_vma(vmas: &BTreeMap<u64, Vma>, addr: u64) -> Option<&Vma> {
+    vmas.range(..=addr).next_back().map(|(_, v)| v).filter(|v| addr < v.end)
+}
+fn is_free(vmas: &BTreeMap<u64, Vma>, s: u64, e: u64) -> bool {
+    if let Some((_, v)) = vmas.range(..e).next_back() { if v.end > s { return false } }
+    true
+}
+
+fn copy_level(src: u64, level: u32, base: u64, vmas: &BTreeMap<u64, Vma>) -> KResult<u64> {
+    let dst = frame::alloc_zeroed().ok_or(ENOMEM)? as u64 * 4096;
+    let s = table(src);
+    let d = table(dst);
+    for i in 0..512 {
+        let e = s[i];
+        let va = base + ((i as u64) << (12 + 9 * (level - 1)));
+        if level == 1 {
+            if e & (P | SW_PROTNONE) == 0 { continue }
+            let pfn = ((e & ADDR_MASK) >> 12) as usize;
+            frame::get(pfn);
+            let shared = find_vma(vmas, va).map(|v| v.shared()).unwrap_or(false);
+            if !shared && e & W != 0 {
+                s[i] = e & !W;
+                d[i] = e & !W;
+            } else {
+                d[i] = e;
+            }
+        } else {
+            if e & P == 0 { continue }
+            d[i] = copy_level(e & ADDR_MASK, level - 1, va, vmas)? | (e & !ADDR_MASK);
+        }
+    }
+    Ok(dst)
+}
+
+fn free_level(pa: u64, level: u32) {
+    let t = table(pa);
+    for i in 0..512 {
+        let e = t[i];
+        if level == 1 {
+            if e & (P | SW_PROTNONE) != 0 { frame::put(((e & ADDR_MASK) >> 12) as usize); }
+        } else if e & P != 0 {
+            free_level(e & ADDR_MASK, level - 1);
+        }
+    }
+    frame::put((pa >> 12) as usize);
+}
+
+/// Remove PTEs in [start, end), dropping page references.
+fn zap_range(pml4: u64, start: u64, end: u64) {
+    let mut a = start;
+    let mut flushed = 0;
+    while a < end {
+        // skip whole missing upper-level tables quickly
+        let l4 = table(pml4)[((a >> 39) & 511) as usize];
+        if l4 & P == 0 { a = ((a >> 39) + 1) << 39; continue }
+        let l3 = table(l4 & ADDR_MASK)[((a >> 30) & 511) as usize];
+        if l3 & P == 0 { a = ((a >> 30) + 1) << 30; continue }
+        let l2 = table(l3 & ADDR_MASK)[((a >> 21) & 511) as usize];
+        if l2 & P == 0 { a = ((a >> 21) + 1) << 21; continue }
+        let pt = table(l2 & ADDR_MASK);
+        let i = ((a >> 12) & 511) as usize;
+        let e = pt[i];
+        if e & (P | SW_PROTNONE) != 0 {
+            pt[i] = 0;
+            frame::put(((e & ADDR_MASK) >> 12) as usize);
+            if flushed < 32 { unsafe { cpu::invlpg(a) }; }
+            flushed += 1;
+        }
+        a += 4096;
+    }
+    if flushed >= 32 { flush_all(); }
+}
+
+pub fn flush_all() { unsafe { cpu::write_cr3(cpu::read_cr3()) } }
+
+/// #PF entry.
+pub fn page_fault(f: &mut TrapFrame) {
+    let addr = cpu::read_cr2();
+    let write = f.err & 2 != 0;
+    let exec = f.err & 16 != 0;
+    let user = f.err & 4 != 0;
+    if user || crate::mm::uaccess::fixup_for(f.rip).is_some() {
+        if f.rflags & (1 << 9) != 0 { cpu::irq_enable(); }
+        let r = if addr < USER_END { crate::task::current().mm().fault(addr, write, exec) } else { Err(EFAULT) };
+        cpu::irq_disable();
+        if r.is_ok() { return }
+        if !user {
+            f.rip = crate::mm::uaccess::fixup_for(f.rip).unwrap();
+            return;
+        }
+        crate::task::signal::force_segv(f, addr, r == Err(EFAULT));
+        return;
+    }
+    panic!("kernel page fault at {:#x} rip={:#x} err={:#x}", addr, f.rip, f.err);
+}

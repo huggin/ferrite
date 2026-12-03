@@ -1,0 +1,340 @@
+//! VFS core: inode trait, open files, fd tables, path resolution, mounts.
+pub mod tmpfs;
+pub mod cpio;
+pub mod dev;
+pub mod pipe;
+pub mod proc;
+
+use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::any::Any;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use crate::errno::*;
+use crate::mm::uaccess;
+use crate::sync::SpinLock;
+use crate::task::wait::WaitQueue;
+
+pub const S_IFMT: u32 = 0o170000;
+pub const S_IFSOCK: u32 = 0o140000;
+pub const S_IFLNK: u32 = 0o120000;
+pub const S_IFREG: u32 = 0o100000;
+pub const S_IFBLK: u32 = 0o060000;
+pub const S_IFDIR: u32 = 0o040000;
+pub const S_IFCHR: u32 = 0o020000;
+pub const S_IFIFO: u32 = 0o010000;
+
+pub const O_ACCMODE: u32 = 3;
+pub const O_RDONLY: u32 = 0;
+pub const O_WRONLY: u32 = 1;
+pub const O_RDWR: u32 = 2;
+pub const O_CREAT: u32 = 0o100;
+pub const O_EXCL: u32 = 0o200;
+pub const O_NOCTTY: u32 = 0o400;
+pub const O_TRUNC: u32 = 0o1000;
+pub const O_APPEND: u32 = 0o2000;
+pub const O_NONBLOCK: u32 = 0o4000;
+pub const O_DIRECTORY: u32 = 0o200000;
+pub const O_NOFOLLOW: u32 = 0o400000;
+pub const O_CLOEXEC: u32 = 0o2000000;
+pub const O_PATH: u32 = 0o10000000;
+
+pub const POLLIN: u32 = 0x1;
+pub const POLLPRI: u32 = 0x2;
+pub const POLLOUT: u32 = 0x4;
+pub const POLLERR: u32 = 0x8;
+pub const POLLHUP: u32 = 0x10;
+pub const POLLNVAL: u32 = 0x20;
+pub const POLLRDNORM: u32 = 0x40;
+pub const POLLWRNORM: u32 = 0x100;
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Stat {
+    pub dev: u64, pub ino: u64, pub mode: u32, pub nlink: u32, pub uid: u32, pub gid: u32,
+    pub rdev: u64, pub size: u64, pub blksize: u32, pub blocks: u64,
+    pub atime: (i64, i64), pub mtime: (i64, i64), pub ctime: (i64, i64),
+}
+
+/// Destination buffer for reads: kernel memory or a user address.
+pub enum IoBuf<'a> { K(&'a mut [u8]), U(u64, usize) }
+/// Source buffer for writes.
+pub enum IoSrc<'a> { K(&'a [u8]), U(u64, usize) }
+
+impl IoBuf<'_> {
+    #[inline] pub fn len(&self) -> usize { match self { IoBuf::K(b) => b.len(), IoBuf::U(_, l) => *l } }
+    /// Copy `src` into the buffer at offset `off`.
+    #[inline]
+    pub fn put(&mut self, off: usize, src: &[u8]) -> KResult<()> {
+        match self {
+            IoBuf::K(b) => { b[off..off + src.len()].copy_from_slice(src); Ok(()) }
+            IoBuf::U(a, _) => uaccess::copy_to_user(*a + off as u64, src),
+        }
+    }
+}
+impl IoSrc<'_> {
+    #[inline] pub fn len(&self) -> usize { match self { IoSrc::K(b) => b.len(), IoSrc::U(_, l) => *l } }
+    #[inline]
+    pub fn get(&self, off: usize, dst: &mut [u8]) -> KResult<()> {
+        match self {
+            IoSrc::K(b) => { dst.copy_from_slice(&b[off..off + dst.len()]); Ok(()) }
+            IoSrc::U(a, _) => uaccess::copy_from_user(dst, *a + off as u64),
+        }
+    }
+}
+
+pub struct DirEntry { pub ino: u64, pub typ: u8, pub name: Vec<u8> }
+
+pub const DT_UNKNOWN: u8 = 0;
+pub const DT_FIFO: u8 = 1;
+pub const DT_CHR: u8 = 2;
+pub const DT_DIR: u8 = 4;
+pub const DT_BLK: u8 = 6;
+pub const DT_REG: u8 = 8;
+pub const DT_LNK: u8 = 10;
+pub const DT_SOCK: u8 = 12;
+pub fn dt_of(mode: u32) -> u8 {
+    match mode & S_IFMT {
+        S_IFDIR => DT_DIR, S_IFREG => DT_REG, S_IFLNK => DT_LNK, S_IFCHR => DT_CHR,
+        S_IFBLK => DT_BLK, S_IFIFO => DT_FIFO, S_IFSOCK => DT_SOCK, _ => DT_UNKNOWN,
+    }
+}
+
+/// Everything in the filesystem namespace and everything an fd can point at.
+#[allow(unused_variables)]
+pub trait Inode: Send + Sync + Any {
+    fn stat(&self) -> Stat;
+    fn mode(&self) -> u32 { self.stat().mode }
+    fn is_dir(&self) -> bool { self.mode() & S_IFMT == S_IFDIR }
+
+    fn read_at(&self, off: u64, buf: &mut IoBuf, file: Option<&File>) -> KResult<usize> { Err(EINVAL) }
+    fn write_at(&self, off: u64, src: &IoSrc, file: Option<&File>) -> KResult<usize> { Err(EINVAL) }
+    fn truncate(&self, len: u64) -> KResult<()> { Err(EINVAL) }
+    fn seekable(&self) -> bool { true }
+    /// Page frame backing file page `idx` (with a reference taken), for mmap.
+    fn get_page(&self, idx: u64) -> KResult<usize> { Err(ENODEV) }
+
+    // directories
+    fn lookup(&self, name: &[u8]) -> KResult<Arc<dyn Inode>> { Err(ENOTDIR) }
+    fn create(&self, name: &[u8], mode: u32, rdev: u64) -> KResult<Arc<dyn Inode>> { Err(ENOTDIR) }
+    fn link(&self, name: &[u8], target: &Arc<dyn Inode>) -> KResult<()> { Err(EPERM) }
+    fn unlink(&self, name: &[u8], dir: bool) -> KResult<()> { Err(ENOTDIR) }
+    fn rename(&self, old: &[u8], newdir: &Arc<dyn Inode>, new: &[u8]) -> KResult<()> { Err(EXDEV) }
+    fn symlink(&self, name: &[u8], target: &[u8]) -> KResult<Arc<dyn Inode>> { Err(EPERM) }
+    fn readlink(&self) -> KResult<Vec<u8>> { Err(EINVAL) }
+    /// Entry at cursor position `pos`; returns the entry and the next cursor.
+    fn readdir(&self, pos: u64) -> KResult<Option<(DirEntry, u64)>> { Err(ENOTDIR) }
+    fn parent(&self) -> Option<Arc<dyn Inode>> { None }
+
+    fn set_mode(&self, mode: u32) -> KResult<()> { Ok(()) }
+    fn set_owner(&self, uid: u32, gid: u32) -> KResult<()> { Ok(()) }
+    fn set_times(&self, atime: Option<(i64, i64)>, mtime: Option<(i64, i64)>) -> KResult<()> { Ok(()) }
+
+    // files of special kinds
+    fn ioctl(&self, file: &File, cmd: u32, arg: u64) -> KResult<i64> { Err(ENOTTY) }
+    fn poll(&self, file: &File) -> u32 { POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM }
+    fn wait_queue(&self) -> Option<&WaitQueue> { None }
+    /// Called when an open file description is created / destroyed.
+    fn on_open(&self, flags: u32) -> KResult<()> { Ok(()) }
+    fn on_close(&self, flags: u32) {}
+    /// Device nodes: produce the inode that actually serves opens.
+    fn open_target(self: Arc<Self>) -> Option<KResult<Arc<dyn Inode>>> { None }
+    fn as_any(&self) -> &dyn Any;
+    fn fs_magic(&self) -> u64 { 0x01021994 }
+}
+
+static NEXT_INO: AtomicU64 = AtomicU64::new(2);
+pub fn alloc_ino() -> u64 { NEXT_INO.fetch_add(1, Ordering::Relaxed) }
+
+/// An open file description.
+pub struct File {
+    pub inode: Arc<dyn Inode>,
+    pub pos: SpinLock<u64>,
+    pub flags: AtomicU32,
+    pub path: Vec<u8>,
+}
+
+impl File {
+    pub fn new(inode: Arc<dyn Inode>, flags: u32, path: Vec<u8>) -> KResult<Arc<File>> {
+        inode.on_open(flags)?;
+        Ok(Arc::new(File { inode, pos: SpinLock::new(0), flags: AtomicU32::new(flags & !O_CLOEXEC), path }))
+    }
+    pub fn flags(&self) -> u32 { self.flags.load(Ordering::Relaxed) }
+    pub fn readable(&self) -> bool { self.flags() & O_ACCMODE != O_WRONLY && self.flags() & O_PATH == 0 }
+    pub fn writable(&self) -> bool { self.flags() & O_ACCMODE != O_RDONLY && self.flags() & O_PATH == 0 }
+    pub fn nonblock(&self) -> bool { self.flags() & O_NONBLOCK != 0 }
+
+    pub fn read(&self, buf: &mut IoBuf) -> KResult<usize> {
+        if !self.readable() { return Err(EBADF) }
+        if !self.inode.seekable() { return self.inode.read_at(0, buf, Some(self)) }
+        let mut pos = self.pos.lock();
+        let n = self.inode.read_at(*pos, buf, Some(self))?;
+        *pos += n as u64;
+        Ok(n)
+    }
+    pub fn write(&self, src: &IoSrc) -> KResult<usize> {
+        if !self.writable() { return Err(EBADF) }
+        if !self.inode.seekable() { return self.inode.write_at(0, src, Some(self)) }
+        let mut pos = self.pos.lock();
+        if self.flags() & O_APPEND != 0 { *pos = self.inode.stat().size; }
+        let n = self.inode.write_at(*pos, src, Some(self))?;
+        *pos += n as u64;
+        Ok(n)
+    }
+}
+impl Drop for File {
+    fn drop(&mut self) { self.inode.on_close(self.flags()); }
+}
+
+#[derive(Clone)]
+pub struct FdEntry { pub file: Arc<File>, pub cloexec: bool }
+
+#[derive(Clone)]
+pub struct FdTable { pub fds: Vec<Option<FdEntry>>, pub limit: usize }
+
+impl FdTable {
+    pub fn new() -> Self { Self { fds: Vec::new(), limit: 1024 } }
+    pub fn get(&self, fd: i32) -> KResult<Arc<File>> {
+        if fd < 0 { return Err(EBADF) }
+        self.fds.get(fd as usize).and_then(|e| e.as_ref()).map(|e| e.file.clone()).ok_or(EBADF)
+    }
+    pub fn alloc_from(&mut self, min: usize, file: Arc<File>, cloexec: bool) -> KResult<i32> {
+        let mut i = min;
+        while i < self.fds.len() && self.fds[i].is_some() { i += 1 }
+        if i >= self.limit { return Err(EMFILE) }
+        if i >= self.fds.len() { self.fds.resize(i + 1, None); }
+        self.fds[i] = Some(FdEntry { file, cloexec });
+        Ok(i as i32)
+    }
+    pub fn alloc(&mut self, file: Arc<File>, cloexec: bool) -> KResult<i32> { self.alloc_from(0, file, cloexec) }
+    pub fn set(&mut self, fd: usize, file: Arc<File>, cloexec: bool) -> Option<FdEntry> {
+        if fd >= self.fds.len() { self.fds.resize(fd + 1, None); }
+        self.fds[fd].replace(FdEntry { file, cloexec })
+    }
+    pub fn close(&mut self, fd: i32) -> KResult<FdEntry> {
+        if fd < 0 { return Err(EBADF) }
+        self.fds.get_mut(fd as usize).and_then(|e| e.take()).ok_or(EBADF)
+    }
+    pub fn close_on_exec(&mut self) {
+        for e in self.fds.iter_mut() { if e.as_ref().map(|x| x.cloexec).unwrap_or(false) { *e = None; } }
+    }
+}
+
+// ---------------- namespace ----------------
+
+struct Mount { root: Arc<dyn Inode>, mountpoint: Arc<dyn Inode>, path: Vec<u8>, fstype: &'static str, source: Vec<u8> }
+static MOUNTS: SpinLock<Vec<Mount>> = SpinLock::new(Vec::new());
+static ROOT: SpinLock<Option<Arc<dyn Inode>>> = SpinLock::new(None);
+
+pub fn root() -> Arc<dyn Inode> { ROOT.lock().clone().unwrap() }
+pub fn set_root(r: Arc<dyn Inode>) { *ROOT.lock() = Some(r); }
+
+fn same(a: &Arc<dyn Inode>, b: &Arc<dyn Inode>) -> bool { Arc::as_ptr(a) as *const u8 == Arc::as_ptr(b) as *const u8 }
+
+pub fn mount(path: &[u8], root: Arc<dyn Inode>, fstype: &'static str, source: &[u8]) -> KResult<()> {
+    let (mp, canon) = resolve(None, path, true)?;
+    if !mp.is_dir() { return Err(ENOTDIR) }
+    MOUNTS.lock().push(Mount { root, mountpoint: mp, path: canon, fstype, source: source.to_vec() });
+    Ok(())
+}
+pub fn umount(path: &[u8]) -> KResult<()> {
+    let (_, canon) = resolve(None, path, true)?;
+    let mut m = MOUNTS.lock();
+    let i = m.iter().rposition(|x| x.path == canon).ok_or(EINVAL)?;
+    m.remove(i);
+    Ok(())
+}
+pub fn mounts_text() -> Vec<u8> {
+    let mut s = Vec::new();
+    s.extend_from_slice(b"rootfs / rootfs rw 0 0\n");
+    for m in MOUNTS.lock().iter() {
+        s.extend_from_slice(&m.source); s.push(b' ');
+        s.extend_from_slice(&m.path); s.push(b' ');
+        s.extend_from_slice(m.fstype.as_bytes());
+        s.extend_from_slice(b" rw 0 0\n");
+    }
+    s
+}
+fn mounted_on(i: &Arc<dyn Inode>) -> Option<Arc<dyn Inode>> {
+    MOUNTS.lock().iter().rev().find(|m| same(&m.mountpoint, i)).map(|m| m.root.clone())
+}
+fn mountpoint_of(root: &Arc<dyn Inode>) -> Option<Arc<dyn Inode>> {
+    MOUNTS.lock().iter().rev().find(|m| same(&m.root, root)).map(|m| m.mountpoint.clone())
+}
+
+/// Starting directory for a lookup: `dirfd` relative or cwd.
+pub struct Start { pub inode: Arc<dyn Inode>, pub path: Vec<u8> }
+
+pub const AT_FDCWD: i32 = -100;
+
+/// Resolve `path`. Returns the inode and its canonical absolute path.
+pub fn resolve(start: Option<Start>, path: &[u8], follow: bool) -> KResult<(Arc<dyn Inode>, Vec<u8>)> {
+    resolve_depth(start, path, follow, 0)
+}
+
+fn resolve_depth(start: Option<Start>, path: &[u8], follow: bool, depth: u32) -> KResult<(Arc<dyn Inode>, Vec<u8>)> {
+    if path.is_empty() { return Err(ENOENT) }
+    if depth > 40 { return Err(ELOOP) }
+    let (mut cur, mut cpath) = if path[0] == b'/' {
+        (root(), Vec::from(&b"/"[..]))
+    } else {
+        match start {
+            Some(s) => (s.inode, s.path),
+            None => { let (i, p) = crate::task::current().cwd(); (i, p) }
+        }
+    };
+    let comps: Vec<&[u8]> = path.split(|&c| c == b'/').filter(|c| !c.is_empty()).collect();
+    let n = comps.len();
+    for (idx, comp) in comps.iter().enumerate() {
+        let last = idx + 1 == n;
+        if !cur.is_dir() { return Err(ENOTDIR) }
+        if *comp == b"." { continue }
+        if *comp == b".." {
+            if cpath == b"/" { continue }
+            // crossing out of a mounted fs
+            let mut c = cur.clone();
+            while let Some(mp) = mountpoint_of(&c) { c = mp; }
+            cur = c.parent().unwrap_or_else(root);
+            if let Some(p) = cpath.iter().rposition(|&b| b == b'/') { cpath.truncate(p.max(1)); }
+            continue;
+        }
+        if comp.len() > 255 { return Err(ENAMETOOLONG) }
+        let mut next = cur.lookup(comp)?;
+        if let Some(r) = mounted_on(&next) { next = r; }
+        if next.mode() & S_IFMT == S_IFLNK && (!last || follow) {
+            let target = next.readlink()?;
+            let (t, tp) = resolve_depth(Some(Start { inode: cur.clone(), path: cpath.clone() }), &target, true, depth + 1)?;
+            cur = t; cpath = tp;
+            continue;
+        }
+        cur = next;
+        if cpath.len() > 1 { cpath.push(b'/'); }
+        cpath.extend_from_slice(comp);
+    }
+    if path.ends_with(b"/") && !cur.is_dir() { return Err(ENOTDIR) }
+    Ok((cur, cpath))
+}
+
+/// Resolve everything but the last component. Returns (parent dir, its path, last name).
+pub fn resolve_parent(start: Option<Start>, path: &[u8]) -> KResult<(Arc<dyn Inode>, Vec<u8>, Vec<u8>)> {
+    if path.is_empty() { return Err(ENOENT) }
+    let trimmed = { let mut p = path; while p.len() > 1 && p.ends_with(b"/") { p = &p[..p.len() - 1]; } p };
+    let (dir, name) = match trimmed.iter().rposition(|&c| c == b'/') {
+        Some(0) => (&b"/"[..], &trimmed[1..]),
+        Some(i) => (&trimmed[..i], &trimmed[i + 1..]),
+        None => (&b"."[..], trimmed),
+    };
+    let (d, dp) = resolve(start, dir, true)?;
+    if !d.is_dir() { return Err(ENOTDIR) }
+    if name.len() > 255 { return Err(ENAMETOOLONG) }
+    Ok((d, dp, name.to_vec()))
+}
+
+pub fn join(dir: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut p = dir.to_vec();
+    if p.last() != Some(&b'/') { p.push(b'/'); }
+    p.extend_from_slice(name);
+    p
+}
+
+/// Generic directory-entry map shared by tmpfs and friends.
+pub type DirMap = BTreeMap<Vec<u8>, Arc<dyn Inode>>;

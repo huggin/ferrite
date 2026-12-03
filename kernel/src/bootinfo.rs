@@ -1,0 +1,99 @@
+//! Boot protocol parsing (PVH start_info today; UEFI loader hands the same struct).
+use alloc::vec::Vec;
+use crate::mm::p2v;
+
+#[repr(C)]
+struct StartInfo {
+    magic: u32, version: u32, flags: u32, nr_modules: u32,
+    modlist_paddr: u64, cmdline_paddr: u64, rsdp_paddr: u64,
+    memmap_paddr: u64, memmap_entries: u32, _r: u32,
+}
+#[repr(C)]
+struct ModEntry { paddr: u64, size: u64, cmdline: u64, _r: u64 }
+#[repr(C)]
+struct MemEntry { addr: u64, size: u64, typ: u32, _r: u32 }
+
+pub struct BootInfo {
+    pub ram: [(u64, u64); 32],
+    pub nram: usize,
+    pub initrd: (u64, u64),
+    pub cmdline: &'static str,
+    pub rsdp: u64,
+}
+
+pub fn parse_pvh(pa: u64) -> BootInfo {
+    let si = unsafe { &*(p2v(pa) as *const StartInfo) };
+    assert_eq!(si.magic, 0x336ec578, "bad PVH magic");
+    let mut bi = BootInfo { ram: [(0, 0); 32], nram: 0, initrd: (0, 0), cmdline: "", rsdp: si.rsdp_paddr };
+    if si.nr_modules > 0 {
+        let m = unsafe { &*(p2v(si.modlist_paddr) as *const ModEntry) };
+        bi.initrd = (m.paddr, m.size);
+    }
+    if si.cmdline_paddr != 0 {
+        let p = p2v(si.cmdline_paddr) as *const u8;
+        let mut n = 0;
+        while unsafe { *p.add(n) } != 0 && n < 4096 { n += 1 }
+        bi.cmdline = unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(p, n)) };
+    }
+    let (ks, ke) = crate::mm::kernel_phys_range();
+    // no heap yet: fixed-size arrays only
+    let mut reserved = [(0u64, 0x10_0000u64), (ks, ke), (0, 0)];
+    if bi.initrd.1 != 0 { reserved[2] = (bi.initrd.0 & !0xfff, (bi.initrd.0 + bi.initrd.1 + 0xfff) & !0xfff); }
+    let ents = unsafe { core::slice::from_raw_parts(p2v(si.memmap_paddr) as *const MemEntry, si.memmap_entries as usize) };
+    for e in ents {
+        if e.typ != 1 { continue }
+        let mut segs = [(0u64, 0u64); 8];
+        let mut n = 1;
+        segs[0] = (e.addr, e.addr + e.size);
+        for &(rs, re) in &reserved {
+            if re <= rs { continue }
+            let mut out = [(0u64, 0u64); 8];
+            let mut m = 0;
+            for &(s, en) in &segs[..n] {
+                if re <= s || rs >= en { out[m] = (s, en); m += 1; continue }
+                if s < rs { out[m] = (s, rs); m += 1; }
+                if en > re { out[m] = (re, en); m += 1; }
+            }
+            segs = out; n = m;
+        }
+        for &s in &segs[..n] {
+            if s.1 > s.0 + 4096 && bi.nram < 32 { bi.ram[bi.nram] = s; bi.nram += 1; }
+        }
+    }
+    bi
+}
+
+/// Minimal ACPI: find IOAPIC address and CPU APIC IDs from the MADT.
+pub fn madt(rsdp: u64) -> (u64, Vec<u32>) {
+    let mut ioapic = 0xFEC0_0000;
+    let mut cpus = Vec::new();
+    if rsdp == 0 { return (ioapic, cpus) }
+    unsafe {
+        let r = p2v(rsdp) as *const u8;
+        let rev = *r.add(15);
+        let (sdt, entsz) = if rev >= 2 { (*(r.add(24) as *const u64), 8) } else { (*(r.add(16) as *const u32) as u64, 4) };
+        let h = p2v(sdt) as *const u8;
+        let len = *(h.add(4) as *const u32) as usize;
+        let n = (len - 36) / entsz;
+        for i in 0..n {
+            let ent = if entsz == 8 { *(h.add(36 + i * 8) as *const u64) } else { *(h.add(36 + i * 4) as *const u32) as u64 };
+            let t = p2v(ent) as *const u8;
+            if core::slice::from_raw_parts(t, 4) != b"APIC" { continue }
+            let tl = *(t.add(4) as *const u32) as usize;
+            let mut off = 44;
+            while off + 2 <= tl {
+                let typ = *t.add(off);
+                let l = *t.add(off + 1) as usize;
+                if l == 0 { break }
+                match typ {
+                    0 => if *(t.add(off + 4) as *const u32) & 1 != 0 { cpus.push(*t.add(off + 3) as u32) },
+                    1 => ioapic = *(t.add(off + 4) as *const u32) as u64,
+                    9 => if *(t.add(off + 8) as *const u32) & 1 != 0 { cpus.push(*(t.add(off + 4) as *const u32)) },
+                    _ => {}
+                }
+                off += l;
+            }
+        }
+    }
+    (ioapic, cpus)
+}
