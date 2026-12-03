@@ -6,6 +6,8 @@
 if [ -d /lib/modules/net ] && [ ! -e /sys/class/net/eth0 ]; then
   for m in failover net_failover virtio_net; do insmod /lib/modules/net/$m.ko 2>/dev/null; done
 fi
+# ip=ADDR/PREFIX,GW on the kernel command line (ferrite's syntax) applies to Linux too
+for a in $(cat /proc/cmdline); do case $a in ip=*/*,*) v=${a#ip=}; NETIP=${v%,*}; NETGW=${v#*,};; esac; done
 if [ -e /sys/class/net/eth0 ]; then
   ip link set lo up
   ip link set eth0 up
