@@ -17,7 +17,13 @@ fn now_ts() -> (i64, i64) { let t = crate::time::realtime(); ((t / 1_000_000_000
 impl Meta {
     pub fn new(mode: u32) -> Self {
         let t = now_ts();
-        Meta { ino: alloc_ino(), mode, uid: 0, gid: 0, nlink: 1, atime: t, mtime: t, ctime: t, rdev: 0 }
+        let (uid, gid) = if crate::arch::gdt::current_ptr() != 0 {
+            let c = crate::task::current().proc.creds();
+            (c.euid, c.egid)
+        } else {
+            (0, 0)
+        };
+        Meta { ino: alloc_ino(), mode, uid, gid, nlink: 1, atime: t, mtime: t, ctime: t, rdev: 0 }
     }
     fn stat(&self, size: u64) -> Stat {
         Stat { dev: 1, ino: self.ino, mode: self.mode, nlink: self.nlink, uid: self.uid, gid: self.gid, rdev: self.rdev,
@@ -103,21 +109,33 @@ impl Inode for TmpFile {
             let n = (want - done).min(4096 - in_page).min(avail as usize);
             let r = if pfn == 0 {
                 static Z: [u8; 4096] = [0; 4096];
-                buf.put(done, &Z[..n])
+                buf.put_partial(done, &Z[..n])
             } else {
                 let s = unsafe { core::slice::from_raw_parts(page_ptr(pfn).add(in_page), n) };
-                let r = buf.put(done, s);
+                let r = buf.put_partial(done, s);
                 frame::put(pfn);
                 r
             };
-            if let Err(e) = r { if done == 0 { return Err(e) } else { break } }
-            done += n;
+            match r {
+                Ok(c) => { done += c; if c < n { break } }
+                Err(e) => { if done == 0 { return Err(e) } else { break } }
+            }
         }
         Ok(done)
     }
 
-    fn write_at(&self, off: u64, src: &IoSrc, _f: Option<&File>) -> KResult<usize> {
-        let want = src.len();
+    fn write_at(&self, off: u64, src: &IoSrc, f: Option<&File>) -> KResult<usize> {
+        let mut want = src.len();
+        if f.is_some() && want > 0 {
+            let lim = crate::task::current().proc.fsize_limit();
+            if lim != u64::MAX {
+                if off >= lim {
+                    crate::task::signal::send_task(&crate::task::current_arc(), crate::task::signal::SIGXFSZ, None);
+                    return Err(EFBIG);
+                }
+                want = want.min((lim - off) as usize);
+            }
+        }
         let mut done = 0usize;
         while done < want {
             let pos = off + done as u64;
@@ -136,14 +154,19 @@ impl Inode for TmpFile {
                 p
             };
             let dst = unsafe { core::slice::from_raw_parts_mut(page_ptr(pfn).add(in_page), n) };
-            let r = src.get(done, dst);
+            let r = src.get_partial(done, dst);
             frame::put(pfn);
-            if let Err(e) = r { if done == 0 { return Err(e) } else { break } }
-            done += n;
-            let mut d = self.data.lock();
-            if pos + n as u64 > d.size {
-                d.size = pos + n as u64;
-                self.size.store(d.size, Ordering::Relaxed);
+            match r {
+                Ok(c) => {
+                    done += c;
+                    let mut d = self.data.lock();
+                    if pos + c as u64 > d.size {
+                        d.size = pos + c as u64;
+                        self.size.store(d.size, Ordering::Relaxed);
+                    }
+                    if c < n { break }
+                }
+                Err(e) => { if done == 0 { return Err(e) } else { break } }
             }
         }
         let t = now_ts();

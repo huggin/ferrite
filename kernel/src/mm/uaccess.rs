@@ -112,6 +112,24 @@ pub fn copy_to_user(dst: u64, src: &[u8]) -> KResult<()> {
     if unsafe { uaccess_copy(dst as *mut u8, src.as_ptr(), src.len()) } != 0 { return Err(EFAULT) }
     Ok(())
 }
+/// Copy up to `dst.len()` bytes from user memory, returning how many bytes were
+/// copied before a page fault (or `Err(EFAULT)` if 0 bytes could be copied).
+pub fn copy_from_user_partial(dst: &mut [u8], src: u64) -> KResult<usize> {
+    check(src, dst.len())?;
+    if dst.is_empty() { return Ok(0) }
+    let rem = unsafe { uaccess_copy(dst.as_mut_ptr(), src as *const u8, dst.len()) };
+    let copied = dst.len() - rem;
+    if copied == 0 { Err(EFAULT) } else { Ok(copied) }
+}
+/// Copy up to `src.len()` bytes into user memory, returning how many bytes were
+/// copied before a page fault (or `Err(EFAULT)` if 0 bytes could be copied).
+pub fn copy_to_user_partial(dst: u64, src: &[u8]) -> KResult<usize> {
+    check(dst, src.len())?;
+    if src.is_empty() { return Ok(0) }
+    let rem = unsafe { uaccess_copy(dst as *mut u8, src.as_ptr(), src.len()) };
+    let copied = src.len() - rem;
+    if copied == 0 { Err(EFAULT) } else { Ok(copied) }
+}
 /// Zero user memory (caller already validated `check(dst, len)`).
 #[inline(always)]
 pub fn clear_user_checked(dst: u64, len: usize) -> KResult<()> {

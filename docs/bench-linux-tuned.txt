@@ -1,13 +1,13 @@
 null syscall                 54.5 ns
-clock_gettime                15.6 ns
-write /dev/null              57.3 ns
-read /dev/zero               70.9 ns
-pread 4K tmpfs              140.2 ns
-stat                        207.2 ns
-open+close                  337.7 ns
-signal deliver              672.4 ns
-pipe roundtrip             1427.0 ns
-page fault (anon)           193.8 ns
-mmap+munmap 64K             613.9 ns
-fork+exit+wait            15087.7 ns
-fork+exec+wait            30210.1 ns
+clock_gettime                15.7 ns
+write /dev/null              57.2 ns
+read /dev/zero               71.1 ns
+pread 4K tmpfs              130.7 ns
+stat                        210.7 ns
+open+close                  342.1 ns
+signal deliver              676.9 ns
+pipe roundtrip             1423.8 ns
+page fault (anon)           183.4 ns
+mmap+munmap 64K             609.8 ns
+fork+exit+wait            13585.8 ns
+fork+exec+wait            27094.4 ns

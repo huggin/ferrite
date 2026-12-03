@@ -98,13 +98,18 @@ pub fn send_proc(p: &Arc<Process>, sig: u32, info: Option<SigInfo>) {
     if sig == SIGCONT {
         p.shared_pending.fetch_and(!(bit(SIGSTOP) | bit(SIGTSTP) | bit(SIGTTIN) | bit(SIGTTOU)), Ordering::AcqRel);
     }
-    if is_ignored(p, sig) && sig != SIGKILL { return }
+    let ignored = is_ignored(p, sig) && sig != SIGKILL;
     // Fast path for single-threaded self-signal (avoids Vec heap alloc, Arc clones, and self-wake).
     let cur = current();
     if core::ptr::eq(&*cur.proc, &**p) {
         let single = p.inner.lock().threads.len() <= 1;
         if single {
-            cur.sig.lock().info[(sig - 1) as usize] = info.unwrap_or_else(|| default_info(sig));
+            let mut s = cur.sig.lock();
+            if ignored && s.mask & bit(sig) == 0 { return }
+            let si = info.unwrap_or_else(|| default_info(sig));
+            if sig >= 32 { s.rt_queue.push((sig, si)); }
+            s.info[(sig - 1) as usize] = si;
+            drop(s);
             p.shared_pending.fetch_or(bit(sig), Ordering::AcqRel);
             cur.kick_signals();
             crate::syscall::poll::SIGNAL_WQ.wake_all();
@@ -112,8 +117,15 @@ pub fn send_proc(p: &Arc<Process>, sig: u32, info: Option<SigInfo>) {
         }
     }
     let threads: alloc::vec::Vec<Arc<Task>> = p.inner.lock().threads.clone();
+    if ignored {
+        let any_blocked = threads.iter().any(|t| t.sig.lock().mask & bit(sig) != 0);
+        if !any_blocked { return }
+    }
     if let Some(t) = threads.first() {
-        t.sig.lock().info[(sig - 1) as usize] = info.unwrap_or_else(|| default_info(sig));
+        let mut s = t.sig.lock();
+        let si = info.unwrap_or_else(|| default_info(sig));
+        if sig >= 32 { s.rt_queue.push((sig, si)); }
+        s.info[(sig - 1) as usize] = si;
     }
     p.shared_pending.fetch_or(bit(sig), Ordering::AcqRel);
     for t in threads.iter() { t.kick_signals(); }
@@ -132,15 +144,18 @@ pub fn send_proc(p: &Arc<Process>, sig: u32, info: Option<SigInfo>) {
 pub fn send_task(t: &Arc<Task>, sig: u32, info: Option<SigInfo>) {
     if sig == 0 { return }
     if sig == SIGCONT || sig == SIGKILL { continue_proc(&t.proc); }
-    if is_ignored(&t.proc, sig) && sig != SIGKILL { return }
+    let ignored = is_ignored(&t.proc, sig) && sig != SIGKILL;
     {
         let mut s = t.sig.lock();
-        s.info[(sig - 1) as usize] = info.unwrap_or_else(|| default_info(sig));
+        if ignored && s.mask & bit(sig) == 0 { return }
+        let si = info.unwrap_or_else(|| default_info(sig));
+        if sig >= 32 { s.rt_queue.push((sig, si)); }
+        s.info[(sig - 1) as usize] = si;
         s.pending |= bit(sig);
     }
     t.kick_signals();
     crate::syscall::poll::SIGNAL_WQ.wake_all();
-    super::sched::wake(t);
+    if !core::ptr::eq(&**t, current()) { super::sched::wake(t); }
 }
 
 fn continue_proc(p: &Arc<Process>) {
@@ -149,6 +164,13 @@ fn continue_proc(p: &Arc<Process>) {
         p.stop_wq.wake_all();
         if let Some(par) = p.inner.lock().parent.upgrade() { par.child_wq.wake_all(); }
     }
+}
+
+fn can_signal(cur: &Process, target: &Process) -> bool {
+    let c = cur.creds();
+    if c.euid == 0 { return true }
+    let tc = target.creds();
+    c.uid == tc.uid || c.uid == tc.suid || c.euid == tc.uid || c.euid == tc.suid
 }
 
 pub fn kill(pid: i32, sig: u32) -> KResult<()> {
@@ -160,20 +182,25 @@ pub fn kill(pid: i32, sig: u32) -> KResult<()> {
     }
     if pid > 0 {
         let p = find_proc(pid).ok_or(ESRCH)?;
+        if !can_signal(&cur.proc, &p) { return Err(EPERM) }
         if p.inner.lock().exit_status.is_some() { return Ok(()) }
         send_proc(&p, sig, None);
         return Ok(());
     }
     let pgid = if pid == 0 { cur.proc.pgid() } else if pid == -1 { -1 } else { -pid };
     let mut any = false;
+    let mut perm = false;
     for p in process::all_procs() {
         if p.inner.lock().exit_status.is_some() { continue }
         if pgid == -1 { if p.pid == 1 || p.pid == cur.proc.pid { continue } }
         else if p.pgid() != pgid { continue }
-        send_proc(&p, sig, None);
         any = true;
+        if can_signal(&cur.proc, &p) {
+            send_proc(&p, sig, None);
+            perm = true;
+        }
     }
-    if any { Ok(()) } else { Err(ESRCH) }
+    if perm { Ok(()) } else if any { Err(EPERM) } else { Err(ESRCH) }
 }
 
 /// Synchronous fault → signal.
@@ -235,8 +262,23 @@ pub fn deliver(f: &mut TrapFrame) -> bool {
         let sync_mask = bit(SIGSEGV) | bit(SIGBUS) | bit(SIGILL) | bit(SIGFPE) | bit(SIGTRAP);
         let pick = if ready & sync_mask & s.pending != 0 { ready & sync_mask & s.pending } else { ready };
         let sig = pick.trailing_zeros() + 1;
-        if s.pending & bit(sig) != 0 { s.pending &= !bit(sig); } else { cur.proc.shared_pending.fetch_and(!bit(sig), Ordering::AcqRel); }
-        (sig, s.info[(sig - 1) as usize])
+        let si = if sig >= 32 {
+            if let Some(idx) = s.rt_queue.iter().position(|(x, _)| *x == sig) {
+                let (_, info) = s.rt_queue.remove(idx);
+                let more = s.rt_queue.iter().any(|(x, _)| *x == sig);
+                if !more {
+                    if s.pending & bit(sig) != 0 { s.pending &= !bit(sig); } else { cur.proc.shared_pending.fetch_and(!bit(sig), Ordering::AcqRel); }
+                }
+                info
+            } else {
+                if s.pending & bit(sig) != 0 { s.pending &= !bit(sig); } else { cur.proc.shared_pending.fetch_and(!bit(sig), Ordering::AcqRel); }
+                s.info[(sig - 1) as usize]
+            }
+        } else {
+            if s.pending & bit(sig) != 0 { s.pending &= !bit(sig); } else { cur.proc.shared_pending.fetch_and(!bit(sig), Ordering::AcqRel); }
+            s.info[(sig - 1) as usize]
+        };
+        (sig, si)
     };
     let act = cur.proc.sigactions.lock()[(sig - 1) as usize];
     let in_syscall = f.vector == u64::MAX;

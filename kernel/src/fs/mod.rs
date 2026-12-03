@@ -71,6 +71,13 @@ impl IoBuf<'_> {
             IoBuf::U(a, _) => uaccess::copy_to_user(*a + off as u64, src),
         }
     }
+    #[inline]
+    pub fn put_partial(&mut self, off: usize, src: &[u8]) -> KResult<usize> {
+        match self {
+            IoBuf::K(b) => { b[off..off + src.len()].copy_from_slice(src); Ok(src.len()) }
+            IoBuf::U(a, _) => uaccess::copy_to_user_partial(*a + off as u64, src),
+        }
+    }
 }
 impl IoSrc<'_> {
     #[inline] pub fn len(&self) -> usize { match self { IoSrc::K(b) => b.len(), IoSrc::U(_, l) => *l } }
@@ -79,6 +86,13 @@ impl IoSrc<'_> {
         match self {
             IoSrc::K(b) => { dst.copy_from_slice(&b[off..off + dst.len()]); Ok(()) }
             IoSrc::U(a, _) => uaccess::copy_from_user(dst, *a + off as u64),
+        }
+    }
+    #[inline]
+    pub fn get_partial(&self, off: usize, dst: &mut [u8]) -> KResult<usize> {
+        match self {
+            IoSrc::K(b) => { dst.copy_from_slice(&b[off..off + dst.len()]); Ok(dst.len()) }
+            IoSrc::U(a, _) => uaccess::copy_from_user_partial(dst, *a + off as u64),
         }
     }
 }

@@ -103,6 +103,15 @@ pub fn schedule() {
     }
     let next_ptr = Arc::into_raw(next);
     let n = unsafe { &*next_ptr };
+    // account CPU time for prev and stamp sched-in for next
+    let now_ns = crate::time::now();
+    if !core::ptr::eq(prev_ptr, idle) {
+        let last = prev.last_sched_in.load(Ordering::Relaxed);
+        prev.utime_ns.fetch_add(now_ns.saturating_sub(last), Ordering::Relaxed);
+    }
+    if !core::ptr::eq(next_ptr, idle) {
+        n.last_sched_in.store(now_ns, Ordering::Relaxed);
+    }
     // address space
     let nmm = n.mm_pml4();
     if nmm != prev.mm_pml4() { unsafe { cpu::write_cr3(nmm | crate::mm::paging::CR3_NOFLUSH) } }

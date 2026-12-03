@@ -410,8 +410,22 @@ impl Inode for SignalFd {
             let ready = (g.pending | shared) & mask;
             if ready == 0 { return if nb { Some(Err(EAGAIN)) } else { None } }
             let sig = ready.trailing_zeros() + 1;
-            if g.pending & (1 << (sig - 1)) != 0 { g.pending &= !(1 << (sig - 1)); } else { cur.proc.shared_pending.fetch_and(!(1 << (sig - 1)), Ordering::AcqRel); }
-            Some(Ok(g.info[(sig - 1) as usize]))
+            let si = if sig >= 32 {
+                if let Some(idx) = g.rt_queue.iter().position(|(x, _)| *x == sig) {
+                    let (_, info) = g.rt_queue.remove(idx);
+                    if !g.rt_queue.iter().any(|(x, _)| *x == sig) {
+                        if g.pending & (1 << (sig - 1)) != 0 { g.pending &= !(1 << (sig - 1)); } else { cur.proc.shared_pending.fetch_and(!(1 << (sig - 1)), Ordering::AcqRel); }
+                    }
+                    info
+                } else {
+                    if g.pending & (1 << (sig - 1)) != 0 { g.pending &= !(1 << (sig - 1)); } else { cur.proc.shared_pending.fetch_and(!(1 << (sig - 1)), Ordering::AcqRel); }
+                    g.info[(sig - 1) as usize]
+                }
+            } else {
+                if g.pending & (1 << (sig - 1)) != 0 { g.pending &= !(1 << (sig - 1)); } else { cur.proc.shared_pending.fetch_and(!(1 << (sig - 1)), Ordering::AcqRel); }
+                g.info[(sig - 1) as usize]
+            };
+            Some(Ok(si))
         })??;
         let mut b = [0u8; 128];
         b[0..4].copy_from_slice(&(si.signo as u32).to_ne_bytes());
@@ -419,7 +433,9 @@ impl Inode for SignalFd {
         b[8..12].copy_from_slice(&si.code.to_ne_bytes());
         b[12..16].copy_from_slice(&(si.pid as u32).to_ne_bytes());
         b[16..20].copy_from_slice(&si.uid.to_ne_bytes());
-        b[48..52].copy_from_slice(&si.status.to_ne_bytes());
+        b[40..44].copy_from_slice(&si.status.to_ne_bytes());
+        b[44..48].copy_from_slice(&(si.value as i32).to_ne_bytes());
+        b[48..56].copy_from_slice(&si.value.to_ne_bytes());
         buf.put(0, &b)?;
         Ok(128)
     }
@@ -432,7 +448,7 @@ impl Inode for SignalFd {
     fn as_any(&self) -> &dyn Any { self }
 }
 pub fn sys_signalfd4(fd: i32, mask: u64, size: usize, flags: u32) -> R {
-    if size != 8 { return Err(EINVAL) }
+    if size != 8 || flags & !(O_NONBLOCK | O_CLOEXEC) != 0 { return Err(EINVAL) }
     let m: u64 = uaccess::read::<u64>(mask)? & !crate::task::signal::UNBLOCKABLE;
     if fd != -1 {
         let f = file(fd)?;

@@ -66,6 +66,7 @@ pub struct ThreadSig {
     pub mask: u64,
     pub pending: u64,
     pub info: [SigInfo; 64],
+    pub rt_queue: Vec<(u32, SigInfo)>,
     pub altstack: (u64, u64, i32), // sp, size, flags
     pub saved_mask: Option<u64>,   // restore after handler (sigsuspend/ppoll)
 }
@@ -99,6 +100,7 @@ pub struct Task {
     pub exit_code: AtomicI32,
     pub start_time: u64,
     pub utime_ns: AtomicU64,
+    pub last_sched_in: AtomicU64,
 }
 unsafe impl Sync for Task {}
 unsafe impl Send for Task {}
@@ -120,12 +122,13 @@ impl Task {
             tid, kstack, ctx_rsp: UnsafeCell::new(0), state: AtomicU32::new(State::New as u32),
             proc, mm: SpinLock::new(mm), pml4: AtomicU64::new(pml4), mm_ptr,
             files: SpinLock::new(files), files_ptr, files_shared: AtomicBool::new(false), sig_hint: AtomicBool::new(false), fs: SpinLock::new(fs),
-            sig: SpinLock::new(ThreadSig { mask: 0, pending: 0, info: [SigInfo::default(); 64], altstack: (0, 0, 2), saved_mask: None }),
+            sig: SpinLock::new(ThreadSig { mask: 0, pending: 0, info: [SigInfo::default(); 64], rt_queue: Vec::new(), altstack: (0, 0, 2), saved_mask: None }),
             fpu: UnsafeCell::new(FpuArea::initial()),
             fs_base: AtomicU64::new(0), gs_base: AtomicU64::new(0),
             clear_child_tid: AtomicU64::new(0), robust_list: AtomicU64::new(0),
             vfork_done: SpinLock::new(None), comm: SpinLock::new([0; 16]),
             exit_code: AtomicI32::new(0), start_time: crate::time::now(), utime_ns: AtomicU64::new(0),
+            last_sched_in: AtomicU64::new(crate::time::now()),
         });
         TASKS.lock().insert(tid, Arc::downgrade(&t));
         t
@@ -161,6 +164,16 @@ impl Task {
     pub fn cwd(&self) -> (Arc<dyn Inode>, Vec<u8>) { let f = self.fs.lock().clone(); let g = f.lock(); (g.cwd.clone(), g.cwd_path.clone()) }
     pub fn umask(&self) -> u32 { self.fs.lock().lock().umask }
     pub fn pid(&self) -> i32 { self.proc.pid }
+    /// Accumulated CPU runtime of this thread in nanoseconds (excludes sleep).
+    pub fn cpu_time_ns(&self) -> u64 {
+        let base = self.utime_ns.load(Ordering::Relaxed);
+        if self.state() == State::Running {
+            let last = self.last_sched_in.load(Ordering::Relaxed);
+            base.saturating_add(crate::time::now().saturating_sub(last))
+        } else {
+            base
+        }
+    }
 
     /// Prepare the kernel stack so the first switch lands in `task_entry`,
     /// which returns to user mode with `frame`.

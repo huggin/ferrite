@@ -43,8 +43,13 @@ pub fn clock_ns(clk: i32) -> KResult<u64> {
         1 | 4 | 7 | 9 => crate::time::now(),             // MONOTONIC(_RAW), BOOTTIME(_ALARM)
         5 => crate::time::now() / 4_000_000 * 4_000_000, // REALTIME_COARSE approx
         6 => crate::time::now() / 4_000_000 * 4_000_000,
-        2 | 3 => crate::time::now() - current().start_time, // CPU time approximated by wall time since start
-        c if c < 0 => crate::time::now(),
+        2 => {
+            let p = &current().proc;
+            let threads = p.inner.lock().threads.clone();
+            threads.iter().map(|t| t.cpu_time_ns()).sum()
+        }
+        3 => current().cpu_time_ns(),
+        c if c < 0 => current().cpu_time_ns(),
         _ => return Err(EINVAL),
     })
 }
@@ -179,5 +184,127 @@ pub fn sys_getitimer(which: i32, cur: u64) -> R {
     Ok(0)
 }
 
-/// POSIX timers (timer_create & co): not yet.
-pub fn sys_timer(_nr: u64, _a: [u64; 6]) -> R { let _ = current_arc(); Err(ENOSYS) }
+// ---- POSIX interval timers (timer_create / settime / gettime / getoverrun / delete) ----
+
+struct PosixTimer {
+    pid: i32,
+    clk: i32,
+    signo: u32,
+    notify: i32,
+    value: u64,
+    deadline: u64,
+    interval: u64,
+    overrun: i32,
+    key: Option<crate::time::TimerKey>,
+}
+static POSIX_TIMERS: SpinLock<alloc::collections::BTreeMap<(i32, i32), PosixTimer>> = SpinLock::new(alloc::collections::BTreeMap::new());
+static NEXT_TIMER_ID: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(1);
+
+fn fire_posix_timer(pid: i32, tid: i32) {
+    let info = {
+        let mut map = POSIX_TIMERS.lock();
+        let Some(t) = map.get_mut(&(pid, tid)) else { return };
+        let res = (t.notify, t.signo, t.value, t.overrun, t.interval);
+        if t.interval > 0 {
+            let next = crate::time::now() + t.interval;
+            t.deadline = next;
+            t.key = Some(crate::time::add_timer(next, alloc::boxed::Box::new(move || fire_posix_timer(pid, tid))));
+        } else {
+            t.deadline = 0;
+            t.key = None;
+        }
+        res
+    };
+    if info.0 == 0 /* SIGEV_SIGNAL */ && info.1 > 0 {
+        if let Some(p) = crate::task::process::find_proc(pid) {
+            let si = signal::SigInfo { signo: info.1 as i32, code: -2 /* SI_TIMER */, timerid: tid, overrun: info.3, value: info.2, ..Default::default() };
+            signal::send_proc(&p, info.1, Some(si));
+        }
+    }
+}
+
+pub fn sys_timer(nr: u64, a: [u64; 6]) -> R {
+    let _ = current_arc();
+    let pid = current().pid();
+    match nr {
+        222 => { // timer_create(clk, sigevent, timerid_out)
+            let clk = a[0] as i32;
+            if !matches!(clk, 0 | 1 | 2 | 3 | 7 | 8 | 9) { return Err(EINVAL) }
+            let (mut signo, mut notify, mut value) = (signal::SIGALRM, 0i32, 0u64);
+            if a[1] != 0 {
+                let mut sev = [0u8; 64];
+                uaccess::copy_from_user(&mut sev, a[1])?;
+                value = u64::from_ne_bytes(sev[0..8].try_into().unwrap());
+                signo = i32::from_ne_bytes(sev[8..12].try_into().unwrap()) as u32;
+                notify = i32::from_ne_bytes(sev[12..16].try_into().unwrap());
+                if notify == 0 && (signo == 0 || signo > 64) { return Err(EINVAL) }
+            }
+            let tid = NEXT_TIMER_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            uaccess::write(a[2], &tid)?;
+            POSIX_TIMERS.lock().insert((pid, tid), PosixTimer {
+                pid, clk, signo, notify, value, deadline: 0, interval: 0, overrun: 0, key: None,
+            });
+            Ok(0)
+        }
+        223 => { // timer_settime(tid, flags, new, old)
+            let tid = a[0] as i32;
+            let flags = a[1] as u32;
+            let new = a[2];
+            let old = a[3];
+            let v: [i64; 4] = uaccess::read(new)?;
+            if v[0] < 0 || v[1] < 0 || v[1] >= 1_000_000_000 || v[2] < 0 || v[3] < 0 || v[3] >= 1_000_000_000 {
+                return Err(EINVAL);
+            }
+            if old != 0 {
+                let _ = sys_timer(224, [a[0], old, 0, 0, 0, 0])?;
+            }
+            let interval = (v[0] as u64).saturating_mul(1_000_000_000).saturating_add(v[1] as u64);
+            let value = (v[2] as u64).saturating_mul(1_000_000_000).saturating_add(v[3] as u64);
+            let mut map = POSIX_TIMERS.lock();
+            let t = map.get_mut(&(pid, tid)).ok_or(EINVAL)?;
+            if let Some(k) = t.key.take() { crate::time::cancel_timer(k); }
+            t.interval = interval;
+            t.overrun = 0;
+            if value == 0 {
+                t.deadline = 0;
+            } else {
+                let d = if flags & 1 != 0 {
+                    if t.clk == 0 { value.saturating_sub(crate::time::realtime()).saturating_add(crate::time::now()) } else { value }
+                } else {
+                    crate::time::now().saturating_add(value)
+                };
+                t.deadline = d;
+                let p2 = t.pid;
+                t.key = Some(crate::time::add_timer(d, alloc::boxed::Box::new(move || fire_posix_timer(p2, tid))));
+            }
+            Ok(0)
+        }
+        224 => { // timer_gettime(tid, cur)
+            let tid = a[0] as i32;
+            let map = POSIX_TIMERS.lock();
+            let t = map.get(&(pid, tid)).ok_or(EINVAL)?;
+            let left = if t.deadline == 0 { 0 } else { t.deadline.saturating_sub(crate::time::now()) };
+            let out = [
+                (t.interval / 1_000_000_000) as i64, (t.interval % 1_000_000_000) as i64,
+                (left / 1_000_000_000) as i64, (left % 1_000_000_000) as i64,
+            ];
+            drop(map);
+            uaccess::write(a[1], &out)?;
+            Ok(0)
+        }
+        225 => { // timer_getoverrun(tid)
+            let tid = a[0] as i32;
+            let map = POSIX_TIMERS.lock();
+            let t = map.get(&(pid, tid)).ok_or(EINVAL)?;
+            Ok(t.overrun as i64)
+        }
+        226 => { // timer_delete(tid)
+            let tid = a[0] as i32;
+            let mut map = POSIX_TIMERS.lock();
+            let t = map.remove(&(pid, tid)).ok_or(EINVAL)?;
+            if let Some(k) = t.key { crate::time::cancel_timer(k); }
+            Ok(0)
+        }
+        _ => Err(ENOSYS),
+    }
+}

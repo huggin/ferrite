@@ -95,6 +95,10 @@ fn iovecs(iov: u64, cnt: usize) -> KResult<Vec<(u64, usize)>> {
 }
 pub fn sys_readv(fd: i32, iov: u64, cnt: usize, off: Option<i64>) -> R {
     let f = file(fd)?;
+    if let Some(o) = off {
+        if o < 0 { return Err(EINVAL) }
+        if !f.seekable { return Err(ESPIPE) }
+    }
     let mut total = 0i64;
     for (b, l) in iovecs(iov, cnt)? {
         if l == 0 { continue }
@@ -108,6 +112,10 @@ pub fn sys_readv(fd: i32, iov: u64, cnt: usize, off: Option<i64>) -> R {
 }
 pub fn sys_writev(fd: i32, iov: u64, cnt: usize, off: Option<i64>) -> R {
     let f = file(fd)?;
+    if let Some(o) = off {
+        if o < 0 { return Err(EINVAL) }
+        if !f.seekable { return Err(ESPIPE) }
+    }
     let mut total = 0i64;
     for (b, l) in iovecs(iov, cnt)? {
         if l == 0 { continue }
@@ -128,8 +136,22 @@ pub fn sys_openat(dirfd: i32, path: u64, flags: u32, mode: u32) -> R {
     Ok(fd as i64)
 }
 
+fn check_dir_write(dir: &Arc<dyn Inode>) -> KResult<()> {
+    if current().proc.euid() == 0 { return Ok(()) }
+    let c = current().proc.creds();
+    let st = dir.stat();
+    let bits = if st.uid == c.euid { st.mode >> 6 } else if st.gid == c.egid { st.mode >> 3 } else { st.mode } & 7;
+    if bits & 3 != 3 { return Err(EACCES) }
+    Ok(())
+}
+
 pub fn open_path(dirfd: i32, p: &[u8], flags: u32, mode: u32) -> KResult<Arc<File>> {
     if p.is_empty() { return Err(ENOENT) }
+    // O_TMPFILE (0o20200000) requires O_WRONLY or O_RDWR
+    if flags & 0o20000000 != 0 {
+        let acc = flags & O_ACCMODE;
+        if acc != O_WRONLY && acc != O_RDWR { return Err(EINVAL) }
+    }
     let start = start_at(dirfd, p)?;
     let follow = flags & O_NOFOLLOW == 0;
     let (inode, canon): (Arc<dyn Inode>, SmallPath) = if flags & O_CREAT != 0 {
@@ -157,6 +179,7 @@ pub fn open_path(dirfd: i32, p: &[u8], flags: u32, mode: u32) -> KResult<Arc<Fil
                                     }
                                     Ok(li) => break (li, fs::join(&tdp, &tname).into()),
                                     Err(ENOENT) => {
+                                        check_dir_write(&td)?;
                                         let um = task::current().umask();
                                         break (td.create(&tname, S_IFREG | (mode & 0o7777 & !um), 0)?, fs::join(&tdp, &tname).into());
                                     }
@@ -169,6 +192,7 @@ pub fn open_path(dirfd: i32, p: &[u8], flags: u32, mode: u32) -> KResult<Arc<Fil
                 } else { (i, fs::join(&dpath, &name).into()) }
             }
             Err(ENOENT) => {
+                check_dir_write(&dir)?;
                 let um = task::current().umask();
                 (dir.create(&name, S_IFREG | (mode & 0o7777 & !um), 0)?, fs::join(&dpath, &name).into())
             }
@@ -537,6 +561,7 @@ pub fn sys_mkdirat(dirfd: i32, path: u64, mode: u32) -> R {
     let p = path_arg(path)?;
     let (d, _, name) = fs::resolve_parent(start_at(dirfd, &p)?, &p)?;
     if name == b"." || name == b".." { return Err(EEXIST) }
+    check_dir_write(&d)?;
     let um = current().umask();
     d.create(&name, S_IFDIR | (mode & 0o7777 & !um), 0)?;
     Ok(0)
@@ -544,9 +569,11 @@ pub fn sys_mkdirat(dirfd: i32, path: u64, mode: u32) -> R {
 
 pub fn sys_mknodat(dirfd: i32, path: u64, mode: u32, dev: u64) -> R {
     let p = path_arg(path)?;
-    let (d, _, name) = fs::resolve_parent(start_at(dirfd, &p)?, &p)?;
-    let um = current().umask();
     let typ = if mode & S_IFMT == 0 { S_IFREG } else { mode & S_IFMT };
+    if matches!(typ, S_IFCHR | S_IFBLK) && current().proc.euid() != 0 { return Err(EPERM) }
+    let (d, _, name) = fs::resolve_parent(start_at(dirfd, &p)?, &p)?;
+    check_dir_write(&d)?;
+    let um = current().umask();
     d.create(&name, typ | (mode & 0o7777 & !um), dev)?;
     Ok(0)
 }
@@ -561,6 +588,16 @@ pub fn sys_unlinkat(dirfd: i32, path: u64, flags: u32) -> R {
         if name == b".." { return Err(ENOTEMPTY) }
     } else if name == b"." || name == b".." {
         return Err(EISDIR);
+    }
+    check_dir_write(&d)?;
+    let euid = current().proc.euid();
+    if euid != 0 {
+        let dst = d.stat();
+        if dst.mode & 0o1000 != 0 && dst.uid != euid {
+            if let Ok(target) = d.lookup(&name) {
+                if target.stat().uid != euid { return Err(EPERM) }
+            }
+        }
     }
     d.unlink(&name, flags & AT_REMOVEDIR != 0)?;
     Ok(0)
@@ -621,15 +658,27 @@ pub fn sys_fchmodat2(dirfd: i32, path: u64, mode: u32, flags: u32) -> R {
     let p = path_arg(path)?;
     let (i, _) = lookup_at(dirfd, &p, flags)?;
     if flags & AT_SYMLINK_NOFOLLOW != 0 && i.kind() == S_IFLNK { return Err(EOPNOTSUPP) }
+    let euid = current().proc.euid();
+    if euid != 0 && i.stat().uid != euid { return Err(EPERM) }
     i.set_mode(mode)?; Ok(0)
 }
-pub fn sys_fchmod(fd: i32, mode: u32) -> R { file(fd)?.inode.set_mode(mode)?; Ok(0) }
+pub fn sys_fchmod(fd: i32, mode: u32) -> R {
+    let f = file(fd)?;
+    let euid = current().proc.euid();
+    if euid != 0 && f.inode.stat().uid != euid { return Err(EPERM) }
+    f.inode.set_mode(mode)?; Ok(0)
+}
 pub fn sys_fchownat(dirfd: i32, path: u64, uid: u32, gid: u32, flags: u32) -> R {
     let p = path_arg(path)?;
     let i = inode_at(dirfd, &p, flags)?;
+    if current().proc.euid() != 0 { return Err(EPERM) }
     i.set_owner(uid, gid)?; Ok(0)
 }
-pub fn sys_fchown(fd: i32, uid: u32, gid: u32) -> R { file(fd)?.inode.set_owner(uid, gid)?; Ok(0) }
+pub fn sys_fchown(fd: i32, uid: u32, gid: u32) -> R {
+    let f = file(fd)?;
+    if current().proc.euid() != 0 { return Err(EPERM) }
+    f.inode.set_owner(uid, gid)?; Ok(0)
+}
 pub fn sys_umask(m: u32) -> R {
     let fsc = current().fs.lock().clone();
     let mut g = fsc.lock();

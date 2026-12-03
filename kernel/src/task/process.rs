@@ -22,10 +22,14 @@ pub struct ProcInner {
     pub exit_signal: u32,
     pub group_exiting: Option<i32>,
     pub creds: Creds,
+    pub groups: Vec<u32>,
     pub stop_report: Option<i32>,   // pending WUNTRACED/WCONTINUED status
     pub rlimits: [(u64, u64); 16],
     pub cutime: u64,
     pub ctty: bool,
+    pub dumpable: u8,
+    pub pdeathsig: u32,
+    pub subreaper: bool,
 }
 
 pub struct Process {
@@ -40,6 +44,7 @@ pub struct Process {
     ppid: core::sync::atomic::AtomicI32,
     /// Effective uid, kept beside `inner.creds.euid` for lock-free root check in open.
     euid: AtomicU32,
+    fsize_limit: AtomicU64,
     pub nice: core::sync::atomic::AtomicI32,
 }
 
@@ -54,7 +59,7 @@ fn default_rlimits() -> [(u64, u64); 16] {
     r[3] = (8 << 20, RLIM_INF);  // STACK
     r[4] = (0, RLIM_INF);        // CORE
     r[6] = (63432, 63432);       // NPROC
-    r[7] = (1024, 1048576);      // NOFILE
+    r[7] = (1024, 4096);         // NOFILE
     r[8] = (8 << 20, 8 << 20);   // MEMLOCK
     r[11] = (63432, 63432);      // SIGPENDING
     r[12] = (819200, 819200);    // MSGQUEUE
@@ -69,10 +74,12 @@ impl Process {
         let p = Arc::new(Process {
             pid, ppid: core::sync::atomic::AtomicI32::new(ppid),
             euid: AtomicU32::new(0),
+            fsize_limit: AtomicU64::new(RLIM_INF),
             nice: core::sync::atomic::AtomicI32::new(0),
             inner: SpinLock::new(ProcInner {
                 parent, children: Vec::new(), threads: Vec::new(), pgid, sid, exit_status: None, exit_signal: 17,
-                group_exiting: None, creds: Creds::default(), stop_report: None, rlimits: default_rlimits(), cutime: 0, ctty: false,
+                group_exiting: None, creds: Creds::default(), groups: Vec::new(), stop_report: None,
+                rlimits: default_rlimits(), cutime: 0, ctty: false, dumpable: 1, pdeathsig: 0, subreaper: false,
             }),
             child_wq: WaitQueue::new(),
             sigactions: SpinLock::new([SigAction::default(); 64]),
@@ -88,6 +95,8 @@ impl Process {
     #[inline] pub fn ppid(&self) -> i32 { self.ppid.load(Ordering::Relaxed) }
     #[inline] pub fn euid(&self) -> u32 { self.euid.load(Ordering::Relaxed) }
     #[inline] pub fn set_euid(&self, v: u32) { self.euid.store(v, Ordering::Relaxed) }
+    #[inline] pub fn fsize_limit(&self) -> u64 { self.fsize_limit.load(Ordering::Relaxed) }
+    #[inline] pub fn set_fsize_limit(&self, v: u64) { self.fsize_limit.store(v, Ordering::Relaxed) }
     pub fn creds(&self) -> Creds { self.inner.lock().creds }
 }
 impl Drop for Process {
@@ -136,13 +145,14 @@ pub fn clone(f: &TrapFrame, a: CloneArgs) -> KResult<i32> {
     let proc = if fl & CLONE_THREAD != 0 { cur.proc.clone() } else {
         let pi = cur.proc.inner.lock();
         let parent = if fl & CLONE_PARENT != 0 { pi.parent.clone() } else { Arc::downgrade(&cur.proc) };
-        let (pgid, sid, creds, rl, ctty) = (pi.pgid, pi.sid, pi.creds, pi.rlimits, pi.ctty);
+        let (pgid, sid, creds, groups, rl, ctty, dumpable) = (pi.pgid, pi.sid, pi.creds, pi.groups.clone(), pi.rlimits, pi.ctty, pi.dumpable);
         drop(pi);
         let p = Process::new(tid, parent.clone(), pgid, sid);
         {
             let mut ni = p.inner.lock();
-            ni.creds = creds; ni.rlimits = rl; ni.exit_signal = a.exit_signal; ni.ctty = ctty;
+            ni.creds = creds; ni.groups = groups; ni.rlimits = rl; ni.exit_signal = a.exit_signal; ni.ctty = ctty; ni.dumpable = dumpable;
             p.set_euid(creds.euid);
+            p.set_fsize_limit(rl[1].0);
             p.nice.store(cur.proc.nice.load(Ordering::Relaxed), Ordering::Relaxed);
         }
         *p.sigactions.lock() = *cur.proc.sigactions.lock();
@@ -227,22 +237,39 @@ pub static KERNEL_MM: crate::sync::Once<Arc<Mm>> = crate::sync::Once::new();
 fn exit_process(proc: &Arc<Process>, status: i32) {
     crate::fs::locks::release_all_posix(proc.pid);
     let status = proc.inner.lock().group_exiting.unwrap_or(status);
-    // reparent children to init
-    let init = find_proc(1);
+    // Find nearest living subreaper ancestor, falling back to init (pid 1)
+    let mut reaper = None;
+    {
+        let mut anc = proc.inner.lock().parent.upgrade();
+        while let Some(a) = anc {
+            let (is_sr, dead, next_p) = {
+                let ai = a.inner.lock();
+                (ai.subreaper, ai.exit_status.is_some(), ai.parent.upgrade())
+            };
+            if is_sr && !dead { reaper = Some(a); break }
+            if a.pid == 1 { break }
+            anc = next_p;
+        }
+    }
+    let reaper = reaper.or_else(|| find_proc(1));
     let children = core::mem::take(&mut proc.inner.lock().children);
-    let mut zombie_to_init = false;
-    if let Some(init) = &init {
-        if !Arc::ptr_eq(init, proc) {
-            let mut ii = init.inner.lock();
+    let mut zombie_to_reaper = false;
+    if let Some(reaper) = &reaper {
+        if !Arc::ptr_eq(reaper, proc) {
             for c in children {
-                c.inner.lock().parent = Arc::downgrade(init);
-                c.ppid.store(init.pid, Ordering::Relaxed);
-                if c.inner.lock().exit_status.is_some() { zombie_to_init = true; }
-                ii.children.push(c);
+                let pds = {
+                    let mut ci = c.inner.lock();
+                    ci.parent = Arc::downgrade(reaper);
+                    if ci.exit_status.is_some() { zombie_to_reaper = true; }
+                    ci.pdeathsig
+                };
+                c.ppid.store(reaper.pid, Ordering::Relaxed);
+                reaper.inner.lock().children.push(c.clone());
+                if pds != 0 { signal::send_proc(&c, pds, None); }
             }
         }
     }
-    if zombie_to_init { if let Some(i) = &init { i.child_wq.wake_all(); } }
+    if zombie_to_reaper { if let Some(r) = &reaper { r.child_wq.wake_all(); } }
     let (parent, sig) = {
         let mut pi = proc.inner.lock();
         pi.exit_status = Some(status);

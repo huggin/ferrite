@@ -75,7 +75,11 @@ pub fn sys_rt_sigaction(sig: u32, act: u64, old: u64, size: u64) -> R {
         // setting SIG_IGN discards pending instances
         if a.handler == SIG_IGN || (a.handler == SIG_DFL && matches!(sig, SIGCHLD | SIGURG | SIGWINCH)) {
             cur.proc.shared_pending.fetch_and(!bit(sig), Ordering::AcqRel);
-            for t in cur.proc.inner.lock().threads.iter() { t.sig.lock().pending &= !bit(sig); }
+            for t in cur.proc.inner.lock().threads.iter() {
+                let mut ts = t.sig.lock();
+                ts.pending &= !bit(sig);
+                ts.rt_queue.retain(|(x, _)| *x != sig);
+            }
         }
     }
     if old != 0 { uaccess::write(old, &prev)?; }
@@ -139,8 +143,22 @@ pub fn sys_rt_sigtimedwait(set: u64, info: u64, timeout: u64, size: u64) -> R {
         let ready = (g.pending | shared) & s;
         if ready == 0 { return None }
         let sig = ready.trailing_zeros() + 1;
-        if g.pending & bit(sig) != 0 { g.pending &= !bit(sig); } else { cur.proc.shared_pending.fetch_and(!bit(sig), Ordering::AcqRel); }
-        Some((sig, g.info[(sig - 1) as usize]))
+        let si = if sig >= 32 {
+            if let Some(idx) = g.rt_queue.iter().position(|(x, _)| *x == sig) {
+                let (_, info) = g.rt_queue.remove(idx);
+                if !g.rt_queue.iter().any(|(x, _)| *x == sig) {
+                    if g.pending & bit(sig) != 0 { g.pending &= !bit(sig); } else { cur.proc.shared_pending.fetch_and(!bit(sig), Ordering::AcqRel); }
+                }
+                info
+            } else {
+                if g.pending & bit(sig) != 0 { g.pending &= !bit(sig); } else { cur.proc.shared_pending.fetch_and(!bit(sig), Ordering::AcqRel); }
+                g.info[(sig - 1) as usize]
+            }
+        } else {
+            if g.pending & bit(sig) != 0 { g.pending &= !bit(sig); } else { cur.proc.shared_pending.fetch_and(!bit(sig), Ordering::AcqRel); }
+            g.info[(sig - 1) as usize]
+        };
+        Some((sig, si))
     };
     // wake on any signal: signal_pending() wakes us only for unblocked signals, so
     // temporarily unblock the waited set (Linux does the same)
@@ -194,7 +212,9 @@ pub fn sys_tgkill(tgid: i32, tid: i32, sig: u32) -> R {
     if sig > 64 || tid <= 0 { return Err(EINVAL) }
     let t = task::find_task(tid).ok_or(ESRCH)?;
     if tgid != -1 && t.pid() != tgid { return Err(ESRCH) }
-    send_task(&t, sig, None);
+    let cur = current();
+    let si = SigInfo { signo: sig as i32, code: -6 /* SI_TKILL */, pid: cur.pid(), uid: cur.proc.creds().uid, ..Default::default() };
+    send_task(&t, sig, Some(si));
     Ok(0)
 }
 pub fn sys_pidfd_send_signal(_fd: i32, _sig: u32) -> R { Err(ENOSYS) }
@@ -215,13 +235,31 @@ pub fn sys_arch_prctl(code: u32, addr: u64) -> R {
 pub fn sys_prctl(op: u32, a2: u64, _a3: u64) -> R {
     let cur = current();
     match op {
+        1 => { // PR_SET_PDEATHSIG
+            if a2 > 64 { return Err(EINVAL) }
+            cur.proc.inner.lock().pdeathsig = a2 as u32;
+            Ok(0)
+        }
+        2 => { // PR_GET_PDEATHSIG
+            let s = cur.proc.inner.lock().pdeathsig as i32;
+            uaccess::write(a2, &s)?;
+            Ok(0)
+        }
+        3 => Ok(cur.proc.inner.lock().dumpable as i64), // PR_GET_DUMPABLE
+        4 => { // PR_SET_DUMPABLE
+            if a2 > 2 { return Err(EINVAL) }
+            cur.proc.inner.lock().dumpable = a2 as u8;
+            Ok(0)
+        }
         15 => { // PR_SET_NAME
             let n = uaccess::read_cstr(a2, 64).unwrap_or_default();
             let mut c = [0u8; 16]; let l = n.len().min(15); c[..l].copy_from_slice(&n[..l]);
             *cur.comm.lock() = c; Ok(0)
         }
         16 => { let c = *cur.comm.lock(); uaccess::copy_to_user(a2, &c)?; Ok(0) }
-        1 | 2 | 3 | 4 | 8 | 36 | 37 | 38 | 39 | 22 | 21 | 24 | 23 | 47 | 59 => Ok(0),
+        36 => { cur.proc.inner.lock().subreaper = a2 != 0; Ok(0) } // PR_SET_CHILD_SUBREAPER
+        37 => { let v = cur.proc.inner.lock().subreaper as i32; uaccess::write(a2, &v)?; Ok(0) } // PR_GET_CHILD_SUBREAPER
+        8 | 38 | 39 | 22 | 21 | 24 | 23 | 47 | 59 => Ok(0),
         _ => Err(EINVAL),
     }
 }
@@ -292,6 +330,28 @@ pub fn sys_capget(hdr: u64, data: u64) -> R {
     Ok(0)
 }
 
+pub fn sys_getgroups(size: i32, list: u64) -> R {
+    if size < 0 { return Err(EINVAL) }
+    let gs = current().proc.inner.lock().groups.clone();
+    if size == 0 { return Ok(gs.len() as i64) }
+    if (size as usize) < gs.len() { return Err(EINVAL) }
+    for (i, &g) in gs.iter().enumerate() {
+        uaccess::write(list + (i * 4) as u64, &g)?;
+    }
+    Ok(gs.len() as i64)
+}
+pub fn sys_setgroups(size: i32, list: u64) -> R {
+    if current().proc.euid() != 0 { return Err(EPERM) }
+    if size < 0 || size > 65536 { return Err(EINVAL) }
+    let mut gs = alloc::vec::Vec::with_capacity(size as usize);
+    for i in 0..size as usize {
+        let g: u32 = uaccess::read(list + (i * 4) as u64)?;
+        gs.push(g);
+    }
+    current().proc.inner.lock().groups = gs;
+    Ok(0)
+}
+
 pub fn sys_prlimit(pid: i32, res: u32, new: u64, old: u64) -> R {
     if res >= 16 { return Err(EINVAL) }
     let p = if pid == 0 { current().proc.clone() } else { process::find_proc(pid).ok_or(ESRCH)? };
@@ -299,7 +359,9 @@ pub fn sys_prlimit(pid: i32, res: u32, new: u64, old: u64) -> R {
     if new != 0 {
         let n: [u64; 2] = uaccess::read(new)?;
         if n[0] > n[1] { return Err(EINVAL) }
+        if n[1] > prev.1 && current().proc.euid() != 0 { return Err(EPERM) }
         p.inner.lock().rlimits[res as usize] = (n[0], n[1]);
+        if res == 1 { p.set_fsize_limit(n[0]); }
         if res == 7 { current().fdt().lock().limit = n[0].min(1 << 20) as usize; }
     }
     if old != 0 { uaccess::write(old, &[prev.0, prev.1])?; }
@@ -309,8 +371,10 @@ pub fn sys_prlimit(pid: i32, res: u32, new: u64, old: u64) -> R {
 pub fn sys_getrusage(who: i32, buf: u64) -> R {
     if who != 0 && who != -1 && who != 1 { return Err(EINVAL) }
     let mut b = [0u64; 18];
-    let t = crate::time::now();
+    let t = current().cpu_time_ns().max(1_000);
     b[0] = t / 1_000_000_000; b[1] = (t / 1000) % 1_000_000;
+    let (_, rss) = current().mm_ref().mem_stats();
+    b[4] = (rss.max(1) * 4) as u64; // ru_maxrss in KiB
     uaccess::write(buf, &b)?;
     Ok(0)
 }
@@ -339,10 +403,18 @@ pub fn sys_sched_misc(nr: u64, a: [u64; 6]) -> R {
         143 => { uaccess::write(a[1], &0i32)?; Ok(0) } // getparam
         145 => Ok(0),                                // getscheduler: SCHED_OTHER
         146 => Ok(if a[0] == 1 || a[0] == 2 { 99 } else { 0 }),
-        147 => Ok(0),
+        147 => Ok(if a[0] == 1 || a[0] == 2 { 1 } else { 0 }),
         148 => { uaccess::write(a[1], &[0i64, 4_000_000])?; Ok(0) }
         _ => Err(ENOSYS),
     }
+}
+pub fn sys_sched_setaffinity(_pid: i32, len: usize, mask: u64) -> R {
+    if len == 0 { return Err(EINVAL) }
+    let mut b = [0u8; 8];
+    let n = len.min(8);
+    uaccess::copy_from_user(&mut b[..n], mask)?;
+    if b[0] & 1 == 0 { return Err(EINVAL) } // only CPU 0 is online
+    Ok(0)
 }
 pub fn sys_sched_getaffinity(_pid: i32, len: usize, mask: u64) -> R {
     if len < 8 { return Err(EINVAL) }
