@@ -213,7 +213,7 @@ fn poll_locked(n: &mut Net, wake: &mut Vec<Arc<Sock>>) {
 /// Bring up the interface from `ip=ADDR/PREFIX[,GATEWAY]` (Linux-style
 /// `ip=client::gw:netmask` also accepted); default is QEMU user networking.
 pub fn init(cmdline: &str) {
-    crate::nic::probe();
+    crate::nic::probe(cmdline);
     let dev = crate::nic::first();
     let mut virt = Virt(dev);
     let mac = dev.map(|d| d.mac()).unwrap_or([0x02, 0, 0, 0, 0, 1]);

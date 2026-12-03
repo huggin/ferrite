@@ -25,8 +25,9 @@ pub fn register(n: &'static dyn Nic) { NICS.lock().push(n) }
 pub fn first() -> Option<&'static dyn Nic> { NICS.lock().first().copied() }
 
 /// Probe every driver.
-pub fn probe() {
+pub fn probe(cmdline: &str) {
     crate::virtio_net::probe();
+    crate::igc::probe(cmdline);
 }
 
 /// Where a frame's TCP/UDP header and checksum sit, for offload descriptors.
