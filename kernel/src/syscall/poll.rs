@@ -147,6 +147,7 @@ impl Inode for Epoll {
 }
 
 pub fn sys_epoll_create1(flags: u32) -> R {
+    if flags & !O_CLOEXEC != 0 { return Err(EINVAL) }
     let e = Arc::new(Epoll { items: SpinLock::new(BTreeMap::new()), wq: WaitQueue::new(), ino: alloc_ino() });
     let f = File::new(e, O_RDWR, b"anon_inode:[eventpoll]".to_vec())?;
     Ok(current().fdt().lock().alloc(f, flags & O_CLOEXEC != 0)? as i64)
@@ -158,12 +159,29 @@ fn epoll_of(fd: i32) -> KResult<Arc<File>> {
     Ok(f)
 }
 
+/// Check if adding `target` into `root_ino` would form a cycle or exceed Linux's max nesting depth (5).
+fn epoll_would_loop(root_ino: u64, target: &Epoll, depth: u32) -> bool {
+    if target.ino == root_ino || depth >= 5 { return true }
+    let children: Vec<Arc<File>> = target.items.lock().values().filter_map(|it| it.file.upgrade()).collect();
+    for f in children {
+        if let Some(sub) = f.inode.as_any().downcast_ref::<Epoll>() {
+            if epoll_would_loop(root_ino, sub, depth + 1) { return true }
+        }
+    }
+    false
+}
+
 pub fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, ev: u64) -> R {
     let ef = epoll_of(epfd)?;
     let ep = ef.inode.as_any().downcast_ref::<Epoll>().unwrap();
     let target = file(fd)?;
-    if fd == epfd { return Err(EINVAL) }
+    if fd == epfd || Arc::ptr_eq(&ef.inode, &target.inode) { return Err(EINVAL) }
     if target.inode.mode() & S_IFMT == S_IFREG || target.inode.is_dir() { return Err(EPERM) }
+    if op == 1 {
+        if let Some(sub) = target.inode.as_any().downcast_ref::<Epoll>() {
+            if epoll_would_loop(ep.ino, sub, 1) { return Err(ELOOP) }
+        }
+    }
     let mut items = ep.items.lock();
     match op {
         1 | 3 => {
@@ -275,6 +293,7 @@ impl Inode for EventFd {
     fn as_any(&self) -> &dyn Any { self }
 }
 pub fn sys_eventfd2(init: u32, flags: u32) -> R {
+    if flags & !(O_NONBLOCK | O_CLOEXEC | 1) != 0 { return Err(EINVAL) }
     let e = Arc::new(EventFd { count: SpinLock::new(init as u64), sem: flags & 1 != 0, wq: WaitQueue::new(), ino: alloc_ino() });
     let f = File::new(e, O_RDWR | (flags & O_NONBLOCK), b"anon_inode:[eventfd]".to_vec())?;
     Ok(current().fdt().lock().alloc(f, flags & O_CLOEXEC != 0)? as i64)
@@ -322,6 +341,7 @@ impl Inode for TimerFd {
 static TIMERFDS: SpinLock<BTreeMap<u64, Arc<TimerFd>>> = SpinLock::new(BTreeMap::new());
 pub fn sys_timerfd_create(clk: i32, flags: u32) -> R {
     if clk != 0 && clk != 1 && clk != 7 { return Err(EINVAL) }
+    if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 { return Err(EINVAL) }
     let t = Arc::new(TimerFd { st: SpinLock::new(TfState { expirations: 0, deadline: 0, interval: 0, key: None }), wq: Arc::new(WaitQueue::new()), ino: alloc_ino(), epoch: AtomicU64::new(0) });
     TIMERFDS.lock().insert(t.ino, t.clone());
     let f = File::new(t, O_RDWR | (flags & O_NONBLOCK), b"anon_inode:[timerfd]".to_vec())?;
@@ -333,11 +353,15 @@ fn timerfd_of(fd: i32) -> KResult<Arc<TimerFd>> {
     TIMERFDS.lock().get(&ino).cloned().ok_or(EINVAL)
 }
 pub fn sys_timerfd_settime(fd: i32, flags: u32, new: u64, old: u64) -> R {
+    if flags & !3 != 0 { return Err(EINVAL) }
     let t = timerfd_of(fd)?;
     let v: [i64; 4] = uaccess::read(new)?;
+    if v[0] < 0 || v[1] < 0 || v[1] >= 1_000_000_000 || v[2] < 0 || v[3] < 0 || v[3] >= 1_000_000_000 {
+        return Err(EINVAL);
+    }
     if old != 0 { sys_timerfd_gettime(fd, old)?; }
-    let interval = v[0] as u64 * 1_000_000_000 + v[1] as u64;
-    let value = v[2] as u64 * 1_000_000_000 + v[3] as u64;
+    let interval = (v[0] as u64).saturating_mul(1_000_000_000).saturating_add(v[1] as u64);
+    let value = (v[2] as u64).saturating_mul(1_000_000_000).saturating_add(v[3] as u64);
     t.epoch.fetch_add(1, Ordering::Relaxed);
     {
         let mut s = t.st.lock();
