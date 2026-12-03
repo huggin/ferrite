@@ -163,7 +163,36 @@ pub fn alloc_zeroed() -> Option<usize> {
 }
 #[inline]
 pub fn zero_pages(pfn: usize, n: usize) {
-    unsafe { core::arch::asm!("rep stosq", inout("rdi") p2v((pfn as u64) << 12) => _, inout("rcx") n * PAGE_SIZE / 8 => _, in("rax") 0u64, options(nostack)) };
+    // ERMS rep stosb: 64-byte full-cache-line zero-fill microcode on Raptor Lake
+    unsafe { core::arch::asm!("rep stosb", inout("rdi") p2v((pfn as u64) << 12) => _, inout("rcx") n * PAGE_SIZE => _, in("al") 0u8, options(nostack)) };
+}
+/// Zero a 2 MiB huge page with non-temporal streaming stores (`movnti`) so
+/// clearing 2 MiB bypasses RFO (Read-For-Ownership) and avoids thrashing L1/L2/L3.
+#[inline]
+pub fn zero_huge_nt(pfn: usize) {
+    let start = p2v((pfn as u64) << 12);
+    let end = start + (512 * PAGE_SIZE) as u64;
+    unsafe {
+        core::arch::asm!(
+            "2:",
+            "movnti [{p}], {z}",
+            "movnti [{p} + 8], {z}",
+            "movnti [{p} + 16], {z}",
+            "movnti [{p} + 24], {z}",
+            "movnti [{p} + 32], {z}",
+            "movnti [{p} + 40], {z}",
+            "movnti [{p} + 48], {z}",
+            "movnti [{p} + 56], {z}",
+            "add {p}, 64",
+            "cmp {p}, {e}",
+            "jb 2b",
+            "sfence",
+            p = inout(reg) start => _,
+            e = in(reg) end,
+            z = in(reg) 0u64,
+            options(nostack)
+        );
+    }
 }
 /// A zeroed, naturally aligned 2 MiB block whose 512 pages are refcounted
 /// individually (each starts at 1), so a huge mapping can later be split or
@@ -171,13 +200,33 @@ pub fn zero_pages(pfn: usize, n: usize) {
 pub fn alloc_huge() -> Option<usize> {
     let pfn = BUDDY.lock().alloc(9)?;
     for i in 0..512 { meta(pfn + i).refcount.store(1, Ordering::Relaxed); }
-    zero_pages(pfn, 512);
+    zero_huge_nt(pfn);
     Some(pfn)
+}
+/// Drop one reference to a 2 MiB block of 512 contiguous pages. When this
+/// caller is the sole owner (all refcounts == 1), returns the order-9 block
+/// straight to the buddy allocator in O(1), bypassing PCP and avoiding
+/// order-9 fragmentation.
+pub fn put_huge(pfn: usize) {
+    debug_assert!(pfn + 512 <= npages(), "frame::put_huge oob pfn={:#x}", pfn);
+    let mut all_one = true;
+    for k in 0..512 {
+        if meta(pfn + k).refcount.load(Ordering::Acquire) != 1 {
+            all_one = false;
+            break;
+        }
+    }
+    if all_one {
+        for k in 0..512 { meta(pfn + k).refcount.store(0, Ordering::Relaxed); }
+        BUDDY.lock().free(pfn, 9);
+        return;
+    }
+    for k in 0..512 { put(pfn + k); }
 }
 #[inline]
 pub fn zero_page(pfn: usize) {
-    // rep stosq: fast-string microcode on Raptor Lake
-    unsafe { core::arch::asm!("rep stosq", inout("rdi") p2v((pfn as u64) << 12) => _, inout("rcx") PAGE_SIZE / 8 => _, in("rax") 0u64, options(nostack)) };
+    // ERMS rep stosb: fast-string microcode on Raptor Lake
+    unsafe { core::arch::asm!("rep stosb", inout("rdi") p2v((pfn as u64) << 12) => _, inout("rcx") PAGE_SIZE => _, in("al") 0u8, options(nostack)) };
 }
 pub fn free_pages(pfn: usize, order: usize) {
     if order == 0 {

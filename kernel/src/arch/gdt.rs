@@ -49,6 +49,14 @@ pub fn percpu() -> &'static mut PerCpu {
     unsafe { &mut *(p as *mut PerCpu) }
 }
 
+/// Direct single-instruction load of `PerCpu::current` at `gs:[24]` (no `self_ptr` chase).
+#[inline(always)]
+pub fn current_ptr() -> u64 {
+    let p: u64;
+    unsafe { asm!("mov {}, gs:[24]", out(reg) p, options(nostack, preserves_flags, readonly)) };
+    p
+}
+
 pub fn init_bsp() {
     unsafe {
         let pc = &mut *core::ptr::addr_of_mut!(BSP);

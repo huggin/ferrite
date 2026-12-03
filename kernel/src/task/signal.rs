@@ -99,6 +99,18 @@ pub fn send_proc(p: &Arc<Process>, sig: u32, info: Option<SigInfo>) {
         p.shared_pending.fetch_and(!(bit(SIGSTOP) | bit(SIGTSTP) | bit(SIGTTIN) | bit(SIGTTOU)), Ordering::AcqRel);
     }
     if is_ignored(p, sig) && sig != SIGKILL { return }
+    // Fast path for single-threaded self-signal (avoids Vec heap alloc, Arc clones, and self-wake).
+    let cur = current();
+    if core::ptr::eq(&*cur.proc, &**p) {
+        let single = p.inner.lock().threads.len() <= 1;
+        if single {
+            cur.sig.lock().info[(sig - 1) as usize] = info.unwrap_or_else(|| default_info(sig));
+            p.shared_pending.fetch_or(bit(sig), Ordering::AcqRel);
+            cur.kick_signals();
+            crate::syscall::poll::SIGNAL_WQ.wake_all();
+            return;
+        }
+    }
     let threads: alloc::vec::Vec<Arc<Task>> = p.inner.lock().threads.clone();
     if let Some(t) = threads.first() {
         t.sig.lock().info[(sig - 1) as usize] = info.unwrap_or_else(|| default_info(sig));
@@ -109,7 +121,10 @@ pub fn send_proc(p: &Arc<Process>, sig: u32, info: Option<SigInfo>) {
     // wake a thread that does not block it
     for t in threads.iter() {
         let unblocked = t.sig.lock().mask & bit(sig) == 0 || sig == SIGKILL;
-        if unblocked { super::sched::wake(t); if sig != SIGKILL { break } }
+        if unblocked {
+            if !core::ptr::eq(&**t, cur) { super::sched::wake(t); }
+            if sig != SIGKILL { break }
+        }
     }
 }
 
@@ -139,6 +154,10 @@ fn continue_proc(p: &Arc<Process>) {
 pub fn kill(pid: i32, sig: u32) -> KResult<()> {
     if sig > 64 { return Err(EINVAL) }
     let cur = current();
+    if pid == cur.proc.pid {
+        send_proc(&cur.proc, sig, None);
+        return Ok(());
+    }
     if pid > 0 {
         let p = find_proc(pid).ok_or(ESRCH)?;
         if p.inner.lock().exit_status.is_some() { return Ok(()) }
@@ -282,19 +301,18 @@ fn setup_frame(cur: &Task, f: &mut TrapFrame, sig: u32, act: &SigAction, info: &
     } else {
         sp -= 128; // red zone
     }
-    // FP state
     // FP state: full XSAVE image + MAGIC2 trailer, described in sw_reserved (Linux layout)
     let xs = super::xsave_size();
     sp = (sp - xs as u64 - 4) & !63;
     let fp_addr = sp;
-    cur.save_user_state();
-    let mut img = unsafe { (*cur.fpu.get()).clone() };
+    let mut img = FpuArea([0; XSAVE_MAX]);
+    cur.save_fpu_into(&mut img);
     img.0[464..468].copy_from_slice(&FP_XSTATE_MAGIC1.to_ne_bytes());
     img.0[468..472].copy_from_slice(&((xs + 4) as u32).to_ne_bytes());
     img.0[472..480].copy_from_slice(&super::XCR0.to_ne_bytes());
     img.0[480..484].copy_from_slice(&(xs as u32).to_ne_bytes());
-    uaccess::copy_to_user(fp_addr, &img.0[..xs])?;
-    uaccess::copy_to_user(fp_addr + xs as u64, &FP_XSTATE_MAGIC2.to_ne_bytes())?;
+    img.0[xs..xs + 4].copy_from_slice(&FP_XSTATE_MAGIC2.to_ne_bytes());
+    uaccess::copy_to_user(fp_addr, &img.0[..xs + 4])?;
     // rt_sigframe: pretcode(8) + ucontext(304) + siginfo(128)
     const FRAME: u64 = 8 + 304 + 128;
     sp = ((sp - FRAME) & !15) - 8;
@@ -341,9 +359,8 @@ fn setup_frame(cur: &Task, f: &mut TrapFrame, sig: u32, act: &SigAction, info: &
         if act.flags & SA_NODEFER == 0 { s.mask |= bit(sig); }
         s.mask &= !UNBLOCKABLE;
     }
-    // fresh FPU state for the handler
-    unsafe { *cur.fpu.get() = FpuArea::initial(); }
-    cur.restore_user_state();
+    // fresh FPU state for the handler (no FS/GS touch needed)
+    cur.reset_fpu_live();
     Ok(())
 }
 
@@ -366,12 +383,11 @@ pub fn sigreturn(f: &mut TrapFrame) -> KResult<u64> {
     let fp = get(sc + 184);
     if fp != 0 {
         let xs = super::xsave_size();
-        let mut area = FpuArea::initial();
-        uaccess::copy_from_user(&mut area.0[..512], fp)?;
+        let mut area = core::mem::MaybeUninit::<FpuArea>::uninit();
+        let area = unsafe { &mut *area.as_mut_ptr() };
+        uaccess::copy_from_user(&mut area.0[..xs], fp)?;
         let magic1 = u32::from_ne_bytes(area.0[464..468].try_into().unwrap());
-        if magic1 == FP_XSTATE_MAGIC1 {
-            uaccess::copy_from_user(&mut area.0[512..xs], fp + 512)?;
-        } else {
+        if magic1 != FP_XSTATE_MAGIC1 {
             // legacy-only image: mark x87+SSE present, AVX in init state
             area.0[512..xs].fill(0);
             area.0[512..520].copy_from_slice(&3u64.to_ne_bytes());
@@ -383,8 +399,7 @@ pub fn sigreturn(f: &mut TrapFrame) -> KResult<u64> {
         area.0[512..576].fill(0);
         area.0[512..520].copy_from_slice(&bv.to_ne_bytes());
         area.0[464..512].fill(0);
-        unsafe { *cur.fpu.get() = area; }
-        cur.restore_user_state();
+        cur.restore_fpu_from(area);
     }
     let mask = get(8 + 40 + 256);
     cur.sig.lock().mask = mask & !UNBLOCKABLE;

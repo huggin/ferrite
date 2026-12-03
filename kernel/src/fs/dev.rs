@@ -7,6 +7,31 @@ use super::tmpfs::TmpDir;
 
 pub const fn mkdev(major: u64, minor: u64) -> u64 { (major << 8) | minor }
 
+#[cold]
+#[inline(never)]
+fn read_random(buf: &mut IoBuf) -> KResult<usize> {
+    let mut tmp = [0u8; 256];
+    let mut done = 0;
+    let n = buf.len();
+    while done < n {
+        let c = (n - done).min(256);
+        crate::random::fill(&mut tmp[..c]);
+        buf.put(done, &tmp[..c])?;
+        done += c;
+    }
+    Ok(n)
+}
+
+#[cold]
+#[inline(never)]
+fn read_zero_kbuf(buf: &mut IoBuf) -> KResult<usize> {
+    static Z: [u8; 4096] = [0; 4096];
+    let n = buf.len();
+    let mut done = 0;
+    while done < n { let c = (n - done).min(4096); buf.put(done, &Z[..c])?; done += c; }
+    Ok(n)
+}
+
 pub struct Mem { kind: u8, ino: u64 }
 impl Inode for Mem {
     fn stat(&self) -> Stat {
@@ -22,25 +47,8 @@ impl Inode for Mem {
         }
         match self.kind {
             0 => Ok(0),
-            3 | 4 => {
-                let mut tmp = [0u8; 256];
-                let mut done = 0;
-                let n = buf.len();
-                while done < n {
-                    let c = (n - done).min(256);
-                    crate::random::fill(&mut tmp[..c]);
-                    buf.put(done, &tmp[..c])?;
-                    done += c;
-                }
-                Ok(n)
-            }
-            _ => {
-                static Z: [u8; 4096] = [0; 4096];
-                let n = buf.len();
-                let mut done = 0;
-                while done < n { let c = (n - done).min(4096); buf.put(done, &Z[..c])?; done += c; }
-                Ok(n)
-            }
+            3 | 4 => read_random(buf),
+            _ => read_zero_kbuf(buf),
         }
     }
     fn write_at(&self, _off: u64, src: &IoSrc, _f: Option<&File>) -> KResult<usize> {

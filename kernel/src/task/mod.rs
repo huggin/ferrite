@@ -210,6 +210,33 @@ impl Task {
             cpu::irq_restore(irq);
         }
     }
+    /// Save FPU/SSE/AVX state directly into `dst` (without touching FS/GS bases).
+    /// Must use `xsave64` (not `xsaveopt64`) because `dst` is a fresh stack buffer.
+    #[inline]
+    pub fn save_fpu_into(&self, dst: &mut FpuArea) {
+        unsafe {
+            core::arch::asm!("xsave64 [{}]", in(reg) dst as *mut FpuArea, in("eax") XCR0 as u32, in("edx") 0u32, options(nostack));
+        }
+    }
+    /// Restore FPU/SSE/AVX state directly from `src` (without touching FS/GS bases).
+    #[inline]
+    pub fn restore_fpu_from(&self, src: &FpuArea) {
+        unsafe {
+            core::arch::asm!("xrstor64 [{}]", in(reg) src as *const FpuArea, in("eax") XCR0 as u32, in("edx") 0u32, options(nostack));
+        }
+    }
+    /// Reset live FPU/SSE/AVX state to the initial clean state (for signal handlers).
+    #[inline]
+    pub fn reset_fpu_live(&self) {
+        static INIT_FPU: FpuArea = {
+            let mut a = [0u8; XSAVE_MAX];
+            a[0] = 0x7f; a[1] = 0x03;
+            a[24] = 0x80; a[25] = 0x1f;
+            a[28] = 0xff; a[29] = 0xff;
+            FpuArea(a)
+        };
+        self.restore_fpu_from(&INIT_FPU);
+    }
 
     #[inline]
     pub fn signal_pending(&self) -> bool {
@@ -235,15 +262,31 @@ impl Drop for Task {
     }
 }
 
-#[inline]
-pub fn current() -> &'static Task { unsafe { &*(gdt::percpu().current as *const Task) } }
+#[inline(always)]
+pub fn current() -> &'static Task { unsafe { &*(gdt::current_ptr() as *const Task) } }
 pub fn current_arc() -> Arc<Task> {
-    let p = gdt::percpu().current as *const Task;
+    let p = gdt::current_ptr() as *const Task;
     unsafe { Arc::increment_strong_count(p); Arc::from_raw(p) }
+}
+
+/// Fast inline user-return check: skips function-call overhead in the 99.99%
+/// common case where no net softirq, resched, signal, or syscall restart is pending.
+#[inline(always)]
+pub fn exit_to_user_fast(f: &mut TrapFrame, irqs_enabled: bool, may_restart: bool) {
+    if irqs_enabled { cpu::irq_disable(); }
+    if crate::inet::pending() || sched::need_resched() || current().sig_hint.load(Ordering::Acquire) || may_restart {
+        exit_to_user_slow(f);
+    }
 }
 
 /// Work done on every return to user mode: preemption and signal delivery.
 pub fn exit_to_user(f: &mut TrapFrame) {
+    exit_to_user_slow(f);
+}
+
+#[cold]
+#[inline(never)]
+fn exit_to_user_slow(f: &mut TrapFrame) {
     loop {
         if crate::inet::pending() { cpu::irq_enable(); crate::inet::softirq(); }
         cpu::irq_disable();

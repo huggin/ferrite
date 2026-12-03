@@ -12,7 +12,7 @@ use core::any::Any;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use crate::errno::*;
 use crate::mm::uaccess;
-use crate::sync::SpinLock;
+use crate::sync::{RawSpinLock, SpinLock};
 use crate::task::wait::WaitQueue;
 
 pub const S_IFMT: u32 = 0o170000;
@@ -195,10 +195,11 @@ impl core::ops::Deref for SmallPath {
 /// An open file description.
 pub struct File {
     pub inode: Arc<dyn Inode>,
-    pub pos: SpinLock<u64>,
+    pub pos: RawSpinLock<u64>,
     pub flags: AtomicU32,
     pub path: SmallPath,
     pub kind: u32,
+    pub seekable: bool,
     no_pos: bool,
 }
 
@@ -206,8 +207,9 @@ impl File {
     pub fn new(inode: Arc<dyn Inode>, flags: u32, path: impl Into<SmallPath>) -> KResult<Arc<File>> {
         inode.on_open(flags)?;
         let kind = inode.kind();
-        let no_pos = kind == S_IFCHR || !inode.seekable();
-        Ok(Arc::new(File { inode, pos: SpinLock::new(0), flags: AtomicU32::new(flags & !O_CLOEXEC), path: path.into(), kind, no_pos }))
+        let seekable = inode.seekable();
+        let no_pos = kind == S_IFCHR || !seekable;
+        Ok(Arc::new(File { inode, pos: RawSpinLock::new(0), flags: AtomicU32::new(flags & !O_CLOEXEC), path: path.into(), kind, seekable, no_pos }))
     }
     #[inline] pub fn flags(&self) -> u32 { self.flags.load(Ordering::Relaxed) }
     #[inline] pub fn readable(&self) -> bool { self.flags() & O_ACCMODE != O_WRONLY && self.flags() & O_PATH == 0 }

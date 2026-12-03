@@ -68,7 +68,7 @@ pub fn sys_write(fd: i32, buf: u64, len: usize) -> R {
 pub fn sys_pread(fd: i32, buf: u64, len: usize, off: i64) -> R {
     if off < 0 { return Err(EINVAL) }
     with_file(fd, |f| {
-        if !f.inode.seekable() { return Err(ESPIPE) }
+        if !f.seekable { return Err(ESPIPE) }
         if !f.readable() { return Err(EBADF) }
         if f.kind == S_IFDIR { return Err(EISDIR) }
         Ok(f.inode.read_at(off as u64, &mut IoBuf::U(buf, len), Some(f))? as i64)
@@ -77,7 +77,7 @@ pub fn sys_pread(fd: i32, buf: u64, len: usize, off: i64) -> R {
 pub fn sys_pwrite(fd: i32, buf: u64, len: usize, off: i64) -> R {
     if off < 0 { return Err(EINVAL) }
     with_file(fd, |f| {
-        if !f.inode.seekable() { return Err(ESPIPE) }
+        if !f.seekable { return Err(ESPIPE) }
         if !f.writable() { return Err(EBADF) }
         Ok(f.inode.write_at(off as u64, &IoSrc::U(buf, len), Some(f))? as i64)
     })
@@ -204,7 +204,7 @@ pub fn sys_close_range(first: u32, last: u32, flags: u32) -> R {
 
 pub fn sys_lseek(fd: i32, off: i64, whence: u32) -> R {
     let f = file(fd)?;
-    if !f.inode.seekable() { return Err(ESPIPE) }
+    if !f.seekable { return Err(ESPIPE) }
     let mut pos = f.pos.lock();
     let new = match whence {
         0 => off,

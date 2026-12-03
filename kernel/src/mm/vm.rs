@@ -6,7 +6,7 @@ use crate::arch::cpu;
 use crate::arch::trap::TrapFrame;
 use crate::errno::*;
 use crate::fs::Inode;
-use crate::sync::SpinLock;
+use crate::sync::RawSpinLock;
 use super::paging::{self, table, A, ADDR_MASK, D, NX, P, PS, U, W};
 use super::{frame, page_ptr, PAGE_SIZE, USER_END};
 
@@ -56,7 +56,7 @@ pub struct MmInner {
 pub struct Mm {
     pub pml4: u64,
     pub pcid: u16,
-    pub inner: SpinLock<MmInner>,
+    pub inner: RawSpinLock<MmInner>,
 }
 
 static ZERO_PFN: crate::sync::Once<usize> = crate::sync::Once::new();
@@ -78,7 +78,7 @@ impl Mm {
         Ok(Arc::new(Mm {
             pml4,
             pcid: paging::alloc_pcid(),
-            inner: SpinLock::new(MmInner {
+            inner: RawSpinLock::new(MmInner {
                 vmas: BTreeMap::new(), brk_start: 0, brk: 0, mmap_base: 0x7f00_0000_0000,
                 exe: None, exe_path: Vec::new(), arg: (0, 0), env: (0, 0),
             }),
@@ -123,8 +123,24 @@ impl Mm {
     }
 
     /// Choose an address for a new mapping of `len` bytes (top-down).
+    /// Large mappings (>= 2 MiB) prefer 2 MiB alignment so THP covers the
+    /// entire region without misaligned 4 KiB head/tail faults.
     fn get_unmapped(inner: &MmInner, len: u64, hint: u64) -> KResult<u64> {
         if hint != 0 && hint + len <= USER_END && is_free(&inner.vmas, hint, hint + len) { return Ok(hint) }
+        if len >= HUGE {
+            let mut top = inner.mmap_base;
+            for (_, v) in inner.vmas.range(..inner.mmap_base).rev() {
+                if v.end <= top && top >= len {
+                    let cand = (top - len) & !(HUGE - 1);
+                    if cand >= v.end { return Ok(cand) }
+                }
+                top = top.min(v.start);
+            }
+            if top >= len + 0x10000 {
+                let cand = (top - len) & !(HUGE - 1);
+                if cand >= 0x10000 { return Ok(cand) }
+            }
+        }
         let mut top = inner.mmap_base;
         // walk VMAs downward from mmap_base
         for (_, v) in inner.vmas.range(..inner.mmap_base).rev() {
@@ -449,9 +465,10 @@ fn zap_range(pml4: u64, start: u64, end: u64) {
         if *pd & P == 0 { a = ((a >> 21) + 1) << 21; continue }
         if *pd & PS != 0 {
             if a & (HUGE - 1) == 0 && a + HUGE <= end {
-                put_huge(*pd);
+                let e = *pd;
                 *pd = 0;
                 unsafe { cpu::invlpg(a) };
+                put_huge(e);
                 a += HUGE;
                 continue;
             }
@@ -475,7 +492,7 @@ fn zap_range(pml4: u64, start: u64, end: u64) {
 const HUGE: u64 = 2 << 20;
 fn put_huge(e: u64) {
     let pfn = ((e & paging::HUGE_ADDR_MASK) >> 12) as usize;
-    for k in 0..512 { frame::put(pfn + k); }
+    frame::put_huge(pfn);
 }
 
 pub fn flush_all() { unsafe { cpu::write_cr3(cpu::read_cr3()) } }

@@ -27,7 +27,7 @@ fn vvar() -> &'static VVar {
 #[inline(always)]
 fn rdtsc() -> u64 {
     let (lo, hi): (u32, u32);
-    unsafe { core::arch::asm!("lfence", "rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack)) };
+    unsafe { core::arch::asm!("rdtscp", out("eax") lo, out("edx") hi, out("ecx") _, options(nomem, nostack)) };
     ((hi as u64) << 32) | lo as u64
 }
 
@@ -99,10 +99,10 @@ pub unsafe extern "C" fn __vdso_clock_gettime(clk: i32, ts: *mut Timespec) -> i3
     if clk != 1 {
         return unsafe { clock_gettime_slow(clk, ts) };
     }
+    let tsc = rdtsc();
     let v = vvar();
     let sec = unsafe { core::ptr::read_volatile(&v.base_sec) };
     let base_ns = sec.wrapping_mul(1_000_000_000);
-    let tsc = rdtsc();
     let ns = ((tsc.wrapping_sub(v.tsc0) as u128 * v.mult as u128) >> 32) as u64;
     let rem = ns.wrapping_sub(base_ns);
     if rem < 1_000_000_000 {
