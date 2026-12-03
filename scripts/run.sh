@@ -19,7 +19,7 @@ fi
 # VFIO pins all guest memory, so QEMU runs as root with no memlock limit.
 WRAP=""
 if [ -n "${NIC:-}" ]; then
-  NETARGS="$NETARGS -device vfio-pci,host=0000:04:00.0"
+  NETARGS="$NETARGS -device vfio-pci,host=0000:04:00.0,rombar=0"
   WRAP="sudo prlimit --memlock=unlimited:unlimited"
 fi
 exec $WRAP timeout -s KILL $TIMEOUT qemu-system-x86_64 -machine q35 -enable-kvm -cpu host,+invtsc -smp 1 -m ${MEM:-1G} \
