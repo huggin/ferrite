@@ -21,6 +21,7 @@ unsafe impl GlobalAlloc for KAlloc {
         let size = l.size().max(l.align());
         if size > 2048 {
             let order = (size.div_ceil(PAGE_SIZE)).next_power_of_two().trailing_zeros() as usize;
+            if order >= 10 { return super::vmalloc::vmalloc(size).unwrap_or(core::ptr::null_mut()) }
             return match frame::alloc_pages(order) { Some(pfn) => p2v((pfn as u64) << 12) as *mut u8, None => core::ptr::null_mut() };
         }
         let c = class_of(size);
@@ -43,6 +44,7 @@ unsafe impl GlobalAlloc for KAlloc {
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         let size = l.size().max(l.align());
         if size > 2048 {
+            if super::vmalloc::is_vmalloc(p as u64) { return super::vmalloc::vfree(p) }
             let order = (size.div_ceil(PAGE_SIZE)).next_power_of_two().trailing_zeros() as usize;
             frame::free_pages((v2p(p as u64) >> 12) as usize, order);
             return;

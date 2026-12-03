@@ -57,6 +57,8 @@ pub fn irq_save() -> bool {
     f & (1 << 9) != 0
 }
 #[inline(always)]
+#[inline(always)]
+pub fn irq_enabled() -> bool { let f: u64; unsafe { asm!("pushfq; pop {}", out(reg) f, options(nomem, preserves_flags)) }; f & (1 << 9) != 0 }
 pub fn irq_restore(was: bool) { if was { unsafe { asm!("sti", options(nomem, nostack)) } } }
 #[inline(always)]
 pub fn irq_enable() { unsafe { asm!("sti", options(nomem, nostack)) } }

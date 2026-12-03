@@ -3,6 +3,7 @@ pub mod heap;
 pub mod paging;
 pub mod vm;
 pub mod uaccess;
+pub mod vmalloc;
 
 pub const PAGE_SIZE: usize = 4096;
 pub const PHYS_OFFSET: u64 = 0xffff_8000_0000_0000;

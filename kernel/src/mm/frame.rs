@@ -52,6 +52,7 @@ impl Buddy {
         self.m(pfn).free = 0;
     }
     fn alloc(&mut self, order: usize) -> Option<usize> {
+        if order >= MAX_ORDER { return None }
         let mut o = order;
         while o < MAX_ORDER && self.heads[o] == NONE { o += 1 }
         if o == MAX_ORDER { return None }

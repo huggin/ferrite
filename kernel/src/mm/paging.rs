@@ -160,7 +160,7 @@ pub fn ioremap(pa: u64, len: u64, wc: bool) -> u64 {
     }
     va + off
 }
-fn walk_kernel(va: u64) -> &'static mut u64 {
+pub fn walk_kernel(va: u64) -> &'static mut u64 {
     let mut t = table(kernel_pml4());
     for level in (1..4).rev() {
         let idx = ((va >> (12 + 9 * level)) & 511) as usize;

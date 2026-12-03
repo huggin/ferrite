@@ -1,5 +1,6 @@
 #![no_std]
 #![no_main]
+#![feature(c_variadic)]
 #![allow(dead_code)]
 
 extern crate alloc;
@@ -13,6 +14,8 @@ mod fs;
 mod irq;
 mod mm;
 mod net;
+#[cfg(feature = "nvidia")]
+mod nvidia;
 mod power;
 mod random;
 mod sync;
@@ -93,6 +96,8 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     idle.set_state(task::State::Running);
     task::sched::init_idle(idle);
 
+    #[cfg(feature = "nvidia")]
+    if bi.cmdline.split(' ').any(|a| a == "nvidia") { nvidia::init(); }
     let init_path: &[u8] = bi.cmdline.split(' ').find_map(|a| a.strip_prefix("init=")).map(|s| s.as_bytes()).unwrap_or(b"/init");
     start_init(init_path);
     task::sched::idle_loop();
