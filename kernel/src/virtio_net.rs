@@ -104,43 +104,26 @@ pub fn probe() {
     crate::println!("virtio-net: {} mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} msi {} csum {} tso {} gtso {}",
         pci.name(), mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], vec, csum, tso, gtso);
     DEV.set(Arc::new(NetDev { mac, csum, tso, inner: SpinLock::new(Inner { rx, tx, rxb, txb }), pending: AtomicBool::new(false), _t: t }));
+    crate::nic::register(&**DEV.get());
 }
-
-/// Ones'-complement sum of big-endian 16-bit words.
-fn sum16(b: &[u8], mut acc: u32) -> u32 {
-    let mut i = 0;
-    while i + 1 < b.len() { acc += u16::from_be_bytes([b[i], b[i + 1]]) as u32; i += 2; }
-    if i < b.len() { acc += (b[i] as u32) << 8; }
-    acc
-}
-fn fold(mut s: u32) -> u16 { while s >> 16 != 0 { s = (s & 0xffff) + (s >> 16); } s as u16 }
 
 /// Fill the virtio-net header for a frame whose TCP/UDP checksum the host
-/// completes (and, with `gso`, whose TCP payload the host segments).
+/// completes (and, with `gso`, whose TCP payload the host segments). The
+/// checksum field holds the pseudo-header sum, length included.
 fn offload_header(hdr: &mut [u8], frame: &mut [u8], gso: Option<u16>) {
     hdr.fill(0);
-    if frame.len() < 34 || frame[12] != 0x08 || frame[13] != 0x00 { return }
-    let ihl = ((frame[14] & 0xf) as usize) * 4;
-    let proto = frame[23];
-    let l4 = 14 + ihl;
-    let tot = u16::from_be_bytes([frame[16], frame[17]]) as usize;
-    let l4len = tot.saturating_sub(ihl);
-    let off = match proto { 6 => 16, 17 => 6, _ => return };
-    if frame.len() < l4 + off + 2 { return }
-    // pseudo-header sum (source, destination, protocol, L4 length), not complemented
-    let mut s = sum16(&frame[26..34], 0);
-    s += proto as u32 + l4len as u32;
-    let p = fold(s);
-    if proto == 17 && p == 0 { return }
-    frame[l4 + off..l4 + off + 2].copy_from_slice(&p.to_be_bytes());
+    let Some(x) = crate::nic::l4(frame) else { return };
+    let p = crate::nic::pseudo(frame, x.proto, x.l4_len);
+    if x.proto == 17 && p == 0 { return }
+    let at = x.l4 + x.csum_off;
+    frame[at..at + 2].copy_from_slice(&p.to_be_bytes());
     hdr[0] = HDR_F_NEEDS_CSUM;
-    hdr[6..8].copy_from_slice(&(l4 as u16).to_le_bytes());   // csum_start
-    hdr[8..10].copy_from_slice(&(off as u16).to_le_bytes()); // csum_offset
-    if let (Some(mss), 6) = (gso, proto) {
-        let thl = ((frame[l4 + 12] >> 4) as usize) * 4;
+    hdr[6..8].copy_from_slice(&(x.l4 as u16).to_le_bytes());       // csum_start
+    hdr[8..10].copy_from_slice(&(x.csum_off as u16).to_le_bytes()); // csum_offset
+    if let (Some(mss), 6) = (gso, x.proto) {
         hdr[1] = GSO_TCPV4;
-        hdr[2..4].copy_from_slice(&((l4 + thl) as u16).to_le_bytes()); // hdr_len
-        hdr[4..6].copy_from_slice(&mss.to_le_bytes());                 // gso_size
+        hdr[2..4].copy_from_slice(&(x.hdr_len as u16).to_le_bytes()); // hdr_len
+        hdr[4..6].copy_from_slice(&mss.to_le_bytes());                // gso_size
     }
 }
 
@@ -185,7 +168,15 @@ impl NetDev {
         Some(r)
     }
 
-    pub fn can_send(&self) -> bool { let g = self.inner.lock(); g.tx.num_free > 0 || g.tx.has_used() }
-    pub fn has_rx(&self) -> bool { self.inner.lock().rx.has_used() }
-    pub fn max_frame(&self) -> usize { if self.tso { TSO_FRAME } else { 1514 } }
+}
+
+impl crate::nic::Nic for NetDev {
+    fn name(&self) -> &'static str { "virtio-net" }
+    fn mac(&self) -> [u8; 6] { self.mac }
+    fn csum(&self) -> bool { self.csum }
+    fn tso_frame(&self) -> Option<usize> { if self.tso { Some(TSO_FRAME) } else { None } }
+    fn recv(&self, f: &mut dyn FnMut(&[u8])) -> bool { NetDev::recv(self, f).is_some() }
+    fn send(&self, len: usize, gso: Option<u16>, f: &mut dyn FnMut(&mut [u8])) -> bool { NetDev::send(self, len, gso, f).is_some() }
+    fn can_send(&self) -> bool { let g = self.inner.lock(); g.tx.num_free > 0 || g.tx.has_used() }
+    fn has_rx(&self) -> bool { self.inner.lock().rx.has_used() }
 }

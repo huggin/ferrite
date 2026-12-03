@@ -18,7 +18,7 @@ use crate::mm::uaccess;
 use crate::net::{In, Iov, Out};
 use crate::sync::SpinLock;
 use crate::task::wait::{wait_until, WaitQueue};
-use crate::virtio_net::{self, NetDev};
+use crate::nic::Nic;
 
 pub const AF_INET: u16 = 2;
 pub const AF_INET6: u16 = 10;
@@ -47,15 +47,15 @@ const LISTEN_BUF: usize = 64 * 1024;
 /// those with `PacketMeta::local`; they are built straight into a loop
 /// buffer and come back on the next receive, with no checksum or
 /// segmentation work (the whole 64 KiB TSO segment is delivered as one).
-struct Virt(Option<&'static NetDev>);
+struct Virt(Option<&'static dyn Nic>);
 struct Loop { q: VecDeque<Vec<u8>>, free: Vec<Vec<u8>> }
 static LOOP: SpinLock<Loop> = SpinLock::new(Loop { q: VecDeque::new(), free: Vec::new() });
 const LOOP_FREE_MAX: usize = 64;
 /// Largest frame on the loop path: a 64 KiB TCP segment plus headers.
 const LOOP_FRAME: usize = 65536 + 14;
 
-enum Rx { Nic(&'static NetDev), Loop(Vec<u8>) }
-struct Tx { nic: Option<&'static NetDev>, gso: Option<u16>, local: bool }
+enum Rx { Nic(&'static dyn Nic), Loop(Vec<u8>) }
+struct Tx { nic: Option<&'static dyn Nic>, gso: Option<u16>, local: bool }
 impl RxToken for Rx {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
         match self {
@@ -68,7 +68,7 @@ impl RxToken for Rx {
             Rx::Nic(d) => {
                 let mut f = Some(f);
                 let mut out = None;
-                d.recv(|b| out = Some((f.take().unwrap())(b)));
+                d.recv(&mut |b| out = Some((f.take().unwrap())(b)));
                 out.expect("rx token without a frame")
             }
         }
@@ -85,11 +85,13 @@ impl TxToken for Tx {
         }
         let d = self.nic.unwrap();
         let mut f = Some(f);
-        match d.send(len, self.gso, |b| (f.take().unwrap())(b)) {
-            Some(r) => r,
+        let mut out = None;
+        if !d.send(len, self.gso, &mut |b| out = Some((f.take().unwrap())(b))) {
             // ring full after all: build into scratch and drop the frame
-            None => { let mut s = vec![0u8; len]; (f.take().unwrap())(&mut s) }
+            let mut s = vec![0u8; len];
+            return (f.take().unwrap())(&mut s);
         }
+        out.unwrap()
     }
     fn set_meta(&mut self, meta: smoltcp::phy::PacketMeta) {
         self.gso = meta.segmentation_offload_size.map(|n| n.get());
@@ -117,13 +119,13 @@ impl Device for Virt {
         match self.0 {
             Some(d) => {
                 c.max_transmission_unit = 1514;
-                if d.csum {
+                if d.csum() {
                     // the driver leaves TCP/UDP checksums partial for the host, and
                     // the host has verified (or generated) what it delivers
                     c.checksum.tcp = smoltcp::phy::Checksum::None;
                     c.checksum.udp = smoltcp::phy::Checksum::None;
                 }
-                if d.tso { c.segmentation.tcpv4 = core::num::NonZeroUsize::new(virtio_net::TSO_FRAME); }
+                if let Some(n) = d.tso_frame() { c.segmentation.tcpv4 = core::num::NonZeroUsize::new(n); }
             }
             None => {
                 // loopback only: frames never leave memory
@@ -211,10 +213,10 @@ fn poll_locked(n: &mut Net, wake: &mut Vec<Arc<Sock>>) {
 /// Bring up the interface from `ip=ADDR/PREFIX[,GATEWAY]` (Linux-style
 /// `ip=client::gw:netmask` also accepted); default is QEMU user networking.
 pub fn init(cmdline: &str) {
-    virtio_net::probe();
-    let dev: Option<&'static NetDev> = virtio_net::get().map(|d| unsafe { &*Arc::as_ptr(d) });
+    crate::nic::probe();
+    let dev = crate::nic::first();
     let mut virt = Virt(dev);
-    let mac = dev.map(|d| d.mac).unwrap_or([0x02, 0, 0, 0, 0, 1]);
+    let mac = dev.map(|d| d.mac()).unwrap_or([0x02, 0, 0, 0, 0, 1]);
     let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
     cfg.random_seed = rand64();
     let mut iface = Interface::new(cfg, &mut virt, now());

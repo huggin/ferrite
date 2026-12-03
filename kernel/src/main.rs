@@ -17,6 +17,7 @@ mod net;
 mod pci;
 mod virtio;
 mod virtio_net;
+mod nic;
 mod inet;
 #[cfg(feature = "nvidia")]
 mod nvidia;
