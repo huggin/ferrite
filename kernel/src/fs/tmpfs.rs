@@ -177,7 +177,7 @@ impl Inode for TmpFile {
 
     fn get_page(&self, idx: u64) -> KResult<usize> {
         let mut d = self.data.lock();
-        // mapping past EOF (within the last VMA page) is allowed; beyond → SIGBUS in Linux, we give zeros
+        if d.size == 0 || idx >= d.size.div_ceil(4096) { return Err(ENXIO) }
         let idx = idx as usize;
         if d.pages.len() <= idx { d.pages.resize(idx + 1, 0); }
         if d.pages[idx] == 0 { d.pages[idx] = frame::alloc_zeroed().ok_or(ENOMEM)?; }
@@ -347,6 +347,45 @@ impl Inode for TmpDir {
         }
         self.entries.lock().remove(old);
         nd.entries.lock().insert(new.to_vec(), i);
+        self.touch();
+        if !same { nd.touch(); }
+        Ok(())
+    }
+    fn rename_exchange(&self, old: &[u8], newdir: &Arc<dyn Inode>, new: &[u8]) -> KResult<()> {
+        let nd = newdir.as_any().downcast_ref::<TmpDir>().ok_or(EXDEV)?;
+        let same = core::ptr::eq(self, nd);
+        let a = self.entries.lock().get(old).cloned().ok_or(ENOENT)?;
+        let b = nd.entries.lock().get(new).cloned().ok_or(ENOENT)?;
+        if same && old == new { return Ok(()) }
+        if !same {
+            if let Some(da) = a.as_any().downcast_ref::<TmpDir>() {
+                let mut p: Option<Arc<dyn Inode>> = Some(newdir.clone());
+                while let Some(x) = p {
+                    if core::ptr::eq(Arc::as_ptr(&x) as *const u8, da as *const TmpDir as *const u8) { return Err(EINVAL) }
+                    p = x.parent();
+                }
+            }
+            if let Some(db) = b.as_any().downcast_ref::<TmpDir>() {
+                let mut p: Option<Arc<dyn Inode>> = Some(self.arc() as Arc<dyn Inode>);
+                while let Some(x) = p {
+                    if core::ptr::eq(Arc::as_ptr(&x) as *const u8, db as *const TmpDir as *const u8) { return Err(EINVAL) }
+                    p = x.parent();
+                }
+            }
+            if let Some(da) = a.as_any().downcast_ref::<TmpDir>() {
+                *da.parent.lock() = Arc::downgrade(newdir);
+                self.meta.lock().nlink -= 1;
+                nd.meta.lock().nlink += 1;
+            }
+            if let Some(db) = b.as_any().downcast_ref::<TmpDir>() {
+                let s_arc: Arc<dyn Inode> = self.arc();
+                *db.parent.lock() = Arc::downgrade(&s_arc);
+                nd.meta.lock().nlink -= 1;
+                self.meta.lock().nlink += 1;
+            }
+        }
+        self.entries.lock().insert(old.to_vec(), b);
+        nd.entries.lock().insert(new.to_vec(), a);
         self.touch();
         if !same { nd.touch(); }
         Ok(())

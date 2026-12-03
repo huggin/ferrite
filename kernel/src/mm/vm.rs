@@ -271,9 +271,9 @@ impl Mm {
             inner.vmas.insert(page, nv);
         }
         let vma = find_vma(&inner.vmas, addr).unwrap();
-        if write && vma.prot & PROT_WRITE == 0 { return Err(EFAULT) }
-        if exec && vma.prot & PROT_EXEC == 0 { return Err(EFAULT) }
-        if vma.prot == 0 { return Err(EFAULT) }
+        if write && vma.prot & PROT_WRITE == 0 { return Err(EACCES) }
+        if exec && vma.prot & PROT_EXEC == 0 { return Err(EACCES) }
+        if vma.prot == 0 { return Err(EACCES) }
         // transparent huge page: a write to untouched private anonymous
         // memory whose aligned 2 MiB block lies inside the VMA
         if write && vma.file.is_none() && !vma.shared() && vma.flags & MAP_GROWSDOWN == 0 {
@@ -510,6 +510,10 @@ pub fn page_fault(f: &mut TrapFrame) {
         if r.is_ok() { return }
         if !user {
             f.rip = crate::mm::uaccess::fixup_for(f.rip).unwrap();
+            return;
+        }
+        if r == Err(ENXIO) {
+            crate::task::signal::force(f, crate::task::signal::SIGBUS, 2, addr);
             return;
         }
         crate::task::signal::force_segv(f, addr, r == Err(EFAULT));

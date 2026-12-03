@@ -19,10 +19,19 @@ pub fn sys_uname(buf: u64) -> R {
     Ok(0)
 }
 pub fn sys_sethostname(name: u64, len: usize) -> R {
+    if current().proc.euid() != 0 { return Err(EPERM) }
     if len > 64 { return Err(EINVAL) }
     let mut b = alloc::vec![0u8; len];
     uaccess::copy_from_user(&mut b, name)?;
     *HOSTNAME.lock() = b;
+    Ok(0)
+}
+pub fn sys_setdomainname(name: u64, len: usize) -> R {
+    if current().proc.euid() != 0 { return Err(EPERM) }
+    if len > 64 { return Err(EINVAL) }
+    let mut b = alloc::vec![0u8; len];
+    uaccess::copy_from_user(&mut b, name)?;
+    *DOMAIN.lock() = b;
     Ok(0)
 }
 
@@ -51,9 +60,10 @@ pub fn sys_clock_getres(clk: i32, tp: u64) -> R {
     Ok(0)
 }
 pub fn sys_clock_settime(clk: i32, tp: u64) -> R {
+    if current().proc.euid() != 0 { return Err(EPERM) }
     if clk != 0 { return Err(EINVAL) }
-    let t: [i64; 2] = uaccess::read(tp)?;
-    crate::time::set_realtime(t[0] as u64 * 1_000_000_000 + t[1] as u64);
+    let ns = read_ts(tp)?;
+    crate::time::set_realtime(ns);
     Ok(0)
 }
 pub fn sys_gettimeofday(tv: u64, tz: u64) -> R {
@@ -109,7 +119,8 @@ pub fn sys_sysinfo(buf: u64) -> R {
     Ok(0)
 }
 
-pub fn sys_getrandom(buf: u64, len: usize, _flags: u32) -> R {
+pub fn sys_getrandom(buf: u64, len: usize, flags: u32) -> R {
+    if flags & !7 != 0 { return Err(EINVAL) }
     let mut tmp = [0u8; 256];
     let mut done = 0;
     while done < len {

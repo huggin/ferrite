@@ -1,6 +1,6 @@
 //! Memory syscalls.
 use crate::errno::*;
-use crate::fs::{S_IFMT, S_IFREG, S_IFCHR};
+use crate::fs::{Inode, S_IFMT, S_IFREG, S_IFCHR};
 use crate::mm::{paging, uaccess, vm::*};
 use crate::task::current;
 use super::R;
@@ -14,7 +14,11 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -
     let mut fl = flags;
     if kind == 3 { fl = (fl & !3) | MAP_SHARED; }
     let file = if flags & MAP_ANONYMOUS != 0 {
-        if fl & MAP_SHARED != 0 { Some(crate::fs::tmpfs::TmpFile::new(0o600) as alloc::sync::Arc<dyn crate::fs::Inode>) } else { None }
+        if fl & MAP_SHARED != 0 {
+            let tf = crate::fs::tmpfs::TmpFile::new(0o600);
+            let _ = tf.truncate((len + 4095) & !4095);
+            Some(tf as alloc::sync::Arc<dyn crate::fs::Inode>)
+        } else { None }
     } else {
         let f = super::fs::file(fd)?;
         let m = f.inode.mode() & S_IFMT;
@@ -39,8 +43,15 @@ pub fn sys_mprotect(addr: u64, len: u64, prot: u32) -> R {
 }
 pub fn sys_brk(addr: u64) -> R { Ok(current().mm_ref().brk(addr) as i64) }
 
+pub fn sys_msync(addr: u64, len: u64, flags: u32) -> R {
+    if addr & 4095 != 0 || flags & !7 != 0 || (flags & 5) == 5 { return Err(EINVAL) }
+    let _ = len;
+    Ok(0)
+}
+
 pub fn sys_madvise(addr: u64, len: u64, advice: u32) -> R {
     if addr & 4095 != 0 { return Err(EINVAL) }
+    if !matches!(advice, 0..=25 | 100..=103) { return Err(EINVAL) }
     // MADV_DONTNEED on private anonymous memory: drop pages so they read back as zero
     if advice == 4 {
         let mm = current().mm();
@@ -83,7 +94,7 @@ const MREMAP_MAYMOVE: u32 = 1;
 const MREMAP_FIXED: u32 = 2;
 
 pub fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_addr: u64) -> R {
-    if old & 4095 != 0 || new_len == 0 { return Err(EINVAL) }
+    if old & 4095 != 0 || new_len == 0 || flags & !(MREMAP_MAYMOVE | MREMAP_FIXED | 4) != 0 { return Err(EINVAL) }
     let old_len = (old_len + 4095) & !4095;
     let new_len = (new_len + 4095) & !4095;
     let mm = current().mm();

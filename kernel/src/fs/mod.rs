@@ -123,6 +123,7 @@ pub trait Inode: Send + Sync + Any {
     fn link(&self, name: &[u8], target: &Arc<dyn Inode>) -> KResult<()> { Err(EPERM) }
     fn unlink(&self, name: &[u8], dir: bool) -> KResult<()> { Err(ENOTDIR) }
     fn rename(&self, old: &[u8], newdir: &Arc<dyn Inode>, new: &[u8]) -> KResult<()> { Err(EXDEV) }
+    fn rename_exchange(&self, old: &[u8], newdir: &Arc<dyn Inode>, new: &[u8]) -> KResult<()> { Err(EINVAL) }
     fn symlink(&self, name: &[u8], target: &[u8]) -> KResult<Arc<dyn Inode>> { Err(EPERM) }
     fn readlink(&self) -> KResult<Vec<u8>> { Err(EINVAL) }
     /// Entry at cursor position `pos`; returns the entry and the next cursor.
@@ -426,7 +427,7 @@ fn resolve_depth(start: Option<Start>, path: &[u8], follow: bool, depth: u32, wa
         if comp.len() > 255 { return Err(ENAMETOOLONG) }
         let mut next = cur.lookup(comp)?;
         if let Some(r) = mounted_on(&next) { next = r; }
-        if next.kind() == S_IFLNK && (!last || follow) {
+        if next.kind() == S_IFLNK && (!rest.is_empty() || follow) {
             let target = next.readlink()?;
             let (t, tp) = resolve_depth(Some(Start { inode: cur.clone(), path: cpath.clone() }), &target, true, depth + 1, want_path)?;
             cur = t; cpath = tp;

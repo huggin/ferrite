@@ -140,8 +140,32 @@ pub fn open_path(dirfd: i32, p: &[u8], flags: u32, mode: u32) -> KResult<Arc<Fil
                 if flags & O_EXCL != 0 { return Err(EEXIST) }
                 if i.kind() == S_IFLNK {
                     if !follow { return Err(ELOOP) }
-                    let (ti, tp) = fs::resolve(Some(Start { inode: dir.clone(), path: dpath.clone() }), &name, true)?;
-                    (ti, tp.into())
+                    match fs::resolve(Some(Start { inode: dir.clone(), path: dpath.clone() }), &name, true) {
+                        Ok((ti, tp)) => (ti, tp.into()),
+                        Err(ENOENT) => {
+                            // O_CREAT through a dangling symlink creates the symlink's target
+                            let mut cur_dir = dir.clone();
+                            let mut cur_path = dpath.clone();
+                            let mut target = i.readlink()?;
+                            let mut depth = 0u32;
+                            loop {
+                                if depth > 40 { return Err(ELOOP) }
+                                let (td, tdp, tname) = fs::resolve_parent(Some(Start { inode: cur_dir, path: cur_path }), &target)?;
+                                match td.lookup(&tname) {
+                                    Ok(li) if li.kind() == S_IFLNK => {
+                                        cur_dir = td; cur_path = tdp; target = li.readlink()?; depth += 1;
+                                    }
+                                    Ok(li) => break (li, fs::join(&tdp, &tname).into()),
+                                    Err(ENOENT) => {
+                                        let um = task::current().umask();
+                                        break (td.create(&tname, S_IFREG | (mode & 0o7777 & !um), 0)?, fs::join(&tdp, &tname).into());
+                                    }
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    }
                 } else { (i, fs::join(&dpath, &name).into()) }
             }
             Err(ENOENT) => {
@@ -205,6 +229,7 @@ pub fn sys_close_range(first: u32, last: u32, flags: u32) -> R {
 pub fn sys_lseek(fd: i32, off: i64, whence: u32) -> R {
     let f = file(fd)?;
     if !f.seekable { return Err(ESPIPE) }
+    if f.kind == S_IFCHR { return Ok(0) }
     let mut pos = f.pos.lock();
     let new = match whence {
         0 => off,
@@ -340,6 +365,7 @@ fn put_stat(addr: u64, s: &Stat) -> KResult<()> {
 pub fn sys_fstat(fd: i32, buf: u64) -> R { with_file(fd, |f| { put_stat(buf, &f.inode.stat())?; Ok(0) }) }
 
 pub fn sys_fstatat(dirfd: i32, path: u64, buf: u64, flags: u32) -> R {
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | 0x800) != 0 { return Err(EINVAL) }
     let mut storage = core::mem::MaybeUninit::<[u8; 256]>::uninit();
     let p = uaccess::read_cstr_into(path, 4096, &mut storage)?;
     let i = inode_at(dirfd, &p, flags)?;
@@ -348,6 +374,7 @@ pub fn sys_fstatat(dirfd: i32, path: u64, buf: u64, flags: u32) -> R {
 }
 
 pub fn sys_statx(dirfd: i32, path: u64, flags: u32, _mask: u32, buf: u64) -> R {
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | 0x800 | 0x6000) != 0 { return Err(EINVAL) }
     let mut storage = core::mem::MaybeUninit::<[u8; 256]>::uninit();
     let p = uaccess::read_cstr_into(path, 4096, &mut storage)?;
     let i = inode_at(dirfd, &p, flags)?;
@@ -463,24 +490,31 @@ pub fn sys_unlinkat(dirfd: i32, path: u64, flags: u32) -> R {
     if flags & AT_REMOVEDIR != 0 {
         if name == b"." { return Err(EINVAL) }
         if name == b".." { return Err(ENOTEMPTY) }
+    } else if name == b"." || name == b".." {
+        return Err(EISDIR);
     }
     d.unlink(&name, flags & AT_REMOVEDIR != 0)?;
     Ok(0)
 }
 
 pub fn sys_renameat2(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> R {
+    if flags & !3 != 0 || (flags & 3) == 3 { return Err(EINVAL) }
     let o = path_arg(op)?;
     let n = path_arg(np)?;
     let (odir, _, oname) = fs::resolve_parent(start_at(od, &o)?, &o)?;
     let (ndir, _, nname) = fs::resolve_parent(start_at(nd, &n)?, &n)?;
-    if flags & 1 != 0 && ndir.lookup(&nname).is_ok() { return Err(EEXIST) }
-    if flags & !1 != 0 { return Err(EINVAL) }
     if oname == b"." || oname == b".." || nname == b"." || nname == b".." { return Err(EBUSY) }
+    if flags & 2 != 0 {
+        odir.rename_exchange(&oname, &ndir, &nname)?;
+        return Ok(0);
+    }
+    if flags & 1 != 0 && ndir.lookup(&nname).is_ok() { return Err(EEXIST) }
     odir.rename(&oname, &ndir, &nname)?;
     Ok(0)
 }
 
 pub fn sys_linkat(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> R {
+    if flags & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH) != 0 { return Err(EINVAL) }
     let o = path_arg(op)?;
     let n = path_arg(np)?;
     let (target, _) = lookup_at(od, &o, if flags & AT_SYMLINK_FOLLOW != 0 { flags & AT_EMPTY_PATH } else { AT_SYMLINK_NOFOLLOW | (flags & AT_EMPTY_PATH) })?;
@@ -511,8 +545,13 @@ pub fn sys_readlinkat(dirfd: i32, path: u64, buf: u64, size: usize) -> R {
 }
 
 pub fn sys_fchmodat(dirfd: i32, path: u64, mode: u32) -> R {
+    sys_fchmodat2(dirfd, path, mode, 0)
+}
+pub fn sys_fchmodat2(dirfd: i32, path: u64, mode: u32, flags: u32) -> R {
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 { return Err(EINVAL) }
     let p = path_arg(path)?;
-    let (i, _) = lookup_at(dirfd, &p, 0)?;
+    let (i, _) = lookup_at(dirfd, &p, flags)?;
+    if flags & AT_SYMLINK_NOFOLLOW != 0 && i.kind() == S_IFLNK { return Err(EOPNOTSUPP) }
     i.set_mode(mode)?; Ok(0)
 }
 pub fn sys_fchmod(fd: i32, mode: u32) -> R { file(fd)?.inode.set_mode(mode)?; Ok(0) }
@@ -531,6 +570,8 @@ pub fn sys_umask(m: u32) -> R {
 }
 
 pub fn sys_faccessat(dirfd: i32, path: u64, mode: u32, flags: u32) -> R {
+    if mode & !7 != 0 { return Err(EINVAL) }
+    if flags & !(0x200 | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 { return Err(EINVAL) }
     let p = path_arg(path)?;
     let (i, _) = lookup_at(dirfd, &p, flags & (AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH))?;
     if mode == 0 { return Ok(0) }
@@ -647,6 +688,8 @@ pub fn sys_copy_file_range(fdin: i32, offin: u64, fdout: i32, offout: u64, len: 
 }
 
 pub fn sys_memfd_create(name: u64, flags: u32) -> R {
+    let known = if flags & 4 != 0 { 0x1f | (0x3f << 26) } else { 0x1f };
+    if flags & !known != 0 { return Err(EINVAL) }
     let n = read_cstr(name, 249)?;
     let f = tmpfs::TmpFile::new(0o777);
     let mut path = b"/memfd:".to_vec();

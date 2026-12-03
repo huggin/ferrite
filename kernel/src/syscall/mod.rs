@@ -117,7 +117,7 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         23 => sys_select(i(f.rdi), f.rsi, f.rdx, f.r10, f.r8),
         24 => { task::sched::schedule(); Ok(0) }
         25 => sys_mremap(f.rdi, f.rsi, f.rdx, f.r10 as u32, f.r8),
-        26 => Ok(0), // msync: tmpfs pages are the file
+        26 => sys_msync(f.rdi, f.rsi, f.rdx as u32),
         27 => sys_mincore(f.rdi, f.rsi, f.rdx),
         28 => sys_madvise(f.rdi, f.rsi, f.rdx as u32),
         32 => sys_dup(i(f.rdi)),
@@ -212,7 +212,7 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         166 => sys_umount(f.rdi, f.rsi as u32),
         169 => sys_reboot(f.rdi as u32, f.rsi as u32, f.rdx as u32),
         170 => sys_sethostname(f.rdi, f.rsi as usize),
-        171 => Ok(0),
+        171 => sys_setdomainname(f.rdi, f.rsi as usize),
         186 => Ok(task::current().tid as i64),
         200 => sys_tgkill(-1, i(f.rdi), f.rsi as u32),
         201 => sys_time(f.rdi),
@@ -290,8 +290,9 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         436 => sys_close_range(f.rdi as u32, f.rsi as u32, f.rdx as u32),
         439 => sys_faccessat(i(f.rdi), f.rsi, f.rdx as u32, f.r10 as u32),
         441 => sys_epoll_pwait2(i(f.rdi), f.rsi, i(f.rdx), f.r10, f.r8),
+        452 => sys_fchmodat2(i(f.rdi), f.rsi, f.rdx as u32, f.r10 as u32),
         _ => {
-            if cfg!(debug_assertions) { crate::println!("[ferrite] unimplemented syscall {} from pid {}", nr, task::current().pid()); }
+            if STRACE.load(core::sync::atomic::Ordering::Relaxed) { crate::println!("[ferrite] unimplemented syscall {} from pid {}", nr, task::current().pid()); }
             Err(ENOSYS)
         }
     }

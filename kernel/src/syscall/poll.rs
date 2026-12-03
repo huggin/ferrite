@@ -38,7 +38,9 @@ fn wait_ready(files: &[Option<Arc<File>>], events: &[u32], deadline: Option<u64>
         (any, r)
     };
     let (any, r) = check();
-    if any || deadline.map(|d| d <= crate::time::now()).unwrap_or(false) { return Ok(r) }
+    if any { return Ok(r) }
+    if current().signal_pending() { return Err(ERESTARTNOHAND) }
+    if deadline.map(|d| d <= crate::time::now()).unwrap_or(false) { return Ok(r) }
     match wait_until(&wqs, deadline, || { let (a, r) = check(); if a { Some(r) } else { None } }) {
         Ok(r) => Ok(r),
         Err(ETIMEDOUT) => Ok(check().1),
@@ -70,6 +72,7 @@ fn with_sigmask<T>(mask: u64, f: impl FnOnce() -> KResult<T>) -> KResult<T> {
     if mask == 0 { return f() }
     let m: u64 = uaccess::read(mask)?;
     let old = { let mut g = cur.sig.lock(); let o = g.mask; g.mask = m & !crate::task::signal::UNBLOCKABLE; o };
+    cur.kick_signals();
     let r = f();
     let mut g = cur.sig.lock();
     if matches!(r, Err(ERESTARTNOHAND) | Err(EINTR)) { g.saved_mask = Some(old); } else { g.mask = old; }
@@ -183,6 +186,7 @@ pub fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, ev: u64) -> R {
         }
     }
     let mut items = ep.items.lock();
+    items.retain(|_, it| it.file.strong_count() > 0);
     match op {
         1 | 3 => {
             let e: [u8; 12] = uaccess::read(ev)?;
@@ -218,7 +222,7 @@ fn epoll_wait_deadline(epfd: i32, evs: u64, max: i32, deadline: Option<u64>, mas
         let mut items = ep.items.lock();
         let mut out = Vec::new();
         items.retain(|_, it| it.file.strong_count() > 0);
-        for it in items.values_mut() {
+        for it in items.values_mut().rev() {
             if it.disabled { continue }
             let Some(f) = it.file.upgrade() else { continue };
             let r = f.inode.poll(&f) & it.events;
@@ -239,13 +243,15 @@ fn epoll_wait_deadline(epfd: i32, evs: u64, max: i32, deadline: Option<u64>, mas
     let wqs_owned: Vec<Arc<dyn Inode>> = ep.items.lock().values().filter_map(|i| i.file.upgrade().map(|f| f.inode.clone())).collect();
     let mut wqs: Vec<&WaitQueue> = wqs_owned.iter().filter_map(|i| i.wait_queue()).collect();
     wqs.push(&ep.wq);
-    let mut ready = collect();
-    if ready.is_empty() && deadline.map(|d| d > crate::time::now()).unwrap_or(true) {
-        let r = with_sigmask(mask, || match wait_until(&wqs, deadline, || { let v = collect(); if v.is_empty() { None } else { Some(v) } }) {
+    let ready = with_sigmask(mask, || {
+        let ready = collect();
+        if !ready.is_empty() { return Ok(ready) }
+        if current().signal_pending() { return Err(EINTR) }
+        if deadline.map(|d| d <= crate::time::now()).unwrap_or(false) { return Ok(ready) }
+        match wait_until(&wqs, deadline, || { let v = collect(); if v.is_empty() { None } else { Some(v) } }) {
             Ok(v) => Ok(v), Err(ETIMEDOUT) => Ok(Vec::new()), Err(_) => Err(EINTR),
-        });
-        ready = r?;
-    }
+        }
+    })?;
     for (i, (r, d)) in ready.iter().enumerate() {
         let mut b = [0u8; 12];
         b[0..4].copy_from_slice(&r.to_ne_bytes());

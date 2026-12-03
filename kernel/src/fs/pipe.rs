@@ -10,16 +10,29 @@ use super::tmpfs::Meta;
 
 pub const PIPE_BUF: usize = 4096;
 
-struct PipeState { buf: VecDeque<u8>, cap: usize, readers: u32, writers: u32, ever_writer: bool, reader_opens: u64, writer_opens: u64 }
+struct PipeState { buf: VecDeque<u8>, cap: usize, head_pos: u64, tail_pos: u64, readers: u32, writers: u32, ever_writer: bool, reader_opens: u64, writer_opens: u64 }
+
+impl PipeState {
+    /// Available writable bytes in Linux's 4 KiB page-slot ring model:
+    /// a slot is only freed when its entire 4 KiB page has been read, or when
+    /// the pipe becomes completely empty.
+    #[inline]
+    fn write_space(&self) -> usize {
+        if self.buf.is_empty() { return self.cap }
+        let slots = (self.cap / 4096).max(1) as u64;
+        let limit = (self.head_pos / 4096 + slots) * 4096;
+        limit.saturating_sub(self.tail_pos) as usize
+    }
+}
 
 pub struct Pipe { st: SpinLock<PipeState>, wq: WaitQueue, ino: u64, is_fifo: bool }
 
 impl Pipe {
     pub fn new() -> Arc<Pipe> {
-        Arc::new(Pipe { st: SpinLock::new(PipeState { buf: VecDeque::new(), cap: 65536, readers: 0, writers: 0, ever_writer: false, reader_opens: 0, writer_opens: 0 }), wq: WaitQueue::new(), ino: alloc_ino(), is_fifo: false })
+        Arc::new(Pipe { st: SpinLock::new(PipeState { buf: VecDeque::new(), cap: 65536, head_pos: 0, tail_pos: 0, readers: 0, writers: 0, ever_writer: false, reader_opens: 0, writer_opens: 0 }), wq: WaitQueue::new(), ino: alloc_ino(), is_fifo: false })
     }
     pub fn new_fifo() -> Arc<Pipe> {
-        Arc::new(Pipe { st: SpinLock::new(PipeState { buf: VecDeque::new(), cap: 65536, readers: 0, writers: 0, ever_writer: false, reader_opens: 0, writer_opens: 0 }), wq: WaitQueue::new(), ino: alloc_ino(), is_fifo: true })
+        Arc::new(Pipe { st: SpinLock::new(PipeState { buf: VecDeque::new(), cap: 65536, head_pos: 0, tail_pos: 0, readers: 0, writers: 0, ever_writer: false, reader_opens: 0, writer_opens: 0 }), wq: WaitQueue::new(), ino: alloc_ino(), is_fifo: true })
     }
     fn do_read(&self, buf: &mut IoBuf, nonblock: bool) -> KResult<usize> {
         let want = buf.len();
@@ -45,6 +58,7 @@ impl Pipe {
                 tmp[..na].copy_from_slice(&a[..na]);
                 if n > na { tmp[na..n].copy_from_slice(&b[..n - na]); }
                 s.buf.drain(..n);
+                if s.buf.is_empty() { s.head_pos = 0; s.tail_pos = 0; } else { s.head_pos += n as u64; }
                 n
             };
             if let Err(e) = buf.put(done, &tmp[..n]) { self.wq.wake_all(); return if done > 0 { Ok(done) } else { Err(e) } }
@@ -62,8 +76,8 @@ impl Pipe {
             let r: KResult<KResult<usize>> = wait_until(&[&self.wq], None, || {
                 let s = self.st.lock();
                 if s.readers == 0 { return Some(Err(EPIPE)) }
-                let space = s.cap - s.buf.len();
-                let need = if atomic { total - done } else if nonblock { PIPE_BUF } else { 1 };
+                let space = s.write_space();
+                let need = if atomic { total - done } else if nonblock { PIPE_BUF.min(s.cap) } else { 1 };
                 if space >= need { return Some(Ok(space)) }
                 if nonblock { return Some(Err(EAGAIN)) }
                 None
@@ -81,8 +95,9 @@ impl Pipe {
             {
                 let mut s = self.st.lock();
                 if s.readers == 0 { continue }
-                let n2 = n.min(s.cap - s.buf.len());
+                let n2 = n.min(s.write_space());
                 s.buf.extend(&tmp[..n2]);
+                s.tail_pos += n2 as u64;
                 done += n2;
             }
             self.wq.wake_all();
@@ -94,7 +109,7 @@ impl Pipe {
         let mut m = 0;
         if !s.buf.is_empty() { m |= POLLIN | POLLRDNORM; }
         if s.writers == 0 && s.ever_writer { m |= POLLHUP; }
-        if s.buf.len() < s.cap && s.readers > 0 { m |= POLLOUT | POLLWRNORM; }
+        if s.write_space() > 0 && s.readers > 0 { m |= POLLOUT | POLLWRNORM; }
         if s.readers == 0 { m |= POLLERR | POLLOUT | POLLWRNORM; }
         m
     }
