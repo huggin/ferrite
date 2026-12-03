@@ -262,7 +262,10 @@ const POOL_MAX: usize = 16;
 /// tcp_clock_us-based TSval. Timestamps let a peer holding the previous
 /// connection on a reused 4-tuple in TIME_WAIT accept a new SYN (PAWS);
 /// without them, reconnecting from a recently used port stalled for 1 s.
-fn tsval() -> u32 { (crate::time::now() / 1000) as u32 }
+/// TCP timestamp clock: 1 ms per tick, as Linux. With a finer clock every
+/// ACK carries a different value, and Linux cannot merge queued ACKs whose
+/// options differ (tcp_add_backlog).
+fn tsval() -> u32 { (crate::time::now() / 1_000_000) as u32 }
 
 fn tcp_new(n: &mut Net, rb: usize, sb: usize) -> tcp::Socket<'static> {
     let mut s = tcp_alloc(n, rb, sb);

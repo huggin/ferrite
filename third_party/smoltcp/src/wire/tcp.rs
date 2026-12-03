@@ -996,6 +996,10 @@ impl<'a> Repr<'a> {
     /// This should be used for buffer space calculations.
     /// The TCP header length is a multiple of 4.
     pub fn header_len(&self) -> usize {
+        if self.aligned_options() {
+            let sacks = self.sack_ranges.iter().filter(|o| o.is_some()).count();
+            return field::URGENT.end + 12 + if sacks > 0 && self.ack_number.is_some() { 4 + 8 * sacks } else { 0 };
+        }
         let mut length = field::URGENT.end;
         if self.max_seg_size.is_some() {
             length += 4
@@ -1021,6 +1025,15 @@ impl<'a> Repr<'a> {
             length += 4 - length % 4;
         }
         length
+    }
+
+    /// ferrite: segments that carry a timestamp and no SYN-only options use
+    /// the layout Linux and BSD send (RFC 7323 appendix A): NOP, NOP,
+    /// timestamp, then NOP, NOP, SACK blocks. Linux's receive fast path
+    /// (header prediction) only recognises a timestamp at that position;
+    /// any other layout sends every segment through the slow path.
+    fn aligned_options(&self) -> bool {
+        self.timestamp.is_some() && self.max_seg_size.is_none() && self.window_scale.is_none() && !self.sack_permitted
     }
 
     /// Return the length of a packet that will be emitted from this high-level representation.
@@ -1053,7 +1066,18 @@ impl<'a> Repr<'a> {
             Control::Rst => packet.set_rst(true),
         }
         packet.set_ack(self.ack_number.is_some());
-        {
+        if self.aligned_options() {
+            let ts = self.timestamp.unwrap();
+            let options = packet.options_mut();
+            options[0] = 1;
+            options[1] = 1;
+            let rest = TcpOption::TimeStamp { tsval: ts.tsval, tsecr: ts.tsecr }.emit(&mut options[2..]);
+            if self.ack_number.is_some() && self.sack_ranges.iter().any(|s| s.is_some()) {
+                rest[0] = 1;
+                rest[1] = 1;
+                TcpOption::SackRange(self.sack_ranges).emit(&mut rest[2..]);
+            }
+        } else {
             let mut options = packet.options_mut();
             if let Some(value) = self.max_seg_size {
                 let tmp = options;

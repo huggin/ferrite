@@ -311,7 +311,7 @@ mod test {
             Answer::NotFound
         );
 
-        cache.limit_rate(MOCK_IP_ADDR_1, Instant::from_millis(0));
+        cache.limit_rate(MOCK_IP_ADDR_1.into(), Instant::from_millis(0));
         assert_eq!(
             cache.lookup(&MOCK_IP_ADDR_1.into(), Instant::from_millis(100)),
             Answer::RateLimited

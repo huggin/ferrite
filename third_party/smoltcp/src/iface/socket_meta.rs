@@ -128,6 +128,7 @@ mod tests {
         Meta {
             handle: SocketHandle::default(),
             neighbor_state: NeighborState::Active,
+            idle_until: None,
         }
     }
 
