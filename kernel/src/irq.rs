@@ -8,21 +8,30 @@ pub const IRQ_BASE: u8 = 32;
 
 const X2APIC_EOI: u32 = 0x80B;
 const X2APIC_SVR: u32 = 0x80F;
+const X2APIC_ICR: u32 = 0x830;
 const X2APIC_LVT_TIMER: u32 = 0x832;
 const X2APIC_ID: u32 = 0x802;
 
 static mut IOAPIC: u64 = 0;
+
+/// Local x2APIC setup shared by BSP and every AP.
+pub fn init_local() {
+    unsafe {
+        let base = rdmsr(MSR_APIC_BASE);
+        wrmsr(MSR_APIC_BASE, base | (1 << 11) | (1 << 10));
+        wrmsr(X2APIC_SVR, 0x100 | SPURIOUS_VEC as u64);
+        // TSC-deadline mode (deadline = 0 disarms the timer until programmed)
+        wrmsr(X2APIC_LVT_TIMER, (0b10 << 17) | TIMER_VEC as u64);
+        wrmsr(MSR_TSC_DEADLINE, 0);
+    }
+}
 
 pub fn init(ioapic_phys: u64) {
     unsafe {
         // mask the legacy 8259s
         outb(0x21, 0xff);
         outb(0xa1, 0xff);
-        let base = rdmsr(MSR_APIC_BASE);
-        wrmsr(MSR_APIC_BASE, base | (1 << 11) | (1 << 10));
-        wrmsr(X2APIC_SVR, 0x100 | SPURIOUS_VEC as u64);
-        // TSC-deadline mode
-        wrmsr(X2APIC_LVT_TIMER, (0b10 << 17) | TIMER_VEC as u64);
+        init_local();
         IOAPIC = paging::ioremap(ioapic_phys, 0x20, false);
         let n = ((ioapic_read(1) >> 16) & 0xff) + 1;
         for i in 0..n { ioapic_write(0x10 + 2 * i, 1 << 16); }
@@ -30,6 +39,25 @@ pub fn init(ioapic_phys: u64) {
 }
 
 pub fn apic_id() -> u32 { unsafe { rdmsr(X2APIC_ID) as u32 } }
+
+/// Send an INIT IPI (assert) to `apic_id` via x2APIC ICR.
+pub fn send_init_ipi(apic_id: u32) {
+    unsafe { wrmsr(X2APIC_ICR, ((apic_id as u64) << 32) | (0b101 << 8) | (1 << 14)) }
+}
+/// Send a Startup IPI (SIPI) to `apic_id` starting at physical page `page << 12`.
+pub fn send_sipi(apic_id: u32, page: u8) {
+    unsafe { wrmsr(X2APIC_ICR, ((apic_id as u64) << 32) | (0b110 << 8) | (1 << 14) | page as u64) }
+}
+/// Send a fixed-delivery IPI of `vec` to `apic_id`.
+#[inline]
+pub fn send_ipi(apic_id: u32, vec: u8) {
+    unsafe { wrmsr(X2APIC_ICR, ((apic_id as u64) << 32) | (1 << 14) | vec as u64) }
+}
+/// Send an NMI to all other CPUs (used by panic to freeze the system).
+pub fn send_nmi_others() {
+    // Shorthand 0b11 = all excluding self, delivery mode 0b100 = NMI, level = assert
+    unsafe { wrmsr(X2APIC_ICR, (0b11 << 18) | (0b100 << 8) | (1 << 14)) }
+}
 
 unsafe fn ioapic_read(reg: u32) -> u32 {
     unsafe {

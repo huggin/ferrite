@@ -105,7 +105,12 @@ pub fn init() {
         let vecs = (0..64).chain(240..256);
         for (i, v) in vecs.enumerate() {
             let h = isr_table[i];
-            let ist = if v == 8 { 1 } else { 0 };
+            let ist = match v {
+                8 => 1,  // #DF  -> IST1
+                2 => 2,  // #NMI -> IST2
+                18 => 3, // #MC  -> IST3
+                _ => 0,
+            };
             let dpl = if v == 3 || v == 4 { 3 } else { 0 };
             idt[v] = Gate {
                 off_lo: h as u16, sel: KCS, ist, attr: 0x8e | (dpl << 5),
@@ -126,9 +131,19 @@ pub fn load() {
 extern "C" fn trap_handler(f: &mut TrapFrame) {
     let from_user = f.from_user();
     match f.vector {
+        2 => {
+            if super::smp::is_panicking() {
+                super::cpu::irq_disable();
+                loop { super::cpu::halt(); }
+            }
+            crate::task::signal::exception(f);
+        }
         14 => crate::mm::vm::page_fault(f),
-        32..=63 => crate::irq::dispatch(f.vector as u8),
-        240..=255 => crate::irq::dispatch(f.vector as u8),
+        32..=63 | 240..=255 => {
+            super::gdt::irq_enter();
+            crate::irq::dispatch(f.vector as u8);
+            super::gdt::irq_exit();
+        }
         _ => crate::task::signal::exception(f),
     }
     if from_user { crate::task::exit_to_user_fast(f, false, false) }

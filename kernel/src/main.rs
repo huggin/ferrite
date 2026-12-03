@@ -40,17 +40,6 @@ use fs::Inode;
 static CMDLINE: sync::Once<&'static str> = sync::Once::new();
 pub fn cmdline() -> &'static str { CMDLINE.try_get().copied().unwrap_or("") }
 
-fn cpu_features() {
-    let (_, b7, _, _) = cpu::cpuid(7, 0);
-    let mut cr4 = cpu::read_cr4();
-    if b7 & 1 != 0 { cr4 |= 1 << 16; }       // FSGSBASE
-    if b7 & (1 << 7) != 0 { cr4 |= 1 << 20; } // SMEP
-    if b7 & (1 << 20) != 0 { cr4 |= 1 << 21; } // SMAP
-    unsafe { cpu::write_cr4(cr4) };
-    // PAT: entry 1 = WC (used by ioremap(wc)), others Linux defaults
-    unsafe { cpu::wrmsr(cpu::MSR_PAT, 0x0007_0406_0007_0106) };
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn kmain(start_info: u64) -> ! {
     console::init();
@@ -63,8 +52,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     mm::paging::init(max_phys);
     arch::gdt::init_bsp();
     arch::trap::init();
-    arch::syscall::init();
-    cpu_features();
+    arch::smp::init_cpu_local(0);
     task::fpu_init();
     time::init();
     random::init();
@@ -72,6 +60,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     vdso::init();
     let (ioapic, cpus) = bootinfo::madt(bi.rsdp);
     irq::init(ioapic);
+    arch::smp::init(&cpus);
     pci::init(bi.rsdp);
     let (np, nf) = mm::frame::stats();
     println!("ferrite: {} MiB RAM ({} MiB free), TSC {} MHz, {} CPU(s), cmdline '{}'",
@@ -142,7 +131,8 @@ fn start_init(path: &[u8]) {
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     cpu::irq_disable();
+    arch::smp::stop_other_cpus();
     unsafe { console::force_unlock() };
-    println!("\nKERNEL PANIC: {}", info);
+    println!("\nKERNEL PANIC (CPU {}): {}", arch::gdt::cpu_id_safe(), info);
     power::poweroff(0x7f);
 }

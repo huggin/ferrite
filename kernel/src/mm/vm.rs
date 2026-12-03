@@ -564,5 +564,15 @@ pub fn page_fault(f: &mut TrapFrame) {
         crate::task::signal::force_segv(f, addr, r == Err(EFAULT));
         return;
     }
+    crate::println!("kernel #PF addr={:#x} rip={:#x} rsp={:#x} rbp={:#x} rdi={:#x} err={:#x}", addr, f.rip, f.rsp, f.rbp, f.rdi, f.err);
+    let mut bp = f.rbp;
+    for i in 0..12 {
+        if bp < crate::mm::PHYS_OFFSET || bp & 7 != 0 { break }
+        let ret = unsafe { *((bp + 8) as *const u64) };
+        let next = unsafe { *(bp as *const u64) };
+        crate::println!("  #{}: rip={:#x} rbp={:#x}", i, ret, bp);
+        if next <= bp { break }
+        bp = next;
+    }
     panic!("kernel page fault at {:#x} rip={:#x} err={:#x}", addr, f.rip, f.err);
 }

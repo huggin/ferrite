@@ -2,6 +2,7 @@
 //! ptrace-visible segment values are identical:
 //! 0x10 kernel CS, 0x18 kernel DS, 0x23 user32 CS, 0x2b user DS, 0x33 user CS, 0x40 TSS.
 use core::arch::asm;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use super::cpu;
 
 pub const KCS: u16 = 0x10;
@@ -10,6 +11,8 @@ pub const UCS32: u16 = 0x23;
 pub const UDS: u16 = 0x2b;
 pub const UCS: u16 = 0x33;
 const TSS_SEL: u16 = 0x40;
+
+pub const IST_STACK_SIZE: usize = 16384;
 
 #[repr(C, packed)]
 pub struct Tss {
@@ -22,8 +25,14 @@ pub struct Tss {
     iomap: u16,
 }
 
-/// Per-CPU data, reached through GS in kernel mode. Field offsets are used
-/// from assembly: keep them in sync with `syscall.rs`/`trap.rs`.
+impl Tss {
+    pub const fn new() -> Self {
+        Self { _r0: 0, rsp: [0; 3], _r1: 0, ist: [0; 7], _r2: 0, _r3: 0, iomap: 104 }
+    }
+}
+
+/// Per-CPU data, reached through GS in kernel mode. Field offsets 0..=32 are
+/// used from assembly: keep them in sync with `syscall.rs`/`trap.rs`.
 #[repr(C, align(64))]
 pub struct PerCpu {
     pub self_ptr: u64,      // 0
@@ -31,16 +40,29 @@ pub struct PerCpu {
     pub user_rsp: u64,      // 16
     pub current: u64,       // 24  *const Task
     pub cpu_id: u64,        // 32
+    pub apic_id: u32,       // 40
+    pub in_irq: AtomicU32,  // 44  hardware IRQ nesting depth
+    pub core_type: u8,      // 48  CPUID 0x1A: 0x40=P-core, 0x20=E-core, 0=uniform
+    _pad: [u8; 7],
     pub gdt: [u64; 10],
     pub tss: Tss,
 }
 
-static mut BSP: PerCpu = PerCpu {
-    self_ptr: 0, kstack_top: 0, user_rsp: 0, current: 0, cpu_id: 0,
-    gdt: [0; 10],
-    tss: Tss { _r0: 0, rsp: [0; 3], _r1: 0, ist: [0; 7], _r2: 0, _r3: 0, iomap: 104 },
-};
-static mut DF_STACK: [u8; 16384] = [0; 16384];
+impl PerCpu {
+    pub const fn new() -> Self {
+        Self {
+            self_ptr: 0, kstack_top: 0, user_rsp: 0, current: 0, cpu_id: 0,
+            apic_id: 0, in_irq: AtomicU32::new(0), core_type: 0, _pad: [0; 7],
+            gdt: [0; 10], tss: Tss::new(),
+        }
+    }
+}
+
+static mut BSP: PerCpu = PerCpu::new();
+static mut BSP_DF_STACK: [u8; IST_STACK_SIZE] = [0; IST_STACK_SIZE];
+static mut BSP_NMI_STACK: [u8; IST_STACK_SIZE] = [0; IST_STACK_SIZE];
+static mut BSP_MC_STACK: [u8; IST_STACK_SIZE] = [0; IST_STACK_SIZE];
+static GS_READY: AtomicBool = AtomicBool::new(false);
 
 #[inline(always)]
 pub fn percpu() -> &'static mut PerCpu {
@@ -57,10 +79,41 @@ pub fn current_ptr() -> u64 {
     p
 }
 
-pub fn init_bsp() {
+/// Logical CPU ID (safe to call even before `init_bsp()`, returning 0).
+#[inline(always)]
+pub fn cpu_id_safe() -> u32 {
+    if !GS_READY.load(Ordering::Relaxed) { return 0 }
+    let id: u64;
+    unsafe { asm!("mov {}, gs:[32]", out(reg) id, options(nostack, preserves_flags, readonly)) };
+    id as u32
+}
+
+#[inline(always)]
+pub fn in_irq() -> bool {
+    if !GS_READY.load(Ordering::Relaxed) { return false }
+    let n: u32;
+    unsafe { asm!("mov {:e}, gs:[44]", out(reg) n, options(nostack, preserves_flags, readonly)) };
+    n != 0
+}
+
+#[inline(always)]
+pub fn irq_enter() {
+    percpu().in_irq.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline(always)]
+pub fn irq_exit() {
+    percpu().in_irq.fetch_sub(1, Ordering::Relaxed);
+}
+
+/// Populate and load a CPU's GDT, TSS (with IST1=#DF, IST2=#NMI, IST3=#MC),
+/// and `MSR_GS_BASE` pointing to `pc`. Used by both BSP and APs.
+pub unsafe fn init_percpu(pc: &mut PerCpu, cpu_id: u32, apic_id: u32, df_top: u64, nmi_top: u64, mc_top: u64) {
     unsafe {
-        let pc = &mut *core::ptr::addr_of_mut!(BSP);
         pc.self_ptr = pc as *mut _ as u64;
+        pc.cpu_id = cpu_id as u64;
+        pc.apic_id = apic_id;
+        pc.in_irq.store(0, Ordering::Relaxed);
         let g = &mut pc.gdt;
         g[0] = 0;
         g[1] = 0x00cf9a000000ffff; // 0x08 kernel32 (unused)
@@ -74,7 +127,9 @@ pub fn init_bsp() {
         let lim = (core::mem::size_of::<Tss>() - 1) as u64;
         g[8] = (lim & 0xffff) | ((tss & 0xffffff) << 16) | (0x89 << 40) | ((tss >> 24) & 0xff) << 56;
         g[9] = tss >> 32;
-        pc.tss.ist[0] = core::ptr::addr_of!(DF_STACK) as u64 + 16384;
+        pc.tss.ist[0] = df_top;  // IST1: #DF
+        pc.tss.ist[1] = nmi_top; // IST2: #NMI
+        pc.tss.ist[2] = mc_top;  // IST3: #MC
         #[repr(C, packed)]
         struct Desc { lim: u16, base: u64 }
         let d = Desc { lim: (10 * 8 - 1) as u16, base: g.as_ptr() as u64 };
@@ -91,6 +146,19 @@ pub fn init_bsp() {
         cpu::wrmsr(cpu::MSR_KERNEL_GS_BASE, 0);
     }
 }
+
+pub fn init_bsp() {
+    unsafe {
+        let pc = &mut *core::ptr::addr_of_mut!(BSP);
+        let df_top = core::ptr::addr_of!(BSP_DF_STACK) as u64 + IST_STACK_SIZE as u64;
+        let nmi_top = core::ptr::addr_of!(BSP_NMI_STACK) as u64 + IST_STACK_SIZE as u64;
+        let mc_top = core::ptr::addr_of!(BSP_MC_STACK) as u64 + IST_STACK_SIZE as u64;
+        init_percpu(pc, 0, 0, df_top, nmi_top, mc_top);
+        GS_READY.store(true, Ordering::Release);
+    }
+}
+
+pub fn bsp_percpu_ptr() -> *mut PerCpu { core::ptr::addr_of_mut!(BSP) }
 
 pub fn set_kernel_stack(top: u64) {
     let pc = percpu();

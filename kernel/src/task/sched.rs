@@ -164,6 +164,13 @@ pub fn wake(t: &Arc<Task>) {
     let s = t.state();
     if s == State::Sleeping || s == State::New {
         let cur = super::current();
+        if core::ptr::eq(&**t, cur) {
+            // Waking the currently running task (e.g. timer/IRQ fired inside
+            // wait_until's Sleeping -> cond() window): mark Running so
+            // schedule() won't sleep, and never enqueue a running task on RQ.
+            t.set_state(State::Running);
+            return;
+        }
         let cur_is_idle = core::ptr::eq(cur, unsafe { IDLE });
         let now = crate::time::now();
         let cur_vr = if cur_is_idle {

@@ -57,8 +57,8 @@ pub fn irq_save() -> bool {
     f & (1 << 9) != 0
 }
 #[inline(always)]
-#[inline(always)]
 pub fn irq_enabled() -> bool { let f: u64; unsafe { asm!("pushfq; pop {}", out(reg) f, options(nomem, preserves_flags)) }; f & (1 << 9) != 0 }
+#[inline(always)]
 pub fn irq_restore(was: bool) { if was { unsafe { asm!("sti", options(nomem, nostack)) } } }
 #[inline(always)]
 pub fn irq_enable() { unsafe { asm!("sti", options(nomem, nostack)) } }
@@ -82,6 +82,8 @@ pub const MSR_SFMASK: u32 = 0xC000_0084;
 pub const MSR_FS_BASE: u32 = 0xC000_0100;
 pub const MSR_GS_BASE: u32 = 0xC000_0101;
 pub const MSR_KERNEL_GS_BASE: u32 = 0xC000_0102;
+pub const MSR_TSC_AUX: u32 = 0xC000_0103;
 pub const MSR_TSC_DEADLINE: u32 = 0x6E0;
 pub const MSR_APIC_BASE: u32 = 0x1B;
+pub const MSR_TSC_ADJUST: u32 = 0x3B;
 pub const MSR_PAT: u32 = 0x277;
