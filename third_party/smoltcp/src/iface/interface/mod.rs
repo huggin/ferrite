@@ -1128,6 +1128,15 @@ impl InterfaceInner {
             .route(dst_addr, self.now)
             .ok_or(DispatchError::NoRoute)?;
 
+        // ferrite: our own addresses and 127/8 resolve to our own hardware
+        // address with no ARP; the device loops such frames back.
+        #[cfg(feature = "proto-ipv4")]
+        if let IpAddress::Ipv4(a) = dst_addr {
+            if a.is_loopback() || self.has_ip_addr(dst_addr) {
+                return Ok((self.hardware_addr, tx_token));
+            }
+        }
+
         match self.neighbor_cache.lookup(&dst_addr, self.now) {
             NeighborAnswer::Found(hardware_addr) => return Ok((hardware_addr, tx_token)),
             NeighborAnswer::RateLimited => return Err(DispatchError::NeighborPending),
@@ -1386,6 +1395,12 @@ impl InterfaceInner {
                         Ok(())
                     }
                 } else {
+                    #[cfg(feature = "medium-ethernet")]
+                    let meta = PacketMeta {
+                        local: matches!(self.caps.medium, Medium::Ethernet)
+                            && HardwareAddress::Ethernet(dst_hardware_addr) == self.hardware_addr,
+                        ..meta
+                    };
                     tx_token.set_meta(meta);
 
                     // No fragmentation is required.

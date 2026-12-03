@@ -4,7 +4,7 @@
 //! inline after socket operations, and for received packets and smoltcp
 //! timers in `softirq()` on return to user mode and in the idle loop, never
 //! in the interrupt handler itself (see docs/research/net-plan.md).
-use alloc::{collections::BTreeMap, sync::{Arc, Weak}, vec, vec::Vec};
+use alloc::{collections::{BTreeMap, VecDeque}, sync::{Arc, Weak}, vec, vec::Vec};
 use core::any::Any;
 use core::sync::atomic::{AtomicBool, Ordering};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
@@ -42,50 +42,95 @@ const LISTEN_BUF: usize = 64 * 1024;
 
 // ---- device glue ----
 
-struct Virt(&'static NetDev);
-struct Rx(&'static NetDev);
-struct Tx(&'static NetDev, Option<u16>);
+/// The interface's device: the virtio NIC (if any) plus a loop queue for
+/// frames addressed to ourselves (127/8 and our own address). smoltcp marks
+/// those with `PacketMeta::local`; they are built straight into a loop
+/// buffer and come back on the next receive, with no checksum or
+/// segmentation work (the whole 64 KiB TSO segment is delivered as one).
+struct Virt(Option<&'static NetDev>);
+struct Loop { q: VecDeque<Vec<u8>>, free: Vec<Vec<u8>> }
+static LOOP: SpinLock<Loop> = SpinLock::new(Loop { q: VecDeque::new(), free: Vec::new() });
+const LOOP_FREE_MAX: usize = 64;
+/// Largest frame on the loop path: a 64 KiB TCP segment plus headers.
+const LOOP_FRAME: usize = 65536 + 14;
+
+enum Rx { Nic(&'static NetDev), Loop(Vec<u8>) }
+struct Tx { nic: Option<&'static NetDev>, gso: Option<u16>, local: bool }
 impl RxToken for Rx {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
-        let mut f = Some(f);
-        let mut out = None;
-        self.0.recv(|b| out = Some((f.take().unwrap())(b)));
-        out.expect("rx token without a frame")
+        match self {
+            Rx::Loop(b) => {
+                let r = f(&b);
+                let mut l = LOOP.lock();
+                if l.free.len() < LOOP_FREE_MAX { l.free.push(b); }
+                r
+            }
+            Rx::Nic(d) => {
+                let mut f = Some(f);
+                let mut out = None;
+                d.recv(|b| out = Some((f.take().unwrap())(b)));
+                out.expect("rx token without a frame")
+            }
+        }
     }
 }
 impl TxToken for Tx {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+        if self.local || self.nic.is_none() {
+            let mut b = LOOP.lock().free.pop().unwrap_or_default();
+            b.resize(len, 0);
+            let r = f(&mut b);
+            if self.local { LOOP.lock().q.push_back(b); }
+            return r;
+        }
+        let d = self.nic.unwrap();
         let mut f = Some(f);
-        match self.0.send(len, self.1, |b| (f.take().unwrap())(b)) {
+        match d.send(len, self.gso, |b| (f.take().unwrap())(b)) {
             Some(r) => r,
             // ring full after all: build into scratch and drop the frame
             None => { let mut s = vec![0u8; len]; (f.take().unwrap())(&mut s) }
         }
     }
     fn set_meta(&mut self, meta: smoltcp::phy::PacketMeta) {
-        self.1 = meta.segmentation_offload_size.map(|n| n.get());
+        self.gso = meta.segmentation_offload_size.map(|n| n.get());
+        self.local = meta.local;
     }
+}
+impl Virt {
+    fn tx(&self) -> Tx { Tx { nic: self.0, gso: None, local: false } }
+    fn has_rx(&self) -> bool { !LOOP.lock().q.is_empty() || self.0.is_some_and(|d| d.has_rx()) }
 }
 impl Device for Virt {
     type RxToken<'a> = Rx;
     type TxToken<'a> = Tx;
     fn receive(&mut self, _t: Instant) -> Option<(Rx, Tx)> {
-        if self.0.has_rx() { Some((Rx(self.0), Tx(self.0, None))) } else { None }
+        if let Some(b) = LOOP.lock().q.pop_front() { return Some((Rx::Loop(b), self.tx())) }
+        match self.0 { Some(d) if d.has_rx() => Some((Rx::Nic(d), self.tx())), _ => None }
     }
     fn transmit(&mut self, _t: Instant) -> Option<Tx> {
-        if self.0.can_send() { Some(Tx(self.0, None)) } else { None }
+        // a full NIC ring holds back loop traffic too; it drains in microseconds
+        match self.0 { Some(d) if !d.can_send() => None, _ => Some(self.tx()) }
     }
     fn capabilities(&self) -> DeviceCapabilities {
         let mut c = DeviceCapabilities::default();
         c.medium = Medium::Ethernet;
-        c.max_transmission_unit = 1514;
-        if self.0.csum {
-            // the driver leaves TCP/UDP checksums partial for the host, and
-            // the host has verified (or generated) what it delivers
-            c.checksum.tcp = smoltcp::phy::Checksum::None;
-            c.checksum.udp = smoltcp::phy::Checksum::None;
+        match self.0 {
+            Some(d) => {
+                c.max_transmission_unit = 1514;
+                if d.csum {
+                    // the driver leaves TCP/UDP checksums partial for the host, and
+                    // the host has verified (or generated) what it delivers
+                    c.checksum.tcp = smoltcp::phy::Checksum::None;
+                    c.checksum.udp = smoltcp::phy::Checksum::None;
+                }
+                if d.tso { c.segmentation.tcpv4 = core::num::NonZeroUsize::new(virtio_net::TSO_FRAME); }
+            }
+            None => {
+                // loopback only: frames never leave memory
+                c.max_transmission_unit = LOOP_FRAME;
+                c.checksum = smoltcp::phy::ChecksumCapabilities::ignored();
+            }
         }
-        if self.0.tso { c.segmentation.tcpv4 = core::num::NonZeroUsize::new(virtio_net::TSO_FRAME); }
         c
     }
 }
@@ -141,9 +186,9 @@ fn poll_locked(n: &mut Net, wake: &mut Vec<Arc<Sock>>) {
         let r = n.iface.poll(t, &mut n.dev, &mut n.set);
         if r == smoltcp::iface::PollResult::None { break }
         changed = true;
-        if !n.dev.0.has_rx() { break }
+        if !n.dev.has_rx() { break }
     }
-    if n.dev.0.has_rx() { PENDING.store(true, Ordering::Release); }
+    if n.dev.has_rx() { PENDING.store(true, Ordering::Release); }
     // reap closed orphans
     let mut i = 0;
     while i < n.orphans.len() {
@@ -167,16 +212,22 @@ fn poll_locked(n: &mut Net, wake: &mut Vec<Arc<Sock>>) {
 /// `ip=client::gw:netmask` also accepted); default is QEMU user networking.
 pub fn init(cmdline: &str) {
     virtio_net::probe();
-    let Some(dev) = virtio_net::get() else { return };
-    let dev: &'static NetDev = unsafe { &*Arc::as_ptr(dev) };
+    let dev: Option<&'static NetDev> = virtio_net::get().map(|d| unsafe { &*Arc::as_ptr(d) });
     let mut virt = Virt(dev);
-    let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(dev.mac)));
+    let mac = dev.map(|d| d.mac).unwrap_or([0x02, 0, 0, 0, 0, 1]);
+    let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
     cfg.random_seed = rand64();
     let mut iface = Interface::new(cfg, &mut virt, now());
-    let (addr, prefix, gw) = parse_ip(cmdline).unwrap_or((Ipv4Address::new(10, 0, 2, 15), 24, Some(Ipv4Address::new(10, 0, 2, 2))));
-    iface.update_ip_addrs(|a| { let _ = a.push(IpCidr::new(IpAddress::Ipv4(addr), prefix)); });
-    if let Some(g) = gw { let _ = iface.routes_mut().add_default_ipv4_route(g); }
-    crate::println!("inet: {}/{} gw {:?}", addr, prefix, gw);
+    let lo = IpCidr::new(IpAddress::Ipv4(Ipv4Address::new(127, 0, 0, 1)), 8);
+    if dev.is_some() {
+        let (addr, prefix, gw) = parse_ip(cmdline).unwrap_or((Ipv4Address::new(10, 0, 2, 15), 24, Some(Ipv4Address::new(10, 0, 2, 2))));
+        // the NIC address first: smoltcp picks the first address as the source for remote peers
+        iface.update_ip_addrs(|a| { let _ = a.push(IpCidr::new(IpAddress::Ipv4(addr), prefix)); let _ = a.push(lo); });
+        if let Some(g) = gw { let _ = iface.routes_mut().add_default_ipv4_route(g); }
+        crate::println!("inet: {}/{} gw {:?}, lo 127.0.0.1/8", addr, prefix, gw);
+    } else {
+        iface.update_ip_addrs(|a| { let _ = a.push(lo); });
+    }
     *NET.lock() = Some(Net { iface, dev: virt, set: SocketSet::new(Vec::new()), owners: BTreeMap::new(), orphans: Vec::new(), next_port: 49152 + (rand64() % 8192) as u16, deadline: u64::MAX, tcp_pool: Vec::new(), lis_pool: Vec::new() });
 }
 

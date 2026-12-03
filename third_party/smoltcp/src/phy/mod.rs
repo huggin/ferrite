@@ -181,6 +181,11 @@ pub struct PacketMeta {
     /// If `None`, no segmentation will be performed by the device.
     #[cfg(feature = "segmentation-offload")]
     pub segmentation_offload_size: Option<NonZeroU16>,
+
+    /// ferrite: the frame is addressed to this interface itself (one of its
+    /// own addresses, or 127/8); the device loops it back to its receive
+    /// side instead of putting it on the wire.
+    pub local: bool,
 }
 
 /// A description of checksum behavior for a particular protocol.

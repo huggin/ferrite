@@ -43,7 +43,7 @@ printf "UDP_RR="; netperf -H \$H -t UDP_RR -l $T -P 0 -- -o THROUGHPUT,MEAN_LATE
 echo "@@END"
 poweroff -f
 IN
-BINS="curl $PWD/$TOOLS/netperf/src/netperf $PWD/$TOOLS/iperf/src/iperf3" ./scripts/mkinitramfs.sh build/netbench/rd.cpio build/netbench/init.sh
+BINS="curl $PWD/$TOOLS/netperf/src/netperf $PWD/$TOOLS/netperf/src/netserver $PWD/$TOOLS/iperf/src/iperf3" ./scripts/mkinitramfs.sh build/netbench/rd.cpio build/netbench/init.sh
 for run in $(seq 1 $RUNS); do
   for k in $KERNELS; do
     if [ $k = linux ]; then KERNEL=/boot/vmlinuz-linux; APPEND="console=ttyS0 quiet panic=-1 ip=10.99.0.2/24,10.99.0.1 $LINUX_ARGS"
