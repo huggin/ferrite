@@ -25,8 +25,10 @@ int main(void) {
     BENCH("null syscall", 1000000, syscall(SYS_getppid));
     BENCH("clock_gettime", 1000000, { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); });
     int fd = open("/dev/null", O_WRONLY); char c = 0;
+    if (fd < 0) { perror("/dev/null"); return 1; }
     BENCH("write /dev/null", 1000000, write(fd, &c, 1));
     int zfd = open("/dev/zero", O_RDONLY);
+    if (zfd < 0) { perror("/dev/zero"); return 1; }
     BENCH("read /dev/zero", 1000000, read(zfd, &c, 1));
     int tf = open("/tmp/bench.dat", O_CREAT | O_RDWR | O_TRUNC, 0644); char page[4096] = {1};
     for (int i = 0; i < 256; i++) write(tf, page, 4096);
