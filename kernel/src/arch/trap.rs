@@ -23,6 +23,7 @@ impl TrapFrame {
 macro_rules! stubs {
     ($($n:literal $e:literal),*) => {
         global_asm!(
+            ".text",
             $(
                 concat!(".global isr", $n, "\nisr", $n, ":\n"),
                 concat!(".if ", $e, "\n push 0\n.endif\n"),
@@ -42,6 +43,7 @@ stubs!(0 1,1 1,2 1,3 1,4 1,5 1,6 1,7 1,8 0,9 1,10 0,11 0,12 0,13 0,14 0,15 1,
        240 1,241 1,242 1,243 1,244 1,245 1,246 1,247 1,248 1,249 1,250 1,251 1,252 1,253 1,254 1,255 1);
 
 global_asm!(r#"
+.text
 .global trap_common
 trap_common:
     testb $3, 24(%rsp)

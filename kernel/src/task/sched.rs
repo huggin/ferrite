@@ -20,6 +20,7 @@ pub fn set_need_resched() { NEED_RESCHED.store(true, Ordering::Relaxed); }
 pub fn need_resched() -> bool { NEED_RESCHED.load(Ordering::Relaxed) }
 
 global_asm!(r#"
+.text
 .global switch_stack
 switch_stack:
     push %rbp

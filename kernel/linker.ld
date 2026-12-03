@@ -30,7 +30,7 @@ SECTIONS {
     *(.got .got.*)
   } :data
   . = ALIGN(4096);
-  .bss.boot (NOLOAD) : AT(ADDR(.bss.boot) - KVMA) { *(.bss.boot) } :data
+  .noinit (NOLOAD) : AT(ADDR(.noinit) - KVMA) { *(.noinit) } :data
   .bss (NOLOAD) : AT(ADDR(.bss) - KVMA) {
     __bss_start = .;
     *(.bss .bss.*)

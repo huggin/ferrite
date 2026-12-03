@@ -6,6 +6,7 @@ use super::cpu::*;
 use super::gdt::{KCS, UCS32};
 
 global_asm!(r#"
+.text
 .global syscall_entry
 syscall_entry:
     swapgs

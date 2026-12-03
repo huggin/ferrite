@@ -110,7 +110,7 @@ boot_gdtr:
     .word boot_gdtr - boot_gdt - 1
     .quad boot_gdt - KVMA
 
-.section .bss.boot, "aw", @nobits
+.section .noinit, "aw", @nobits
 .balign 4096
 boot_pd:
     .skip 4096 * 4
@@ -119,6 +119,7 @@ boot_stack_bottom:
     .skip 65536
 .global boot_stack_top
 boot_stack_top:
+.text
 "#,
     options(att_syntax)
 );

@@ -198,7 +198,8 @@ pub fn exception(f: &mut TrapFrame) {
 }
 fn simd_code() -> i32 { 7 } // FPE_FLTINV approximation
 
-const FRAME_FP_SIZE: u64 = 512;
+const FP_XSTATE_MAGIC1: u32 = 0x4650_5853;
+const FP_XSTATE_MAGIC2: u32 = 0x4650_5845;
 
 /// Deliver one pending signal. Returns true if something was done.
 pub fn deliver(f: &mut TrapFrame) -> bool {
@@ -279,10 +280,18 @@ fn setup_frame(cur: &Task, f: &mut TrapFrame, sig: u32, act: &SigAction, info: &
         sp -= 128; // red zone
     }
     // FP state
-    sp = (sp - FRAME_FP_SIZE) & !63;
+    // FP state: full XSAVE image + MAGIC2 trailer, described in sw_reserved (Linux layout)
+    let xs = super::xsave_size();
+    sp = (sp - xs as u64 - 4) & !63;
     let fp_addr = sp;
     cur.save_user_state();
-    uaccess::copy_to_user(fp_addr, unsafe { &(*cur.fpu.get()).0 })?;
+    let mut img = unsafe { (*cur.fpu.get()).clone() };
+    img.0[464..468].copy_from_slice(&FP_XSTATE_MAGIC1.to_ne_bytes());
+    img.0[468..472].copy_from_slice(&((xs + 4) as u32).to_ne_bytes());
+    img.0[472..480].copy_from_slice(&super::XCR0.to_ne_bytes());
+    img.0[480..484].copy_from_slice(&(xs as u32).to_ne_bytes());
+    uaccess::copy_to_user(fp_addr, &img.0[..xs])?;
+    uaccess::copy_to_user(fp_addr + xs as u64, &FP_XSTATE_MAGIC2.to_ne_bytes())?;
     // rt_sigframe: pretcode(8) + ucontext(304) + siginfo(128)
     const FRAME: u64 = 8 + 304 + 128;
     sp = ((sp - FRAME) & !15) - 8;
@@ -291,7 +300,7 @@ fn setup_frame(cur: &Task, f: &mut TrapFrame, sig: u32, act: &SigAction, info: &
     put(&mut b, 0, act.restorer);
     // ucontext at 8
     let uc = 8;
-    put(&mut b, uc, 2 | 4); // UC_SIGCONTEXT_SS | UC_STRICT_RESTORE_SS
+    put(&mut b, uc, 1 | 2 | 4); // UC_FP_XSTATE | UC_SIGCONTEXT_SS | UC_STRICT_RESTORE_SS
     put(&mut b, uc + 8, 0);
     put(&mut b, uc + 16, alt.0);
     b[uc + 24..uc + 28].copy_from_slice(&(if on_alt { 1i32 } else if alt.1 == 0 { 2 } else { 0 }).to_ne_bytes());
@@ -353,11 +362,24 @@ pub fn sigreturn(f: &mut TrapFrame) -> KResult<u64> {
     f.ss = crate::arch::gdt::UDS as u64;
     let fp = get(sc + 184);
     if fp != 0 {
-        let mut area = FpuArea([0; 512]);
-        uaccess::copy_from_user(&mut area.0, fp)?;
-        // sanitize MXCSR reserved bits
+        let xs = super::xsave_size();
+        let mut area = FpuArea::initial();
+        uaccess::copy_from_user(&mut area.0[..512], fp)?;
+        let magic1 = u32::from_ne_bytes(area.0[464..468].try_into().unwrap());
+        if magic1 == FP_XSTATE_MAGIC1 {
+            uaccess::copy_from_user(&mut area.0[512..xs], fp + 512)?;
+        } else {
+            // legacy-only image: mark x87+SSE present, AVX in init state
+            area.0[512..xs].fill(0);
+            area.0[512..520].copy_from_slice(&3u64.to_ne_bytes());
+        }
+        // sanitize: MXCSR reserved bits, XSAVE header (xstate_bv within XCR0, no compaction, reserved zero)
         let mx = u32::from_ne_bytes(area.0[24..28].try_into().unwrap()) & 0xffff;
         area.0[24..28].copy_from_slice(&mx.to_ne_bytes());
+        let bv = u64::from_ne_bytes(area.0[512..520].try_into().unwrap()) & super::XCR0;
+        area.0[512..576].fill(0);
+        area.0[512..520].copy_from_slice(&bv.to_ne_bytes());
+        area.0[464..512].fill(0);
         unsafe { *cur.fpu.get() = area; }
         cur.restore_user_state();
     }

@@ -55,9 +55,11 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     arch::trap::init();
     arch::syscall::init();
     cpu_features();
+    task::fpu_init();
     time::init();
     random::init();
     mm::vm::init();
+    vdso::init();
     let (ioapic, cpus) = bootinfo::madt(bi.rsdp);
     irq::init(ioapic);
     let (np, nf) = mm::frame::stats();

@@ -26,16 +26,35 @@ pub const KSTACK_SIZE: u64 = 4096 << KSTACK_ORDER;
 #[repr(u32)]
 pub enum State { New = 0, Runnable = 1, Running = 2, Sleeping = 3, Stopped = 4, Dead = 5 }
 
+/// XSAVE area (standard format). x87 + SSE + AVX on Raptor Lake = 832 bytes.
+pub const XSAVE_MAX: usize = 1024;
 #[repr(C, align(64))]
-pub struct FpuArea(pub [u8; 512]);
+#[derive(Clone)]
+pub struct FpuArea(pub [u8; XSAVE_MAX]);
 impl FpuArea {
+    /// All components in their init state (xstate_bv = 0); legacy fields set
+    /// so the area is also valid if read as an FXSAVE image.
     pub fn initial() -> Self {
-        let mut a = FpuArea([0; 512]);
+        let mut a = FpuArea([0; XSAVE_MAX]);
         a.0[0..2].copy_from_slice(&0x37fu16.to_le_bytes());
         a.0[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
         a.0[28..32].copy_from_slice(&0xffffu32.to_le_bytes());
         a
     }
+}
+
+static XSAVE_SIZE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(512);
+pub const XCR0: u64 = 0b111; // x87 | SSE | AVX
+pub fn xsave_size() -> usize { XSAVE_SIZE.load(Ordering::Relaxed) }
+/// Enable XSAVE with x87/SSE/AVX for user space.
+pub fn fpu_init() {
+    unsafe {
+        cpu::write_cr4(cpu::read_cr4() | (1 << 18));
+        core::arch::asm!("xsetbv", in("ecx") 0u32, in("eax") XCR0 as u32, in("edx") 0u32, options(nostack));
+    }
+    let (_, ebx, _, _) = cpu::cpuid(0xd, 0);
+    assert!(ebx as usize <= XSAVE_MAX);
+    XSAVE_SIZE.store(ebx as usize, Ordering::Relaxed);
 }
 
 pub struct FsCtx { pub cwd: Arc<dyn Inode>, pub cwd_path: Vec<u8>, pub umask: u32 }
@@ -136,14 +155,14 @@ impl Task {
 
     pub fn save_user_state(&self) {
         unsafe {
-            core::arch::asm!("fxsave64 [{}]", in(reg) self.fpu.get(), options(nostack));
+            core::arch::asm!("xsaveopt64 [{}]", in(reg) self.fpu.get(), in("eax") XCR0 as u32, in("edx") 0u32, options(nostack));
             self.fs_base.store(cpu::rdmsr(cpu::MSR_FS_BASE), Ordering::Relaxed);
             self.gs_base.store(cpu::rdmsr(cpu::MSR_KERNEL_GS_BASE), Ordering::Relaxed);
         }
     }
     pub fn restore_user_state(&self) {
         unsafe {
-            core::arch::asm!("fxrstor64 [{}]", in(reg) self.fpu.get(), options(nostack));
+            core::arch::asm!("xrstor64 [{}]", in(reg) self.fpu.get(), in("eax") XCR0 as u32, in("edx") 0u32, options(nostack));
             cpu::wrmsr(cpu::MSR_FS_BASE, self.fs_base.load(Ordering::Relaxed));
             cpu::wrmsr(cpu::MSR_KERNEL_GS_BASE, self.gs_base.load(Ordering::Relaxed));
         }

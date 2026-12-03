@@ -7,6 +7,7 @@ use crate::errno::*;
 use super::USER_END;
 
 global_asm!(r#"
+.text
 .global uaccess_copy
 uaccess_copy:
     mov %rdx, %rcx

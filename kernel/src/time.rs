@@ -88,6 +88,7 @@ pub fn realtime() -> u64 {
 }
 pub fn set_realtime(ns: u64) {
     REALTIME_ADJ.store(ns.wrapping_sub(BOOT_EPOCH_NS.load(Ordering::Relaxed)).wrapping_sub(now()), Ordering::Relaxed);
+    crate::vdso::update();
 }
 pub fn tsc0() -> u64 { TSC0.load(Ordering::Relaxed) }
 pub fn mult() -> u64 { MULT.load(Ordering::Relaxed) }
