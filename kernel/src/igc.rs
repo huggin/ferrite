@@ -711,6 +711,15 @@ impl Nic for Igc {
         q.reclaim();
         q.free > 3 && !q.small_free.is_empty() && !q.big_free.is_empty()
     }
+
+    /// Frames still queued on the card: TCP autocorking holds small writes
+    /// back while this is true (inet::cork).
+    fn tx_busy(&self) -> bool {
+        if self.dead.load(Ordering::Relaxed) || !self.tx_on() { return false }
+        let mut q = self.tx.lock();
+        q.reclaim();
+        q.pkts[q.clean].is_some()
+    }
 }
 
 pub fn probe(cmdline: &str) {
