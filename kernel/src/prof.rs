@@ -9,15 +9,15 @@ pub const ON: bool = cfg!(feature = "prof");
 #[repr(usize)]
 pub enum P {
     Send, Recv, Blocked, Poll, IfacePoll, PollWake, Softirq, SchedPre, SchedPost, Wake,
-    UdpRecvCopy, TcpRecvCopy, TcpSendCopy, RecvFlush, SendFlush, Mask, Preempt, Respin, LoopTx, LoopRx, PollDelay,
+    UdpRecvCopy, TcpRecvCopy, TcpSendCopy, RecvFlush, SendFlush, Mask, Preempt, Respin, LoopTx, LoopRx, PollDelay, NicTx, NicRx,
 }
-const NAMES: [&str; 21] = [
+const NAMES: [&str; 23] = [
     "inet send", "inet recv", "  blocked in recv/send", "poll", "  iface.poll", "  wake sockets", "softirq poll",
     "schedule before switch", "schedule after switch", "sched::wake", "udp recv copy", "tcp recv copy", "tcp send copy",
-    "flush after recv", "flush after send", "socket poll mask", "preempt on return to user", "woken, condition still false", "loop frame build (tx)", "loop frame process (rx)", "poll_delay",
+    "flush after recv", "flush after send", "socket poll mask", "preempt on return to user", "woken, condition still false", "loop frame build (tx)", "loop frame process (rx)", "poll_delay", "nic frames sent (bytes in ns column)", "nic frames received (bytes)",
 ];
-static CYC: [AtomicU64; 21] = [const { AtomicU64::new(0) }; 21];
-static CNT: [AtomicU64; 21] = [const { AtomicU64::new(0) }; 21];
+static CYC: [AtomicU64; 23] = [const { AtomicU64::new(0) }; 23];
+static CNT: [AtomicU64; 23] = [const { AtomicU64::new(0) }; 23];
 /// TSC when the outgoing task entered switch_stack.
 pub static SWITCH_AT: AtomicU64 = AtomicU64::new(0);
 

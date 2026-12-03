@@ -158,7 +158,9 @@ impl NetDev {
         // descriptor ids and buffers need not match after reordering: remap
         if nid != id { g.rxb.pa.swap(nid as usize, id as usize); }
         g.rx_unkicked += 1;
-        if g.rx_unkicked >= 64 { g.rx.kick(); g.rx_unkicked = 0; }
+        // refilled buffers reach the device in batches of 8; holding them for
+        // a whole poll starved the ring and the host dropped packets
+        if g.rx_unkicked >= 8 { g.rx.kick(); g.rx_unkicked = 0; }
         Some(r)
     }
 

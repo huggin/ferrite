@@ -35,6 +35,8 @@ const POLLRDNORM: u32 = 0x40; const POLLWRNORM: u32 = 0x100; const POLLRDHUP: u3
 /// Default TCP buffer per direction. 256 KiB capped vhost throughput at
 /// ~60 Gbit/s (window-limited); 1 MiB reached ~87 and 4 MiB gave no more.
 const TCP_BUF: usize = 1024 * 1024;
+/// Receive buffer per connection (the window a peer can fill).
+const TCP_RCVBUF: usize = 1024 * 1024;
 const UDP_PKTS: usize = 64;
 const UDP_BUF: usize = 256 * 1024;
 const LISTEN_POOL: usize = 8;
@@ -68,7 +70,7 @@ impl RxToken for Rx {
             Rx::Nic(d) => {
                 let mut f = Some(f);
                 let mut out = None;
-                d.recv(&mut |b| out = Some((f.take().unwrap())(b)));
+                d.recv(&mut |b| { crate::prof::add(crate::prof::P::NicRx, b.len() as u64); out = Some((f.take().unwrap())(b)) });
                 out.expect("rx token without a frame")
             }
         }
@@ -84,6 +86,7 @@ impl TxToken for Tx {
             return r;
         }
         let d = self.nic.unwrap();
+        crate::prof::add(crate::prof::P::NicTx, len as u64);
         let mut f = Some(f);
         let mut out = None;
         if !d.send(len, self.gso, &mut |b| out = Some((f.take().unwrap())(b))) {
@@ -268,7 +271,7 @@ fn tcp_new(n: &mut Net, rb: usize, sb: usize) -> tcp::Socket<'static> {
 }
 
 fn tcp_alloc(n: &mut Net, rb: usize, sb: usize) -> tcp::Socket<'static> {
-    let pool = if rb == TCP_BUF && sb == TCP_BUF { Some(&mut n.tcp_pool) } else if rb == LISTEN_BUF && sb == LISTEN_BUF { Some(&mut n.lis_pool) } else { None };
+    let pool = if rb == TCP_RCVBUF && sb == TCP_BUF { Some(&mut n.tcp_pool) } else if rb == LISTEN_BUF && sb == LISTEN_BUF { Some(&mut n.lis_pool) } else { None };
     if let Some(mut s) = pool.and_then(|p| p.pop()) {
         s.set_nagle_enabled(true);
         s.set_keep_alive(None);
@@ -284,7 +287,7 @@ fn retire(n: &mut Net, h: SocketHandle) {
     if let smoltcp::socket::Socket::Tcp(mut t) = n.set.remove(h) {
         t.abort(); // Closed; connect/listen reset the rest on reuse
         let (r, w) = (t.recv_capacity(), t.send_capacity());
-        let pool = if r == TCP_BUF && w == TCP_BUF { &mut n.tcp_pool } else if r == LISTEN_BUF && w == LISTEN_BUF { &mut n.lis_pool } else { return };
+        let pool = if r == TCP_RCVBUF && w == TCP_BUF { &mut n.tcp_pool } else if r == LISTEN_BUF && w == LISTEN_BUF { &mut n.lis_pool } else { return };
         if pool.len() < POOL_MAX { pool.push(t); }
     }
 }
@@ -365,7 +368,7 @@ impl Sock {
         let wq = Arc::new(WaitQueue::new());
         Arc::new_cyclic(|me| Sock {
             v6, ty,
-            st: SpinLock::new(St { keepidle: 7200, rcvbuf: TCP_BUF as i32, sndbuf: TCP_BUF as i32, ..Default::default() }),
+            st: SpinLock::new(St { keepidle: 7200, rcvbuf: TCP_RCVBUF as i32, sndbuf: TCP_BUF as i32, ..Default::default() }),
             wq: wq.clone(), waker: core::task::Waker::from(wq), ino: crate::fs::alloc_ino(), me: me.clone(),
         })
     }
@@ -652,7 +655,7 @@ impl Sock {
         while st.listen.len() < want {
             let h = with(|n| -> KResult<SocketHandle> {
                 let mut s = tcp_new(n, LISTEN_BUF, LISTEN_BUF);
-                s.set_window_capacity(TCP_BUF);
+                s.set_window_capacity(TCP_RCVBUF);
                 s.listen(ep).map_err(|_| EADDRINUSE)?;
                 let h = n.set.add(s);
                 self.register(n, h);
@@ -679,7 +682,7 @@ impl Sock {
             let ep = st.local.unwrap();
             if let Ok(Ok(nh)) = with(|n| -> KResult<SocketHandle> {
                 let mut s = tcp_new(n, LISTEN_BUF, LISTEN_BUF);
-                s.set_window_capacity(TCP_BUF);
+                s.set_window_capacity(TCP_RCVBUF);
                 s.listen(ep).map_err(|_| EADDRINUSE)?;
                 let h = n.set.add(s);
                 self.register(n, h);

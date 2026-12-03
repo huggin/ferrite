@@ -797,7 +797,10 @@ impl<'a> Socket<'a> {
         let next_ack = self.remote_seq_no + self.rx_buffer.len();
 
         let last_win = (self.remote_last_win as usize) << self.remote_win_shift;
-        let last_win_adjusted = last_ack + last_win - next_ack;
+        // ferrite: data may now arrive past the last advertised edge (see
+        // process), so the remaining old window can be zero
+        let last_edge = last_ack + last_win;
+        let last_win_adjusted = if last_edge > next_ack { last_edge - next_ack } else { 0 };
 
         Some(u16::try_from(last_win_adjusted >> self.remote_win_shift).unwrap_or(u16::MAX))
     }
@@ -1732,7 +1735,14 @@ impl<'a> Socket<'a> {
 
         let window_start = self.remote_seq_no + self.rx_buffer.len();
         let window_end = if let Some(last_ack) = self.remote_last_ack {
-            last_ack + ((self.remote_last_win as usize) << self.remote_win_shift)
+            // ferrite: accept what fits in the buffer, not only what fits
+            // under the last advertised edge. Rounding the window down to the
+            // scale unit moves that edge left by up to 2^shift - 1 bytes when
+            // the ACK point advances; a peer that had already sent up to the
+            // old edge lost those bytes here, and each loss cost it a
+            // retransmit and a halved congestion window.
+            let advertised = last_ack + ((self.remote_last_win as usize) << self.remote_win_shift);
+            advertised.max(window_start + self.rx_buffer.window())
         } else {
             window_start
         };
