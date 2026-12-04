@@ -7,11 +7,13 @@ extern crate alloc;
 #[macro_use]
 mod console;
 mod arch;
+mod blk;
 mod bootinfo;
 mod errno;
 mod fb;
 mod fb_font;
 mod fs;
+mod input;
 mod irq;
 mod mm;
 mod net;
@@ -32,6 +34,7 @@ mod sysfs;
 mod task;
 mod time;
 mod tty;
+mod usb;
 mod vdso;
 
 use alloc::sync::Arc;
@@ -77,6 +80,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     syscall::fs::set_devtmpfs(devdir.clone());
     sysfs::init();
     pci::sysfs(&sysfs::root());
+    usb::init();
     inet::init(bi.cmdline);
     if bi.cmdline.split(' ').any(|a| a == "strace") { syscall::STRACE.store(true, core::sync::atomic::Ordering::Relaxed); }
     if bi.initrd.1 > 0 {

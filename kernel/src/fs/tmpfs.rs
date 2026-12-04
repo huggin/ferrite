@@ -673,7 +673,11 @@ impl Inode for DevNode {
     fn stat(&self) -> Stat { self.meta.read().stat(0) }
     fn open_target(self: Arc<Self>) -> Option<KResult<Arc<dyn Inode>>> {
         let m = self.meta.read();
-        if m.mode & S_IFMT == S_IFCHR { Some(super::dev::open_chr(m.rdev)) } else { Some(Err(ENXIO)) }
+        match m.mode & S_IFMT {
+            S_IFCHR => Some(super::dev::open_chr(m.rdev)),
+            S_IFBLK => Some(crate::blk::open_blk(m.rdev)),
+            _ => Some(Err(ENXIO)),
+        }
     }
     meta_ops!();
 }
