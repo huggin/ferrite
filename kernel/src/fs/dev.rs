@@ -70,9 +70,22 @@ pub fn open_chr(rdev: u64) -> KResult<Arc<dyn Inode>> {
         (1, 9) => Ok(MEMDEVS.get()[4].clone()),
         (5, 0) => crate::tty::open_ctty(),
         (5, 1) | (4, 64) => Ok(crate::tty::console()),
-        _ => Err(ENXIO),
+        _ => match CHRDEVS.lock().iter().find(|c| c.0 == maj) { Some(c) => (c.2)(rdev), None => Err(ENXIO) },
     }
 }
+
+/// Character-device majors registered by drivers outside fs/ (Linux's
+/// register_chrdev): (major, name for /proc/devices, open: rdev -> inode).
+pub type ChrOpen = fn(u64) -> KResult<Arc<dyn Inode>>;
+static CHRDEVS: crate::sync::SpinLock<alloc::vec::Vec<(u64, &'static str, ChrOpen)>> = crate::sync::SpinLock::new(alloc::vec::Vec::new());
+static DEVDIR: crate::sync::Once<Arc<TmpDir>> = crate::sync::Once::new();
+pub fn register_chrdev(major: u64, name: &'static str, open: ChrOpen) { CHRDEVS.lock().push((major, name, open)); }
+/// "major name" lines for /proc/devices.
+pub fn chrdev_lines() -> alloc::string::String {
+    CHRDEVS.lock().iter().map(|c| alloc::format!("{:3} {}\n", c.0, c.1)).collect()
+}
+/// Create a node in devtmpfs, as a driver's device_create would.
+pub fn mknod(name: &[u8], mode: u32, rdev: u64) -> KResult<()> { DEVDIR.get().create(name, mode, rdev).map(|_| ()) }
 
 /// `/dev/console` alias wrapping `tty::console()` with its own (dev, ino, rdev=5:1)
 /// so `stat("/dev/console")` matches `fstat(open("/dev/console"))` (needed by `ttyname(3)`).
@@ -90,6 +103,7 @@ impl Inode for ConsoleDev {
 }
 
 pub fn init(devdir: &Arc<TmpDir>) {
+    DEVDIR.set(devdir.clone());
     MEMDEVS.set([0u8, 1, 2, 3, 4].map(|k| Arc::new(Mem { kind: k, ino: alloc_ino() }) as Arc<dyn Inode>));
     for (name, rdev) in [("null", mkdev(1, 3)), ("zero", mkdev(1, 5)), ("full", mkdev(1, 7)), ("random", mkdev(1, 8)),
                          ("urandom", mkdev(1, 9)), ("tty", mkdev(5, 0)), ("ttyS0", mkdev(4, 64))] {

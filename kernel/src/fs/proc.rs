@@ -72,6 +72,10 @@ impl Inode for ProcComm {
     fn fs_magic(&self) -> u64 { PROC_MAGIC }
 }
 
+/// Top-level entries drivers add (Linux's proc_mkdir("driver/...")).
+static EXTRA: crate::sync::SpinLock<Vec<(&'static str, Arc<dyn Inode>)>> = crate::sync::SpinLock::new(Vec::new());
+pub fn register_root_entry(name: &'static str, node: Arc<dyn Inode>) { EXTRA.lock().push((name, node)); }
+
 /// A directory whose entries are computed.
 pub struct ProcDir { ino: u64, kind: DirKind, parent: Option<Arc<dyn Inode>> }
 #[derive(Clone)]
@@ -83,6 +87,7 @@ impl ProcDir {
             DirKind::Root => {
                 let mut v: Vec<Vec<u8>> = ["self", "thread-self", "meminfo", "cpuinfo", "uptime", "loadavg", "mounts", "filesystems", "version", "stat", "sys", "cmdline", "devices", "modules", "kmsg"]
                     .iter().map(|s| s.as_bytes().to_vec()).collect();
+                for e in EXTRA.lock().iter() { v.push(e.0.as_bytes().to_vec()); }
                 for p in process::all_procs() { v.push(format!("{}", p.pid).into_bytes()); }
                 v
             }
@@ -147,11 +152,11 @@ impl Inode for ProcDir {
                             crate::time::boot_epoch_ns() / 1_000_000_000, task::all_tids().len(), task::sched::nr_running() + 1));
                         Ok(s.into_bytes())
                     })),
-                    "devices" => ProcFile::new(0o444, Box::new(|| Ok(b"Character devices:\n  1 mem\n  4 /dev/vc/0\n  4 tty\n  4 ttyS\n  5 /dev/tty\n  5 /dev/console\n\nBlock devices:\n".to_vec()))),
+                    "devices" => ProcFile::new(0o444, Box::new(|| Ok(format!("Character devices:\n  1 mem\n  4 /dev/vc/0\n  4 tty\n  4 ttyS\n  5 /dev/tty\n  5 /dev/console\n{}\nBlock devices:\n", super::dev::chrdev_lines()).into_bytes()))),
                     "modules" => ProcFile::new(0o444, Box::new(|| Ok(Vec::new()))),
                     "kmsg" => ProcFile::new(0o400, Box::new(|| Ok(Vec::new()))),
                     "sys" => dir(DirKind::Sys(&["kernel", "vm", "fs", "net"]), me),
-                    _ => return Err(ENOENT),
+                    _ => return EXTRA.lock().iter().find(|e| e.0 == s).map(|e| e.1.clone()).ok_or(ENOENT),
                 })
             }
             DirKind::Pid(pid) => {
