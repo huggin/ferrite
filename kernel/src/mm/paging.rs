@@ -23,10 +23,16 @@ unsafe extern "C" { static boot_pml4: [u64; 512]; static mut boot_pd: [u64; 2048
 
 // ---- PCIDs: one per address space, so context switches keep the TLB ----
 static PCIDS: crate::sync::SpinLock<[u64; 64]> = crate::sync::SpinLock::new([0; 64]);
+static HAS_PCID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static HAS_INVPCID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 pub const CR3_NOFLUSH: u64 = 1 << 63;
+
+#[inline(always)]
+pub fn has_pcid() -> bool { HAS_PCID.load(core::sync::atomic::Ordering::Relaxed) }
 
 /// Allocate a PCID (1..4095). Its old TLB entries, if any, are flushed.
 pub fn alloc_pcid() -> u16 {
+    if !has_pcid() { return 0 }
     let mut b = PCIDS.lock();
     for w in 0..64 {
         if b[w] != u64::MAX {
@@ -42,8 +48,16 @@ pub fn alloc_pcid() -> u16 {
 }
 pub fn free_pcid(id: u16) { if id != 0 { PCIDS.lock()[id as usize / 64] &= !(1 << (id % 64)); } }
 pub fn invpcid_single(id: u16) {
-    let desc: [u64; 2] = [id as u64, 0];
-    unsafe { core::arch::asm!("invpcid {}, [{}]", in(reg) 1u64, in(reg) &desc, options(nostack)) };
+    if HAS_INVPCID.load(core::sync::atomic::Ordering::Relaxed) {
+        let desc: [u64; 2] = [id as u64, 0];
+        unsafe { core::arch::asm!("invpcid {}, [{}]", in(reg) 1u64, in(reg) &desc, options(nostack)) };
+    } else {
+        // Fallback for CPUs without INVPCID (e.g. QEMU TCG): reload CR3 to flush non-global TLB
+        unsafe {
+            let cr3 = cpu::read_cr3();
+            cpu::write_cr3(cr3 & !CR3_NOFLUSH);
+        }
+    }
 }
 
 fn overlaps_any(lo: u64, hi: u64, ranges: &[(u64, u64)]) -> bool {
@@ -101,13 +115,22 @@ pub fn init(max_phys: u64, ram: &[(u64, u64)], acpi: &[(u64, u64)], initrd: (u64
         t[i] = p | P | W;
     }
     unsafe {
+        // Detect PCID (CPUID.1:ECX[17]) and INVPCID (CPUID.7.0:EBX[10]) once on BSP.
+        let (_, _, ecx1, _) = cpu::cpuid(1, 0);
+        let (_, ebx7, _, _) = cpu::cpuid(7, 0);
+        let pcid_ok = (ecx1 & (1 << 17)) != 0;
+        let invpcid_ok = (ebx7 & (1 << 10)) != 0;
+        HAS_PCID.store(pcid_ok, core::sync::atomic::Ordering::Relaxed);
+        HAS_INVPCID.store(invpcid_ok, core::sync::atomic::Ordering::Relaxed);
         // kernel image window: global pages
         let pd = &mut *core::ptr::addr_of_mut!(boot_pd);
         for e in pd[..1024].iter_mut() { *e |= G; }
         KERNEL_PML4 = pml4;
         cpu::write_cr3(pml4);
         PCIDS.lock()[0] |= 1;
-        cpu::write_cr4(cpu::read_cr4() | (1 << 17)); // PCIDE
+        if pcid_ok {
+            cpu::write_cr4(cpu::read_cr4() | (1 << 17)); // PCIDE
+        }
     }
 }
 

@@ -69,6 +69,8 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     mm::vm::init();
     vdso::init();
     let (ioapic, cpus) = bootinfo::madt(bi.rsdp);
+    power::init(bi.rsdp);
+    bootinfo::disable_vtd_pmr(bi.rsdp);
     irq::init(ioapic);
     arch::smp::init(&cpus);
     console::port80(0x30);
@@ -116,6 +118,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     idle.set_state(task::State::Running);
     task::sched::init_idle(idle);
     task::sched::start_aps(idle_proc, idle_fs, kmm);
+    task::kthread::init();
 
     #[cfg(feature = "nvidia")]
     if bi.cmdline.split(' ').any(|a| a == "nvidia") { nvidia::init(); }

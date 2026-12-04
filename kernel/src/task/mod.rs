@@ -5,6 +5,7 @@ pub mod signal;
 pub mod exec;
 pub mod process;
 pub mod futex;
+pub mod kthread;
 
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
@@ -291,6 +292,24 @@ impl Task {
             let s = sp as *mut u64;
             for i in 0..6 { *s.add(i) = 0; }
             *s.add(6) = sched::task_entry as *const () as usize as u64;
+            *self.ctx_rsp.get() = sp;
+        }
+    }
+
+    /// Prepare the kernel stack so the first switch lands in `kthread_trampoline`,
+    /// running `entry(arg)` directly in kernel mode.
+    pub fn prime_kthread(&self, entry: extern "C" fn(u64) -> !, arg: u64) {
+        let top = self.kstack_top() - 16; // 16-byte aligned top
+        let sp = top - 8 * 7;
+        unsafe {
+            let s = sp as *mut u64;
+            *s.add(0) = 0; // r15
+            *s.add(1) = 0; // r14
+            *s.add(2) = 0; // r13
+            *s.add(3) = entry as *const () as usize as u64; // r12
+            *s.add(4) = arg; // rbx
+            *s.add(5) = 0; // rbp
+            *s.add(6) = sched::kthread_trampoline as *const () as usize as u64;
             *self.ctx_rsp.get() = sp;
         }
     }
