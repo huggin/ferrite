@@ -1,6 +1,6 @@
 # Bare-metal boot plan (research and critique, 2026-12-03)
 
-**Recommendation:** a small Rust UEFI loader (uefi-rs, about 300–400 lines), launched as a one-shot systemd-boot entry. It hands ferrite the same `start_info` struct as PVH plus the GOP framebuffer. kexec is rejected for anything that touches the GPU.
+**Recommendation:** a small Rust UEFI loader (uefi-rs; built as `loader/`, about 900 lines with zstd support), launched as a one-shot systemd-boot entry. It hands ferrite the same `start_info` struct as PVH plus the GOP framebuffer. kexec is rejected for anything that touches the GPU.
 
 ## Host facts (read-only inspection)
 
@@ -38,7 +38,7 @@ Ferrite must never call `SetVariable` and never write the ESP.
 
 | Stage | Work | Test |
 |---|---|---|
-| 0 | Loader and 64-bit entry, tested in QEMU with OVMF and 64 GB of RAM | Suite passes under OVMF and PVH |
+| 0 | Loader and PVH entry, tested in QEMU with OVMF | Done 2026-12-04: suite passes under OVMF and PVH (see below) |
 | 1 | Bare-metal hello | Banner on screen; reset returns to Arch |
 | 2 | Panic path | Panic visible; ring replayed at next boot |
 | 3 | ACPI and timers; IOMMU protected-memory regions cleared | Ticks |
@@ -51,3 +51,89 @@ Ferrite must never call `SetVariable` and never write the ESP.
 - `bootctl set-oneshot` before each test boot.
 - Any BIOS change.
 - Each reboot.
+
+## Stage 0 status (2026-12-04)
+
+### How the loader boots ferrite
+
+`loader/` is a UEFI application (Rust, uefi-rs 0.41, ruzstd 0.9). systemd-boot starts it; it reads `\EFI\ferrite\` on the same volume and enters the kernel through the PVH entry that QEMU's `-kernel` uses, so the kernel needs no UEFI code.
+
+| Step | What the loader does |
+|---|---|
+| Files | Reads `ferrite` (kernel ELF), `initramfs.cpio.zst` or else `initramfs.cpio`, and `cmdline.txt`. Reads print their time and MB/s. |
+| Kernel | Allocates the exact physical pages of the PT_LOAD segments (today 0x200000–0x3d1000) with AllocatePages(AllocateAddress). If the firmware holds any of them, it prints the firmware's map for that range and returns to systemd-boot after 15 s. The entry point comes from the Xen ELF note of type 18. |
+| Initramfs | A `.zst` file is decompressed before ExitBootServices, straight into allocated pages. The plain cpio goes below 4 GiB if it fits there, else into the lowest free range above 4 GiB. |
+| start_info | PVH `hvm_start_info` (magic 0x336ec578, version 1) with the cmdline, one module, the ACPI 2.0 RSDP and an E820 map converted from the UEFI map. Free, boot-services and loader memory become RAM (1); ACPI reclaim becomes 3, ACPI NVS 4, unusable 5, and everything else 2. The pages holding start_info and the cmdline are marked reserved, because the kernel keeps a pointer into the cmdline for its whole life. |
+| Framebuffer | Keeps the firmware's GOP mode and appends `efifb=<base>,<width>,<height>,<stride px>,<bgrx\|rgbx>` to the cmdline. It prints every GOP handle's mode. |
+| Hand-off | ExitBootServices, retried once with a fresh map key, then a trampoline page below 4 GiB. The trampoline switches to compatibility mode, turns paging off, clears EFER.LME, sets CR4=0 and CR0=PE\|ET, and jumps to the entry with EBX = start_info. One line goes to COM1 just before the jump. |
+
+The loader never calls SetVariable and never writes to a disk. It disarms the boot manager's 5-minute watchdog.
+
+### What QEMU with OVMF has proven
+
+Commands, run from the repo root (pin with `taskset -c 0-7` on the shared box):
+
+```sh
+./scripts/ovmf-boot.sh -m 4G --smp 4 build/cmp/tests.cpio    # one boot, serial on stdio
+OVMF=1 ./scripts/compare.sh                                   # the suite, both kernels under OVMF
+INITRD=build/devroot/initramfs.cpio.zst ./scripts/ovmf-boot.sh -m 12G --smp 4 --timeout 300
+./scripts/ovmf-boot.sh --tcg -m 2G build/cmp/tests.cpio      # TCG smoke
+```
+
+Every row below boots through the loader and runs the 30-test suite from `/init`.
+
+| Configuration | Result |
+|---|---|
+| KVM, `-cpu host,+invtsc`, smp 1 and 4, 4 GiB | 30 of 30 tests ran, all exit 0 |
+| KVM, smp 1 and 4, 32 GiB (RAM above 4 GiB, holes) | 30 of 30. The boot takes 30 s, but the PVH boot of the same kernel at 32 GiB does too, so the time is in the kernel or host, not the loader |
+| KVM, `-cpu host,-kvmclock`; `host,+invtsc,-kvmclock`; `host,+invtsc,-kvmclock,-hypervisor` (smp 4) | 30 of 30; TSC still read as 2112 MHz |
+| 2.67 GB initramfs (tests plus gcc, /usr/include and rustlib), zstd -19 --long=27 to 394 MB, 12 GiB, smp 4 | Read 1.2 s, decompression 15.8 s (about 170 MB/s on this i7-13700), placed above 4 GiB, 92,052 entries unpacked, 30 of 30 |
+| `OVMF=1 ./scripts/compare.sh` | PASS 29/30. pci.sh differs because ferrite prints the e1000e's unassigned ROM BAR (0xfffc0000) where Linux moves the ROM (see kernel issues) |
+| `./scripts/compare.sh` (PVH, unchanged path) | PASS 30/30 |
+| TCG, `-cpu max`, smp 1 and 2 | The loader and the early kernel work; the kernel panics with #UD on INVPCID before `/init`. The PVH boot under TCG fails the same way |
+
+Under OVMF the kernel prints the same lines as under PVH, with three differences. The RAM list has more pieces (nine ranges against three with 1 GiB of RAM). The cmdline carries `efifb=0x80000000,1280,800,1280,bgrx`. Bochs VBE sits at OVMF's BAR address, 0x80000000 rather than 0xfd000000.
+
+### Kernel issues found (kernel/src belongs to the kernel session)
+
+| Where | Problem | Suggested fix |
+|---|---|---|
+| kernel/src/main.rs:55 | `max_phys` is the end of the highest *usable* RAM range, which excludes the initramfs. An initramfs at the top of RAM lies outside the direct map, and cpio unpack page-faults (seen at 0xffff800300000000). The loader now avoids the top of RAM. | `max_phys = max(max_phys, bi.initrd.0 + bi.initrd.1)` |
+| kernel/src/mm/paging.rs:46 (and :75) | INVPCID is used without checking CPUID.(7,0):EBX[10]; CR4.PCIDE is set without checking CPUID.1:ECX[17] on the BSP (smp.rs:208 checks it for APs). #UD under TCG. The i7-13700 has both, so tomorrow is unaffected. | Check both bits. Without INVPCID, flush with a CR3 write; without PCID, leave PCIDE clear. |
+| kernel/src/pci.rs:183-187 | The ROM BAR is reported as the raw register even when the firmware left it unassigned (0xfffc0000 under OVMF, inside the flash window). Linux reassigns it, so sysfs `resource` differs. | Treat a ROM BAR outside the host bridge windows as unassigned (size only), or match Linux's reassignment |
+| kernel/src/bootinfo.rs:16-19 | The RAM list holds at most 32 ranges and drops the rest silently. OVMF gives 10, and this board's E820 has 4 RAM ranges, so it is fine today. | Warn when a range is dropped |
+| kernel/src/power.rs:7-10 | Panic and poweroff write QEMU's ports (0xf4, 0x604, 0xB004). On real hardware the PM1a block is elsewhere (FADT), so a panic just halts. | Use FADT PM1a_CNT and SLP_TYP from \_S5 |
+| kernel/src/fb.rs (efifb) | On this machine the GOP framebuffer lies in the 5090's BAR1 at 0x40_0000_0000 (256 GiB), above all RAM, so the direct map does not cover it. | Map the efifb range explicitly (write-combining) rather than through `p2v` |
+
+### Host facts for the real boot (read without root)
+
+- E820 under Linux: RAM is 0x100000–0x44ef4fff (about 1.1 GiB) and 0x1_0000_0000–0x20_ad7f_ffff (about 126 GiB), so a big initramfs lands above 4 GiB as in the test. The kernel's physical range 0x200000–0x3d1000 lies inside that first RAM range, but the firmware may still hold pages there as boot-services data. If it does, the loader stops with a map of the conflict.
+- The firmware hands off in xAPIC mode (Linux enables x2APIC itself), and APIC IDs fit in 8 bits.
+- VT-d is on with "platform opt in" (DMA protection). Protected-memory regions may block device DMA (xHCI, NVMe) until the kernel clears them; that is Stage 3.
+- COM1 at 0x3f8 is a 16550A. TSC is 2112 MHz.
+
+## Bare-metal boot steps
+
+1. Build the ESP files in the ferrite checkout (no root). Use the initramfs you want, for example the devroot one:
+   ```sh
+   ./scripts/ovmf-boot.sh --esp-only build/devroot/initramfs.cpio.zst console=tty0
+   ```
+   This leaves `build/ovmf/esp/EFI/ferrite/` holding `loader.efi`, `ferrite` (debug info stripped), `initramfs.cpio.zst` and `cmdline.txt`. Optionally boot the same files once more under OVMF first by running the same command without `--esp-only`. The ESP has about 750 MB free.
+2. Copy them to the ESP:
+   ```sh
+   sudo mkdir -p /boot/EFI/ferrite
+   sudo cp build/ovmf/esp/EFI/ferrite/* /boot/EFI/ferrite/
+   ```
+   If both `initramfs.cpio.zst` and `initramfs.cpio` end up there, the loader uses the `.zst`.
+3. Add the boot entry, once:
+   ```sh
+   printf 'title   ferrite\nefi     /EFI/ferrite/loader.efi\n' | sudo tee /boot/loader/entries/ferrite.conf
+   ```
+4. Arm a single boot of it, then reboot:
+   ```sh
+   sudo bootctl set-oneshot ferrite.conf
+   sync; systemctl reboot
+   ```
+5. To get back to Arch, press reset: the one-shot entry is used up, so systemd-boot boots `arch-linux.conf`. If the loader fails, it prints why and returns to systemd-boot after 15 s.
+
+What to look for on screen: the `ferrite-loader:` lines, especially the `GOP n:` lines, the kernel range and the initramfs read and decompression times. After ExitBootServices the screen keeps the last firmware image until the kernel draws on the efifb framebuffer. With a COM1 cable, the line `ferrite-loader: N E820 entries; entering ferrite` and the kernel's serial console follow.
