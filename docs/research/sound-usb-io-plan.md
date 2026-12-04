@@ -25,7 +25,7 @@ Current kernel gaps found during code audit:
 
 ## 3. Work Division (Zero File Overlap)
 
-### Track 1 — Antigravity (`../ferrite-worktree`, `agy/main`, CPUs 8–15): IO & USB
+### Track 1 — IO & USB
 Owned files: `kernel/src/{arch/trap.rs, irq.rs, pci.rs, input.rs, blk.rs}`, `kernel/src/usb/{mod.rs, xhci.rs, hid.rs, msc.rs}`, `kernel/src/fs/dev.rs`, `kernel/src/sysfs.rs`.
 
 | Stage | Scope | Proof of Life |
@@ -36,7 +36,7 @@ Owned files: `kernel/src/{arch/trap.rs, irq.rs, pci.rs, input.rs, blk.rs}`, `ker
 | **3** | **Linux `evdev` + USB HID** (`input.rs`, `usb/hid.rs`): `/dev/input/eventN` (major 13, minor `64+N`), `struct input_event` (24B), `EVIOCGVERSION`/`EVIOCGID`/`EVIOCGNAME`/`EVIOCGBIT`/`EVIOCGABS`/`EVIOCGPROP`/`EVIOCGRAB`, `poll`/`epoll`; HID Boot Keyboard (8B reports -> Linux `KEY_*`) + HID Mouse/Tablet (`REL_X/Y`, `ABS_X/Y`, `BTN_*`) | Unmodified Arch **`evtest /dev/input/event0`** prints live key press/release & mouse motion injected via QEMU QMP `send-key` / `input-send-event` |
 | **4** | **USB Mass Storage (BOT + SCSI) + Block Layer** (`usb/msc.rs`, `blk.rs`): Bulk-Only Transport (`CBW`/`CSW`) + SCSI `INQUIRY`, `TEST_UNIT_READY`, `READ_CAPACITY_10`, `READ_10`, `WRITE_10`; `/dev/sda` (`BLKGETSIZE64`, `BLKSSZGET`, `read_at`/`write_at`) | Read/write raw sectors on a QEMU USB disk image (`dd` + `sha256sum` verified against host image) + throughput benchmark vs Linux |
 
-### Track 2 — Claude (`.`, `master`, CPUs 0–7): Sound Subsystem
+### Track 2 — Sound Subsystem
 Owned files: `kernel/src/sound/{mod.rs, alsa.rs, virtio_snd.rs, hda.rs}` (plus 1-line `mod sound; sound::init();` hook in `main.rs` on merge, and `/proc/asound` via existing `proc::register_root_entry` + `/dev/snd/*` via `dev::register_chrdev(116, "alsa", ...)`).
 
 | Stage | Scope | Proof of Life |
@@ -59,7 +59,5 @@ Owned files: `kernel/src/sound/{mod.rs, alsa.rs, virtio_snd.rs, hda.rs}` (plus 1
 - **libusb / `lsusb` (empirically straced on host)**:
   - Scans `/sys/bus/usb/devices/` and reads `busnum`, `devnum`, `speed`, and raw binary `descriptors` (18-byte device descriptor followed by active configuration descriptor blob) for each device.
 
-## 5. Coordination Rules
-- CPU split unchanged: Antigravity CPUs `8–15`, Claude CPUs `0–7`.
-- Worktrees unchanged: Antigravity edits ONLY `../ferrite-worktree` (`agy/main`); Claude edits ONLY `.` (`master`).
-- Stage 0 lands first on `agy/main` so Claude can fast-forward `master` (`8910c27..stage0`) before starting `sound/hda.rs` (which needs `pci::Dev::enable_msi` and >8 MSI vectors).
+## 5. Landing Order
+- Stage 0 lands first so subsequent drivers (xHCI, Intel HDA) can share `pci::Dev::enable_msi` and the expanded 72-vector MSI pool.

@@ -19,7 +19,7 @@ else
     TIMEOUT=${TIMEOUT:-180}
 fi
 
-TC=${RUSTUP_HOME:-$HOME/.rustup}/toolchains/nightly-2026-10-11-x86_64-unknown-linux-gnu
+TC=${TC:-$(rustc +nightly-2026-10-11 --print sysroot 2>/dev/null || echo "${RUSTUP_HOME:-$HOME/.rustup}/toolchains/nightly-2026-10-11-x86_64-unknown-linux-gnu")}
 GCC_LIB=$(dirname "$(gcc -print-libgcc-file-name)")
 
 mkdir -p build/selfhost

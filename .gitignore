@@ -1,3 +1,8 @@
 /target
+/loader/target
 /build
 /.claude/
+third_party/smoltcp/Cargo.lock
+*.ppm
+*.raw
+.DS_Store
