@@ -18,6 +18,7 @@ const TRB_STATUS: u32 = 4;
 const TRB_ISOCH: u32 = 5;
 const TRB_LINK: u32 = 6;
 const TRB_ENABLE_SLOT: u32 = 9;
+const TRB_DISABLE_SLOT: u32 = 10;
 const TRB_ADDRESS_DEV: u32 = 11;
 const TRB_CONFIG_EP: u32 = 12;
 const TRB_EVAL_CTX: u32 = 13;
@@ -223,9 +224,10 @@ impl XhciInner {
         }
     }
 
-    fn poll_events_locked(&mut self) -> (Vec<(IntrCallback, u8, u8, Vec<u8>)>, Vec<(XferCallback, u8, u8, u8, u32)>) {
+    fn poll_events_locked(&mut self) -> (Vec<(IntrCallback, u8, u8, Vec<u8>)>, Vec<(XferCallback, u8, u8, u8, u32)>, Vec<u8>) {
         let mut callbacks = Vec::new();
         let mut async_cbs = Vec::new();
+        let mut port_events = Vec::new();
         let mut processed = false;
         loop {
             let trb = unsafe { core::ptr::read_volatile(self.ev_va.add(self.ev_deq)) };
@@ -265,7 +267,12 @@ impl XhciInner {
                         async_cbs.push((ae.cb, slot, dci, cc, residual));
                     }
                 }
-                EV_PORT_STATUS => {}
+                EV_PORT_STATUS => {
+                    let port = ((trb.param >> 24) & 0xff) as u8;
+                    if port > 0 && !port_events.contains(&port) {
+                        port_events.push(port);
+                    }
+                }
                 _ => {}
             }
             self.ev_deq += 1;
@@ -286,14 +293,19 @@ impl XhciInner {
                 w32(self.rt + 0x20, iman | 1); // W1C IP, preserve IE
             }
         }
-        (callbacks, async_cbs)
+        (callbacks, async_cbs, port_events)
     }
 }
 
 impl Xhci {
-    fn dispatch_cbs(cbs: (Vec<(IntrCallback, u8, u8, Vec<u8>)>, Vec<(XferCallback, u8, u8, u8, u32)>)) {
+    fn dispatch_cbs(cbs: (Vec<(IntrCallback, u8, u8, Vec<u8>)>, Vec<(XferCallback, u8, u8, u8, u32)>, Vec<u8>)) {
         for (cb, slot, dci, data) in cbs.0 { cb(slot, dci, &data); }
         for (cb, slot, dci, cc, res) in cbs.1 { cb(slot, dci, cc, res); }
+        if !cbs.2.is_empty() && crate::task::kthread::ready() {
+            for port in cbs.2 {
+                crate::task::kthread::enqueue(move || crate::usb::handle_port_change(port));
+            }
+        }
     }
 
     fn drain_events(&self) {
@@ -411,6 +423,42 @@ impl Xhci {
         }
         let (cc, slot) = self.wait_cmd(500)?;
         if cc == CC_SUCCESS && slot > 0 { Some(slot) } else { None }
+    }
+
+    pub fn port_status(&self, port: u8) -> u32 {
+        let g = self.inner.lock();
+        if port == 0 || port > g.max_ports { return 0; }
+        r32(g.op + 0x400 + ((port as u64 - 1) * 0x10))
+    }
+
+    pub fn clear_port_change_bits(&self, port: u8) {
+        let addr = {
+            let g = self.inner.lock();
+            if port == 0 || port > g.max_ports { return; }
+            g.op + 0x400 + ((port as u64 - 1) * 0x10)
+        };
+        let cur = r32(addr);
+        // Preserve PP (bit 9), write 1 to RW1CS status change bits 17..23
+        let w1c = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20) | (1 << 21) | (1 << 22) | (1 << 23);
+        w32(addr, (cur & (1 << 9)) | (cur & w1c));
+    }
+
+    /// Tear down active endpoints and issue `DISABLE_SLOT` for a hot-unplugged USB device.
+    pub fn disable_slot(&self, slot: u8) {
+        if slot == 0 { return; }
+        let _cl = self.cmd_lock.lock();
+        {
+            let mut g = self.inner.lock();
+            g.intr_eps.retain(|e| e.slot != slot);
+            g.async_eps.retain(|e| e.slot != slot);
+            if (slot as usize) < g.slots.len() {
+                g.slots[slot as usize] = None;
+            }
+            g.cmd_res.done = false;
+            g.cmd_ring.push(0, 0, ((slot as u32) << 24) | (TRB_DISABLE_SLOT << 10));
+            g.ring_db(0, 0);
+        }
+        let _ = self.wait_cmd(500);
     }
 
     /// Address a root or hub-downstream USB device (with xHCI Route String + TT Hub Slot/Port).
