@@ -902,6 +902,14 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, _flags: u64, _data: u64) ->
         b"devtmpfs" => (DEVTMPFS.get().clone(), "devtmpfs"),
         b"sysfs" => (crate::sysfs::root(), "sysfs"),
         b"devpts" => (tmpfs::TmpDir::new_root(), "devpts"),
+        b"ext4" => {
+            let dev = crate::blk::lookup_by_path(&source)?;
+            (fs::ext4::mount(dev)?, "ext4")
+        }
+        b"vfat" | b"fat32" => {
+            let dev = crate::blk::lookup_by_path(&source)?;
+            (fs::fat32::mount(dev)?, "vfat")
+        }
         b"cgroup2" | b"cgroup" | b"mqueue" | b"debugfs" | b"securityfs" | b"pstore" | b"bpf" | b"tracefs" | b"configfs" | b"fusectl" | b"hugetlbfs" =>
             (tmpfs::TmpDir::new_root(), "tmpfs"),
         b"" => return Ok(0), // remount / bind: accept

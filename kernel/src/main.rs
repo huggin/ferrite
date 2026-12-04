@@ -21,6 +21,7 @@ mod pci;
 mod virtio;
 mod virtio_net;
 mod nic;
+mod nvme;
 mod prof;
 mod igc;
 mod inet;
@@ -90,6 +91,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     sysfs::init();
     pci::sysfs(&sysfs::root());
     console::port80(0x50);
+    nvme::init();
     usb::init();
     inet::init(bi.cmdline);
     sound::init();

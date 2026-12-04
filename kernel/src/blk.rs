@@ -1,4 +1,4 @@
-//! Generic block device layer (`/dev/sda`, `/dev/sdb`, ..., block major 8).
+//! Generic block device layer (`/dev/sda`, `/dev/nvme0n1`, ...).
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -25,6 +25,7 @@ pub trait BlockDevice: Send + Sync {
 
 struct BlkInode {
     dev: Arc<dyn BlockDevice>,
+    major: u64,
     minor: u64,
     ino: u64,
 }
@@ -37,7 +38,7 @@ impl Inode for BlkInode {
             ino: self.ino,
             mode: S_IFBLK | 0o660,
             nlink: 1,
-            rdev: mkdev(8, self.minor),
+            rdev: mkdev(self.major, self.minor),
             size: sz,
             blksize: self.dev.block_size(),
             blocks: sz / 512,
@@ -51,15 +52,15 @@ impl Inode for BlkInode {
         let total = self.dev.num_blocks() * bs;
         if off >= total || buf.len() == 0 { return Ok(0) }
         let want = buf.len().min((total - off) as usize);
-        let max_chunk = (64 * 1024).max(bs as usize);
+        let max_chunk = (256 * 1024).max(bs as usize);
         let mut done = 0usize;
-        let mut kbuf = vec![0u8; max_chunk];
+        let mut kbuf = vec![0u8; max_chunk.min(want + bs as usize * 2).max(bs as usize)];
         while done < want {
             let cur_off = off + done as u64;
             let lba = cur_off / bs;
             let in_blk = (cur_off % bs) as usize;
             let rem = want - done;
-            let nblks = ((in_blk + rem + bs as usize - 1) / bs as usize).min(max_chunk / bs as usize);
+            let nblks = ((in_blk + rem + bs as usize - 1) / bs as usize).min(kbuf.len() / bs as usize);
             let io_len = nblks * bs as usize;
             self.dev.read_blocks(lba, &mut kbuf[..io_len])?;
             let copy = rem.min(io_len - in_blk);
@@ -73,18 +74,17 @@ impl Inode for BlkInode {
         let total = self.dev.num_blocks() * bs;
         if off >= total || src.len() == 0 { return Ok(0) }
         let want = src.len().min((total - off) as usize);
-        let max_chunk = (64 * 1024).max(bs as usize);
+        let max_chunk = (256 * 1024).max(bs as usize);
         let mut done = 0usize;
-        let mut kbuf = vec![0u8; max_chunk];
+        let mut kbuf = vec![0u8; max_chunk.min(want + bs as usize * 2).max(bs as usize)];
         while done < want {
             let cur_off = off + done as u64;
             let lba = cur_off / bs;
             let in_blk = (cur_off % bs) as usize;
             let rem = want - done;
-            let nblks = ((in_blk + rem + bs as usize - 1) / bs as usize).min(max_chunk / bs as usize);
+            let nblks = ((in_blk + rem + bs as usize - 1) / bs as usize).min(kbuf.len() / bs as usize);
             let io_len = nblks * bs as usize;
             let copy = rem.min(io_len - in_blk);
-            // Read-modify-write if start or end is unaligned to block boundary
             if in_blk != 0 || (in_blk + copy) != io_len {
                 self.dev.read_blocks(lba, &mut kbuf[..io_len])?;
             }
@@ -108,34 +108,62 @@ impl Inode for BlkInode {
 }
 
 static DISKS: SpinLock<Vec<Arc<BlkInode>>> = SpinLock::new(Vec::new());
+static NEXT_SD: SpinLock<usize> = SpinLock::new(0);
 
 pub fn open_blk(rdev: u64) -> KResult<Arc<dyn Inode>> {
     let maj = rdev >> 8;
     let min = rdev & 0xff;
-    if maj != 8 { return Err(ENXIO) }
-    let idx = (min / 16) as usize;
     let disks = DISKS.lock();
-    disks.get(idx).cloned().map(|d| d as Arc<dyn Inode>).ok_or(ENXIO)
+    disks
+        .iter()
+        .find(|d| d.major == maj && d.minor == min)
+        .cloned()
+        .map(|d| d as Arc<dyn Inode>)
+        .ok_or(ENXIO)
 }
 
-pub fn register(dev: Arc<dyn BlockDevice>) -> String {
-    let mut disks = DISKS.lock();
-    let idx = disks.len();
-    let letter = (b'a' + (idx as u8).min(25)) as char;
-    let dev_name = format!("sd{}", letter);
-    let minor = (idx as u64) * 16;
+/// Look up a registered `BlockDevice` by device path (e.g. `/dev/nvme0n1`, `/dev/sda`).
+pub fn lookup_by_path(path: &[u8]) -> KResult<Arc<dyn BlockDevice>> {
+    let inode = fs::resolve_inode(None, path, true)?;
+    let st = inode.stat();
+    if (st.mode & fs::S_IFMT) != S_IFBLK {
+        return Err(EINVAL);
+    }
+    let maj = st.rdev >> 8;
+    let min = st.rdev & 0xff;
+    let disks = DISKS.lock();
+    disks
+        .iter()
+        .find(|d| d.major == maj && d.minor == min)
+        .map(|d| d.dev.clone())
+        .ok_or(ENXIO)
+}
+
+/// Register a block device under an explicit `/dev/<name>` with `(major, minor)`.
+pub fn register_named(dev_name: &str, major: u64, minor: u64, dev: Arc<dyn BlockDevice>) -> String {
     let inode = Arc::new(BlkInode {
         dev: dev.clone(),
+        major,
         minor,
         ino: fs::alloc_ino(),
     });
-    disks.push(inode);
-    drop(disks);
-    let _ = fs::dev::mknod(dev_name.as_bytes(), S_IFBLK | 0o660, mkdev(8, minor));
+    DISKS.lock().push(inode);
+    let _ = fs::dev::mknod(dev_name.as_bytes(), S_IFBLK | 0o660, mkdev(major, minor));
     let mib = (dev.num_blocks() * dev.block_size() as u64) / (1024 * 1024);
     crate::println!(
         "blk: /dev/{} -> {} ({} sectors x {} B, {} MiB)",
         dev_name, dev.name(), dev.num_blocks(), dev.block_size(), mib
     );
-    dev_name
+    String::from(dev_name)
+}
+
+/// Register a SCSI / USB Mass Storage disk as `/dev/sd{a..z}` (major 8).
+pub fn register(dev: Arc<dyn BlockDevice>) -> String {
+    let mut n = NEXT_SD.lock();
+    let idx = *n;
+    *n += 1;
+    drop(n);
+    let letter = (b'a' + (idx as u8).min(25)) as char;
+    let dev_name = format!("sd{}", letter);
+    register_named(&dev_name, 8, (idx as u64) * 16, dev)
 }
