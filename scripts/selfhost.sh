@@ -8,7 +8,16 @@ cd "$(dirname "$0")/.."
 SMP=${SMP:-8}
 MEM=${MEM:-8G}
 KERNEL=${1:-ferrite}
-TIMEOUT=${TIMEOUT:-180}
+STAGE2=${STAGE2:-0}
+if [ "$STAGE2" = 1 ]; then
+    PROFILE=${PROFILE:-release}
+    DUMP=1
+    TIMEOUT=${TIMEOUT:-300}
+else
+    PROFILE=${PROFILE:-dev}
+    DUMP=${DUMP:-0}
+    TIMEOUT=${TIMEOUT:-180}
+fi
 
 TC=${RUSTUP_HOME:-$HOME/.rustup}/toolchains/nightly-2026-10-11-x86_64-unknown-linux-gnu
 GCC_LIB=$(dirname "$(gcc -print-libgcc-file-name)")
@@ -33,7 +42,7 @@ if [ ! -f build/selfhost/initramfs.cpio ] || [ "${REBUILD_RD:-0}" = 1 ]; then
 
     # Busybox coreutils
     cp /usr/bin/busybox "$ROOT"/bin/
-    for a in sh ash ls cat cp mv rm mkdir rmdir ln chmod dirname basename head tail grep sed awk sort uniq wc env true false echo printf uname nproc date time sha256sum readlink stat touch find xargs poweroff mount umount sleep; do
+    for a in sh ash ls cat cp mv rm mkdir rmdir ln chmod dirname basename head tail grep sed awk sort uniq wc env true false echo printf uname nproc date time sha256sum readlink stat touch find xargs poweroff mount umount sleep base64 gzip gunzip; do
         ln -s busybox "$ROOT"/bin/$a
     done
     ln -s /bin/sh "$ROOT"/usr/bin/env 2>/dev/null || true
@@ -135,16 +144,37 @@ if [ "$rc" = 0 ]; then
     /tmp/hello
 fi
 
-echo "=== STEP 2: cargo build --offline (compiling ferrite kernel inside ferrite!) ==="
+PROFILE=dev
+DUMP=0
+for arg in $(cat /proc/cmdline 2>/dev/null); do
+    case "$arg" in
+        selfhost_profile=*) PROFILE=${arg#selfhost_profile=} ;;
+        selfhost_dump=*) DUMP=${arg#selfhost_dump=} ;;
+    esac
+done
+
+echo "=== STEP 2: cargo build --offline (profile=$PROFILE, compiling ferrite kernel inside ferrite!) ==="
 cd /src
 t1=$(date +%s)
-cargo build --offline -j "$(nproc)"
-krc=$?
+if [ "$PROFILE" = release ]; then
+    cargo build --release --offline -j "$(nproc)"
+    krc=$?
+    BIN=target/x86_64-unknown-none/release/ferrite
+else
+    cargo build --offline -j "$(nproc)"
+    krc=$?
+    BIN=target/x86_64-unknown-none/debug/ferrite
+fi
 t2=$(date +%s)
-echo "kernel_cargo_rc=$krc elapsed=$((t2 - t1))s"
+echo "kernel_cargo_rc=$krc elapsed=$((t2 - t1))s profile=$PROFILE"
 if [ "$krc" = 0 ]; then
-    ls -lh target/x86_64-unknown-none/debug/ferrite
-    sha256sum target/x86_64-unknown-none/debug/ferrite
+    ls -lh "$BIN"
+    echo "STAGE2_SHA256=$(sha256sum "$BIN" | awk '{print $1}')"
+    if [ "$DUMP" = 1 ]; then
+        echo "===BEGIN_STAGE2_ELF_GZ_B64==="
+        gzip -c "$BIN" | base64
+        echo "===END_STAGE2_ELF_GZ_B64==="
+    fi
 fi
 echo "SELFHOST_EXIT=$krc"
 poweroff -f
@@ -156,17 +186,42 @@ EOF
     ls -lh build/selfhost/initramfs.cpio
 fi
 
-echo "[selfhost] booting $KERNEL (SMP=$SMP, MEM=$MEM)..."
+CMDLINE="selfhost_profile=$PROFILE selfhost_dump=$DUMP"
+echo "[selfhost] booting $KERNEL (SMP=$SMP, MEM=$MEM, PROFILE=$PROFILE, STAGE2=$STAGE2)..."
 if [ "$KERNEL" = linux ]; then
-    LAPP="console=ttyS0 quiet panic=-1 mitigations=off no_kvmclock nokaslr no_kvm_pv_unhalt no_kvm_pv_tlb_flush no_kvm_pv_eoi"
+    LAPP="console=ttyS0 quiet panic=-1 mitigations=off no_kvmclock nokaslr no_kvm_pv_unhalt no_kvm_pv_tlb_flush no_kvm_pv_eoi $CMDLINE"
     timeout -s KILL "$TIMEOUT" qemu-system-x86_64 \
         -machine q35 -enable-kvm -cpu host,+invtsc,-kvm-pv-eoi,-kvm-pv-ipi,-kvm-pv-sched-yield,-kvm-steal-time,-kvm-asyncpf,-kvm-asyncpf-int \
         -smp "$SMP" -m "$MEM" -display none -monitor none -serial stdio -no-reboot \
         -kernel /boot/vmlinuz-linux -initrd build/selfhost/initramfs.cpio -append "$LAPP" </dev/null 2>&1 || true
+elif [ "$STAGE2" = 1 ]; then
+    LOG=build/selfhost/stage2.log
+    OUT=build/selfhost/ferrite-stage2
+    rm -f "$LOG" "$OUT"
+    timeout -s KILL "$TIMEOUT" qemu-system-x86_64 \
+        -machine q35 -enable-kvm -cpu host,+invtsc,-kvm-pv-eoi,-kvm-pv-ipi,-kvm-pv-sched-yield,-kvm-steal-time,-kvm-asyncpf,-kvm-asyncpf-int \
+        -smp "$SMP" -m "$MEM" -display none -monitor none -serial stdio -no-reboot \
+        -device isa-debug-exit,iobase=0xf4,iosize=4 \
+        -kernel "$KBIN" -initrd build/selfhost/initramfs.cpio -append "$CMDLINE" </dev/null > "$LOG" 2>&1 || true
+    # Show everything except the base64 payload
+    awk '/===BEGIN_STAGE2_ELF_GZ_B64===/{skip=1; print "[selfhost] (base64 payload captured)"; next} /===END_STAGE2_ELF_GZ_B64===/{skip=0; next} !skip{print}' "$LOG"
+    GUEST_SHA=$(tr -d '\r' < "$LOG" | sed -n 's/^STAGE2_SHA256=//p' | tail -1)
+    tr -d '\r' < "$LOG" | awk '/===BEGIN_STAGE2_ELF_GZ_B64===/{f=1; next} /===END_STAGE2_ELF_GZ_B64===/{f=0} f{print}' | base64 -d | gunzip > "$OUT"
+    chmod +x "$OUT"
+    HOST_SHA=$(sha256sum "$OUT" | awk '{print $1}')
+    echo "[selfhost] extracted $OUT ($(stat -c %s "$OUT") bytes)"
+    echo "[selfhost] guest sha256: $GUEST_SHA"
+    echo "[selfhost] host  sha256: $HOST_SHA"
+    if [ -z "$GUEST_SHA" ] || [ "$GUEST_SHA" != "$HOST_SHA" ]; then
+        echo "[selfhost] ERROR: SHA-256 mismatch!"
+        exit 1
+    fi
+    echo "[selfhost] SHA-256 MATCH! Booting self-hosted Stage-2 kernel for compare.sh..."
+    SMP=1 FERRITE="$OUT" BINS=zsh TIMEOUT=60 ./scripts/compare.sh </dev/null
 else
     timeout -s KILL "$TIMEOUT" qemu-system-x86_64 \
         -machine q35 -enable-kvm -cpu host,+invtsc,-kvm-pv-eoi,-kvm-pv-ipi,-kvm-pv-sched-yield,-kvm-steal-time,-kvm-asyncpf,-kvm-asyncpf-int \
         -smp "$SMP" -m "$MEM" -display none -monitor none -serial stdio -no-reboot \
         -device isa-debug-exit,iobase=0xf4,iosize=4 \
-        -kernel "$KBIN" -initrd build/selfhost/initramfs.cpio -append "" </dev/null 2>&1 || true
+        -kernel "$KBIN" -initrd build/selfhost/initramfs.cpio -append "$CMDLINE" </dev/null 2>&1 || true
 fi
