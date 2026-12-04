@@ -35,7 +35,7 @@ poweroff -f
 EOI
 if [ -n "${CMDS:-}" ]; then printf '%s\n' "$CMDS" > $S/cmds
 elif [ "$MODE" = tests ]; then cat > $S/cmds <<'EOC'
-for t in pcm_nonblock pcm_xrun pcm_mmap pcm_abi pcm_hwparams_race pcm_drain_drop pcm_pause_wait pcm_mmap_life pcm_epoll pcm_stress; do $t; echo "$t rc=$?"; done
+for t in pcm_nonblock pcm_xrun pcm_mmap pcm_abi pcm_hwparams_race pcm_drain_drop pcm_pause_wait pcm_mmap_life pcm_epoll pcm_stress pcm_latency; do $t; echo "$t rc=$?"; done
 aplay /tone.wav; echo "aplay default rc=$?"
 aplay -D plughw:0,0 -r 44100 -f S16_LE -c 1 -d 1 /dev/zero; echo "plughw rc=$?"
 speaker-test -D hw:0,0 -c 2 -t sine -f 440 -l 1; echo "speaker-test rc=$?"
