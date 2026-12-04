@@ -32,6 +32,30 @@ impl Dev {
     pub fn map_bar(&self, bar: usize, off: u64, len: u64) -> u64 {
         crate::mm::paging::ioremap(self.bars[bar].addr + off, len, false)
     }
+    /// Turn on MSI (PCI cap 0x05) delivering a single vector `vec`; INTx off.
+    pub fn enable_msi(&self, vec: u8) -> bool {
+        let Some(c) = self.cap(0x05) else { return false };
+        let ctl = self.r16(c + 2);
+        let is64 = ctl & (1 << 7) != 0;
+        let has_mask = ctl & (1 << 8) != 0;
+        let (addr, data) = crate::irq::msi_message(vec);
+        // Disable MSI while reprogramming
+        self.w16(c + 2, ctl & !1);
+        self.w32(c + 4, addr as u32);
+        if is64 {
+            self.w32(c + 8, (addr >> 32) as u32);
+            self.w16(c + 12, data as u16);
+            if has_mask { self.w32(c + 16, 0); }
+        } else {
+            self.w16(c + 8, data as u16);
+            if has_mask { self.w32(c + 12, 0); }
+        }
+        // Enable 1 vector (Multiple Message Enable bits [6:4] = 0, MSI Enable bit 0 = 1)
+        self.w16(c + 2, (ctl & !0x0070) | 1);
+        let cmd = self.r16(4);
+        self.w16(4, cmd | 0x400);
+        true
+    }
     /// Turn on MSI-X with `vectors[i]` delivered for table entry i; INTx off.
     pub fn enable_msix(&self, vectors: &[u8]) -> bool {
         let Some(c) = self.cap(0x11) else { return false };

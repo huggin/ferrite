@@ -90,9 +90,9 @@ pub fn eoi() { unsafe { wrmsr(X2APIC_EOI, 0) } }
 
 pub fn set_deadline(tsc: u64) { unsafe { wrmsr(MSR_TSC_DEADLINE, tsc) } }
 
-/// MSI/MSI-X vectors: 56..=63 (32..=55 belong to the IOAPIC's 24 GSIs).
+/// MSI/MSI-X vectors: 56..=127 (32..=55 belong to the IOAPIC's 24 GSIs).
 pub const MSI_FIRST: u8 = 56;
-pub const MSI_COUNT: usize = 8;
+pub const MSI_COUNT: usize = 72;
 static MSI: [core::sync::atomic::AtomicUsize; MSI_COUNT] = [const { core::sync::atomic::AtomicUsize::new(0) }; MSI_COUNT];
 
 /// Claim a free MSI vector that calls `handler` (in interrupt context, before EOI).
@@ -123,7 +123,7 @@ pub fn msi_message_cpu(vec: u8, cpu_id: usize) -> (u64, u32) {
 
 pub fn dispatch(vec: u8) {
     match vec {
-        v if v >= MSI_FIRST && v < MSI_FIRST + 8 => {
+        v if v >= MSI_FIRST && (v as usize) < MSI_FIRST as usize + MSI_COUNT => {
             let h = MSI[(v - MSI_FIRST) as usize].load(core::sync::atomic::Ordering::Acquire);
             if h != 0 { (unsafe { core::mem::transmute::<usize, fn()>(h) })(); }
             eoi();

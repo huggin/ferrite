@@ -86,8 +86,22 @@ pub fn register_chrdev(major: u64, name: &'static str, open: ChrOpen) { CHRDEVS.
 pub fn chrdev_lines() -> alloc::string::String {
     CHRDEVS.lock().iter().map(|c| alloc::format!("{:3} {}\n", c.0, c.1)).collect()
 }
-/// Create a node in devtmpfs, as a driver's device_create would.
-pub fn mknod(name: &[u8], mode: u32, rdev: u64) -> KResult<()> { DEVDIR.get().create(name, mode, rdev).map(|_| ()) }
+/// Create a node in devtmpfs, supporting subdirectories (e.g. `b"snd/pcmC0D0p"`, `b"input/event0"`).
+pub fn mknod(name: &[u8], mode: u32, rdev: u64) -> KResult<()> {
+    let mut dir: Arc<dyn Inode> = DEVDIR.get().clone();
+    let mut parts = name.split(|&b| b == b'/').filter(|c| !c.is_empty()).peekable();
+    while let Some(comp) = parts.next() {
+        if parts.peek().is_some() {
+            dir = match dir.lookup(comp) {
+                Ok(i) => i,
+                Err(_) => dir.create(comp, S_IFDIR | 0o755, 0)?,
+            };
+        } else {
+            return dir.create(comp, mode, rdev).map(|_| ());
+        }
+    }
+    Err(EINVAL)
+}
 
 /// `/dev/console` alias wrapping `tty::console()` with its own (dev, ino, rdev=5:1)
 /// so `stat("/dev/console")` matches `fstat(open("/dev/console"))` (needed by `ttyname(3)`).
