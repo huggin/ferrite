@@ -126,6 +126,7 @@ fn start_init(path: &[u8]) {
     }
     t.prime(&frame);
     arch::gdt::percpu().current = saved;
+    task::sched::release_cpu_state(&t);
     mm::vm::switch_to_kernel_mm();
     task::sched::wake(&t);
 }

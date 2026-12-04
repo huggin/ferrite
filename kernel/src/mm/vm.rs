@@ -145,14 +145,17 @@ pub fn switch_mm_noirq(next: &Mm) {
     let pc = gdt::percpu();
     let next_ptr = next as *const Mm as u64;
     if pc.active_mm == next_ptr { return }
-    let my_bit = 1u64 << pc.cpu_id;
-    if pc.active_mm != 0 {
-        unsafe { (&*(pc.active_mm as *const Mm)).active_cpus.fetch_and(!my_bit, Ordering::SeqCst); }
+    let is_smp = smp::online_cpus() > 1;
+    if is_smp {
+        let my_bit = 1u64 << pc.cpu_id;
+        if pc.active_mm != 0 {
+            unsafe { (&*(pc.active_mm as *const Mm)).active_cpus.fetch_and(!my_bit, Ordering::SeqCst); }
+        }
+        next.active_cpus.fetch_or(my_bit, Ordering::SeqCst);
     }
-    next.active_cpus.fetch_or(my_bit, Ordering::SeqCst);
     pc.active_mm = next_ptr;
     let pcid = next.pcid;
-    let tgen = next.tlb_gen.load(Ordering::SeqCst);
+    let tgen = next.tlb_gen.load(if is_smp { Ordering::SeqCst } else { Ordering::Relaxed });
     let want = ((pcid as u64) << 48) | (tgen & 0x0000_ffff_ffff_ffff);
     let slot = &mut pc.pcid_gen[(pcid as usize) & 63];
     if pcid != 0 && *slot == want {
@@ -169,8 +172,10 @@ pub fn switch_to_kernel_mm() {
     let irq = cpu::irq_save();
     let pc = gdt::percpu();
     if pc.active_mm != 0 {
-        let my_bit = 1u64 << pc.cpu_id;
-        unsafe { (&*(pc.active_mm as *const Mm)).active_cpus.fetch_and(!my_bit, Ordering::SeqCst); }
+        if smp::online_cpus() > 1 {
+            let my_bit = 1u64 << pc.cpu_id;
+            unsafe { (&*(pc.active_mm as *const Mm)).active_cpus.fetch_and(!my_bit, Ordering::SeqCst); }
+        }
         pc.active_mm = 0;
     }
     let kcr3 = paging::kernel_pml4();
@@ -796,6 +801,9 @@ impl Mm {
 
 impl Drop for Mm {
     fn drop(&mut self) {
+        if gdt::percpu().active_mm == (self as *const Mm as u64) {
+            switch_to_kernel_mm();
+        }
         if let Some(ref e) = self.inner.get_mut().exe {
             if let Some(tf) = e.as_any().downcast_ref::<crate::fs::tmpfs::TmpFile>() { tf.allow_write(); }
         }

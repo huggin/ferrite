@@ -17,10 +17,13 @@ pub const WAKEUP_GRAN_NS: u64 = 1_000_000;
 /// Minimum runtime after a task is picked before wakeup preemption fires
 /// (Linux EEVDF `RUN_TO_PARITY`); ping-pong wakers still switch immediately on block.
 pub const MIN_RUN_NS: u64 = 750_000;
-/// Adaptive idle poll duration (Linux `cpuidle` poll / `TIF_POLLING_NRFLAG`)
-/// before entering `hlt` on SMP: avoids KVM `HLT` + APIC ICR IPI VM-exits on
-/// rapid cross-CPU ping-pong wakeups (~4 us).
-const IDLE_POLL_NS: u64 = 4_000;
+/// Adaptive guest `cpuidle-haltpoll` parameters (Linux `haltpoll` governor):
+/// grow up to 200 us on UP (50 us on SMP) during rapid IRQ/RX/futex wakeups
+/// to avoid KVM `HLT` + APIC ICR VM-exits, and decay to 0 when genuinely idle.
+const HALT_POLL_START_UP_NS: u64 = 10_000;
+const HALT_POLL_MAX_UP_NS: u64 = 200_000;
+const HALT_POLL_START_SMP_NS: u64 = 4_000;
+const HALT_POLL_MAX_SMP_NS: u64 = 50_000;
 
 struct RunQueue { q: VecDeque<Arc<Task>> }
 static RQS: [CachePadded<SpinLock<RunQueue>>; smp::MAX_CPUS] =
@@ -673,7 +676,10 @@ pub fn schedule() {
         if !core::ptr::eq(pc.fpu_owner as *const Task, next_ptr) {
             n.set_need_fpu();
         }
-    } else {
+    } else if is_smp || prev.state() == State::Dead {
+        // On SMP, detach from `prev`'s Mm so idle CPUs skip TLB shootdowns.
+        // On UP with a live sleeping `prev`, keep lazy-TLB loaded across idle
+        // so `netperf -> idle -> netperf` avoids two serializing CR3 writes!
         crate::mm::vm::switch_to_kernel_mm();
     }
 
@@ -691,20 +697,68 @@ pub fn schedule() {
     if crate::prof::ON { crate::prof::add(crate::prof::P::SchedPost, crate::prof::tsc() - crate::prof::SWITCH_AT.load(Ordering::Relaxed)); }
 }
 
+/// Adjust per-CPU adaptive `halt_poll_ns` after waking from an actual `hlt`
+/// (exact Linux `drivers/cpuidle/governors/haltpoll.c` grow/shrink rule).
+#[inline]
+fn adjust_halt_poll(poll_ns: u64, total_ns: u64, start_ns: u64, max_ns: u64) -> u64 {
+    if total_ns < max_ns {
+        if poll_ns < start_ns { start_ns } else { (poll_ns * 2).min(max_ns) }
+    } else if poll_ns <= start_ns {
+        0
+    } else {
+        poll_ns / 2
+    }
+}
+
 /// Idle loop for BSP and every AP.
-/// On UP: direct `sti; hlt`. On SMP: adaptive 4 us `TIF_POLLING_NRFLAG` (or
-/// bare-metal `MONITOR`/`MWAIT`) window so rapid cross-CPU wakeups skip APIC IPI
-/// & KVM `HLT` VM-exits, cleanly falling back to `sti; hlt` when quiet.
+/// Uses Linux-style adaptive guest `cpuidle-haltpoll` on both UP (up to 200 us)
+/// and SMP (up to 50 us + `TIF_POLLING_NRFLAG` / bare-metal `MONITOR`/`MWAIT`),
+/// eliminating KVM `HLT` and APIC ICR VM-exits during active network / IPC
+/// traffic while decaying cleanly to 0 ns (`sti; hlt`) when quiet.
 pub fn idle_loop() -> ! {
     let my_cpu = gdt::cpu_id() as usize;
     let my_bit = 1u64 << my_cpu;
+    let mut poll_ns: u64 = if smp::online_cpus() > 1 { HALT_POLL_START_SMP_NS } else { 0 };
     loop {
         if my_cpu == 0 && crate::inet::pending() { cpu::irq_enable(); crate::inet::softirq(); }
         cpu::irq_disable();
         if my_cpu == 0 && crate::inet::pending() { cpu::irq_enable(); continue }
+        let pc = gdt::percpu();
+
         if smp::online_cpus() <= 1 {
-            if RQS[0].0.lock().q.is_empty() {
+            if !RQS[0].0.lock().q.is_empty() {
+                cpu::irq_enable();
+                schedule();
+                continue;
+            }
+            let t_start = crate::time::now();
+            if poll_ns > 0 {
+                cpu::irq_enable();
+                let deadline = t_start.saturating_add(poll_ns);
+                let mut woke = false;
+                loop {
+                    if crate::inet::pending() || pc.need_resched.load(Ordering::Acquire) {
+                        woke = true;
+                        break;
+                    }
+                    if crate::time::now() >= deadline { break }
+                    cpu::pause();
+                }
+                if woke {
+                    if crate::inet::pending() { crate::inet::softirq(); }
+                    schedule();
+                    continue;
+                }
+                cpu::irq_disable();
+                if crate::inet::pending() {
+                    cpu::irq_enable();
+                    continue;
+                }
+            }
+            if RQS[0].0.lock().q.is_empty() && !pc.need_resched.load(Ordering::Relaxed) {
                 unsafe { core::arch::asm!("sti; hlt", options(nomem, nostack)) };
+                let total_ns = crate::time::now().saturating_sub(t_start);
+                poll_ns = adjust_halt_poll(poll_ns, total_ns, HALT_POLL_START_UP_NS, HALT_POLL_MAX_UP_NS);
             } else {
                 cpu::irq_enable();
                 schedule();
@@ -726,24 +780,28 @@ pub fn idle_loop() -> ! {
             continue;
         }
 
-        // Enter adaptive polling window (TIF_POLLING_NRFLAG) with IRQs enabled.
-        let pc = gdt::percpu();
+        let t_start = crate::time::now();
         IDLE_CPUS.fetch_or(my_bit, Ordering::SeqCst);
-        POLLING_CPUS.fetch_or(my_bit, Ordering::SeqCst);
-        cpu::irq_enable();
 
         let mut woke = false;
         if smp::has_mwait() {
-            // Bare-metal Intel C1 MWAIT on PerCpu::need_resched (hardware wakeup on write!)
+            POLLING_CPUS.fetch_or(my_bit, Ordering::SeqCst);
+            cpu::irq_enable();
             let addr = &pc.need_resched as *const core::sync::atomic::AtomicBool as usize;
             unsafe { core::arch::asm!("monitor", in("rax") addr, in("rcx") 0u64, in("rdx") 0u64, options(nostack)) };
             if !pc.need_resched.load(Ordering::Acquire) && (RQ_NONEMPTY.load(Ordering::Acquire) & my_bit) == 0 {
                 unsafe { core::arch::asm!("mwait", in("rax") 0u64, in("rcx") 0u64, options(nostack)) };
             }
-            woke = pc.need_resched.load(Ordering::Acquire) || (RQ_NONEMPTY.load(Ordering::Acquire) & my_bit) != 0;
-        } else {
-            let deadline = crate::time::now().saturating_add(IDLE_POLL_NS);
-            while crate::time::now() < deadline {
+            woke = pc.need_resched.load(Ordering::Acquire)
+                || (RQ_NONEMPTY.load(Ordering::Acquire) & my_bit) != 0
+                || (my_cpu == 0 && crate::inet::pending());
+            cpu::irq_disable();
+            POLLING_CPUS.fetch_and(!my_bit, Ordering::SeqCst);
+        } else if poll_ns > 0 {
+            POLLING_CPUS.fetch_or(my_bit, Ordering::SeqCst);
+            cpu::irq_enable();
+            let deadline = t_start.saturating_add(poll_ns);
+            loop {
                 if pc.need_resched.load(Ordering::Acquire)
                     || (RQ_NONEMPTY.load(Ordering::Acquire) & my_bit) != 0
                     || (my_cpu == 0 && crate::inet::pending())
@@ -751,12 +809,13 @@ pub fn idle_loop() -> ! {
                     woke = true;
                     break;
                 }
+                if crate::time::now() >= deadline { break }
                 cpu::pause();
             }
+            cpu::irq_disable();
+            POLLING_CPUS.fetch_and(!my_bit, Ordering::SeqCst);
         }
 
-        cpu::irq_disable();
-        POLLING_CPUS.fetch_and(!my_bit, Ordering::SeqCst);
         if woke || (my_cpu == 0 && crate::inet::pending()) {
             IDLE_CPUS.fetch_and(!my_bit, Ordering::AcqRel);
             cpu::irq_enable();
@@ -772,6 +831,10 @@ pub fn idle_loop() -> ! {
         if empty {
             unsafe { core::arch::asm!("sti; hlt", options(nomem, nostack)) };
             IDLE_CPUS.fetch_and(!my_bit, Ordering::AcqRel);
+            if !smp::has_mwait() {
+                let total_ns = crate::time::now().saturating_sub(t_start);
+                poll_ns = adjust_halt_poll(poll_ns, total_ns, HALT_POLL_START_SMP_NS, HALT_POLL_MAX_SMP_NS);
+            }
         } else {
             IDLE_CPUS.fetch_and(!my_bit, Ordering::AcqRel);
             cpu::irq_enable();
