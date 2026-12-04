@@ -31,7 +31,7 @@ static HID_TO_KEY: [u16; 128] = [
 static MOD_KEYS: [u16; 8] = [29, 42, 56, 125, 97, 54, 100, 126];
 
 enum HidKind {
-    Keyboard { prev: [u8; 8] },
+    Keyboard { prev: [u8; 8], caps: bool },
     Mouse { prev_btns: u8 },
 }
 
@@ -44,65 +44,165 @@ struct HidInst {
 
 static HIDS: SpinLock<Vec<HidInst>> = SpinLock::new(Vec::new());
 
+/// Translate a USB HID Usage Page 0x07 key + modifier byte into Linux VT console bytes.
+fn hid_to_vt_bytes(usage: u8, mods: u8, caps: bool, out: &mut [u8; 8]) -> usize {
+    let shift = (mods & 0x22) != 0; // LShift | RShift
+    let ctrl  = (mods & 0x11) != 0; // LCtrl | RCtrl
+    let alt   = (mods & 0x44) != 0; // LAlt | RAlt
+
+    // Special keys -> Linux VT (`TERM=linux`) escape sequences
+    let seq: Option<&[u8]> = match usage {
+        0x28 => Some(b"\r"),        // Enter
+        0x29 => Some(b"\x1b"),      // Esc
+        0x2a => Some(b"\x7f"),      // Backspace (DEL, matches default VERASE=0x7f)
+        0x2b => Some(b"\t"),        // Tab
+        0x3a => Some(b"\x1b[[A"),   // F1
+        0x3b => Some(b"\x1b[[B"),   // F2
+        0x3c => Some(b"\x1b[[C"),   // F3
+        0x3d => Some(b"\x1b[[D"),   // F4
+        0x3e => Some(b"\x1b[[E"),   // F5
+        0x3f => Some(b"\x1b[17~"),  // F6
+        0x40 => Some(b"\x1b[18~"),  // F7
+        0x41 => Some(b"\x1b[19~"),  // F8
+        0x42 => Some(b"\x1b[20~"),  // F9
+        0x43 => Some(b"\x1b[21~"),  // F10
+        0x44 => Some(b"\x1b[23~"),  // F11
+        0x45 => Some(b"\x1b[24~"),  // F12
+        0x49 => Some(b"\x1b[2~"),   // Insert
+        0x4a => Some(b"\x1b[1~"),   // Home
+        0x4b => Some(b"\x1b[5~"),   // PageUp
+        0x4c => Some(b"\x1b[3~"),   // Delete
+        0x4d => Some(b"\x1b[4~"),   // End
+        0x4e => Some(b"\x1b[6~"),   // PageDown
+        0x4f => Some(b"\x1b[C"),    // Right
+        0x50 => Some(b"\x1b[D"),    // Left
+        0x51 => Some(b"\x1b[B"),    // Down
+        0x52 => Some(b"\x1b[A"),    // Up
+        0x58 => Some(b"\r"),        // KP Enter
+        _ => None,
+    };
+    if let Some(s) = seq {
+        let n = s.len().min(out.len());
+        out[..n].copy_from_slice(&s[..n]);
+        return n;
+    }
+
+    // Printable US QWERTY characters
+    let ch: Option<u8> = match usage {
+        0x04..=0x1d => {
+            let base = b'a' + (usage - 0x04);
+            if ctrl { Some(usage - 0x03) } // Ctrl-A=1 .. Ctrl-Z=26 (Ctrl-C=3 -> SIGINT!)
+            else if shift ^ caps { Some(base - 32) }
+            else { Some(base) }
+        }
+        0x1e..=0x27 => {
+            const UNSH: [u8; 10] = *b"1234567890";
+            const SHFT: [u8; 10] = *b"!@#$%^&*()";
+            let i = (usage - 0x1e) as usize;
+            Some(if shift { SHFT[i] } else { UNSH[i] })
+        }
+        0x2c => Some(if ctrl { 0 } else { b' ' }), // Space
+        0x2d => Some(if ctrl { 0x1f } else if shift { b'_' } else { b'-' }),
+        0x2e => Some(if shift { b'+' } else { b'=' }),
+        0x2f => Some(if ctrl { 0x1b } else if shift { b'{' } else { b'[' }),
+        0x30 => Some(if ctrl { 0x1d } else if shift { b'}' } else { b']' }),
+        0x31 | 0x32 => Some(if ctrl { 0x1c } else if shift { b'|' } else { b'\\' }),
+        0x33 => Some(if shift { b':' } else { b';' }),
+        0x34 => Some(if shift { b'"' } else { b'\'' }),
+        0x35 => Some(if shift { b'~' } else { b'`' }),
+        0x36 => Some(if shift { b'<' } else { b',' }),
+        0x37 => Some(if shift { b'>' } else { b'.' }),
+        0x38 => Some(if shift { b'?' } else { b'/' }),
+        0x54 => Some(b'/'),
+        0x55 => Some(b'*'),
+        0x56 => Some(b'-'),
+        0x57 => Some(b'+'),
+        0x59..=0x61 => Some(b'1' + (usage - 0x59)),
+        0x62 => Some(b'0'),
+        0x63 => Some(b'.'),
+        _ => None,
+    };
+    let Some(c) = ch else { return 0 };
+    if alt {
+        out[0] = 0x1b;
+        out[1] = c;
+        2
+    } else {
+        out[0] = c;
+        1
+    }
+}
+
 fn on_hid_report(slot: u8, dci: u8, data: &[u8]) {
-    let mut hids = HIDS.lock();
-    let Some(h) = hids.iter_mut().find(|x| x.slot == slot && x.dci == dci) else { return };
-    match &mut h.kind {
-        HidKind::Keyboard { prev } => {
-            if data.len() < 8 { return }
-            let mut cur = [0u8; 8];
-            cur.copy_from_slice(&data[..8]);
-            // Rollover error check (0x01 in key slots)
-            if cur[2] == 1 && cur[3] == 1 { return }
-            let mut changed = false;
-            // Modifiers (byte 0)
-            let mod_diff = cur[0] ^ prev[0];
-            for bit in 0..8 {
-                if mod_diff & (1 << bit) != 0 {
-                    let pressed = if cur[0] & (1 << bit) != 0 { 1 } else { 0 };
-                    h.dev.push(EV_KEY, MOD_KEYS[bit], pressed);
-                    changed = true;
+    let mut vt_feed = [0u8; 48];
+    let mut vt_len = 0usize;
+    {
+        let mut hids = HIDS.lock();
+        let Some(h) = hids.iter_mut().find(|x| x.slot == slot && x.dci == dci) else { return };
+        match &mut h.kind {
+            HidKind::Keyboard { prev, caps } => {
+                if data.len() < 8 { return }
+                let mut cur = [0u8; 8];
+                cur.copy_from_slice(&data[..8]);
+                if cur[2] == 1 && cur[3] == 1 { return }
+                let mut changed = false;
+                let mod_diff = cur[0] ^ prev[0];
+                for bit in 0..8 {
+                    if mod_diff & (1 << bit) != 0 {
+                        let pressed = if cur[0] & (1 << bit) != 0 { 1 } else { 0 };
+                        h.dev.push(EV_KEY, MOD_KEYS[bit], pressed);
+                        changed = true;
+                    }
                 }
-            }
-            // Key releases (present in prev[2..8], absent in cur[2..8])
-            for &old_k in &prev[2..8] {
-                if old_k >= 4 && (old_k as usize) < HID_TO_KEY.len() && !cur[2..8].contains(&old_k) {
-                    let code = HID_TO_KEY[old_k as usize];
-                    if code != 0 { h.dev.push(EV_KEY, code, 0); changed = true; }
+                for &old_k in &prev[2..8] {
+                    if old_k >= 4 && (old_k as usize) < HID_TO_KEY.len() && !cur[2..8].contains(&old_k) {
+                        let code = HID_TO_KEY[old_k as usize];
+                        if code != 0 { h.dev.push(EV_KEY, code, 0); changed = true; }
+                    }
                 }
-            }
-            // Key presses (present in cur[2..8], absent in prev[2..8])
-            for &new_k in &cur[2..8] {
-                if new_k >= 4 && (new_k as usize) < HID_TO_KEY.len() && !prev[2..8].contains(&new_k) {
-                    let code = HID_TO_KEY[new_k as usize];
-                    if code != 0 { h.dev.push(EV_KEY, code, 1); changed = true; }
+                for &new_k in &cur[2..8] {
+                    if new_k >= 4 && (new_k as usize) < HID_TO_KEY.len() && !prev[2..8].contains(&new_k) {
+                        if new_k == 0x39 { *caps = !*caps; } // CapsLock toggle
+                        let code = HID_TO_KEY[new_k as usize];
+                        if code != 0 { h.dev.push(EV_KEY, code, 1); changed = true; }
+                        let mut tmp = [0u8; 8];
+                        let n = hid_to_vt_bytes(new_k, cur[0], *caps, &mut tmp);
+                        if n > 0 && vt_len + n <= vt_feed.len() {
+                            vt_feed[vt_len..vt_len + n].copy_from_slice(&tmp[..n]);
+                            vt_len += n;
+                        }
+                    }
                 }
+                *prev = cur;
+                if changed { h.dev.sync(); }
             }
-            *prev = cur;
-            if changed { h.dev.sync(); }
+            HidKind::Mouse { prev_btns } => {
+                if data.len() < 3 { return }
+                let btns = data[0];
+                let dx = data[1] as i8 as i32;
+                let dy = data[2] as i8 as i32;
+                let wheel = if data.len() >= 4 { data[3] as i8 as i32 } else { 0 };
+                let mut changed = false;
+                let bmap = [(0u8, BTN_LEFT), (1u8, BTN_RIGHT), (2u8, BTN_MIDDLE)];
+                for (bit, code) in bmap {
+                    let was = (*prev_btns >> bit) & 1;
+                    let now = (btns >> bit) & 1;
+                    if was != now {
+                        h.dev.push(EV_KEY, code, now as i32);
+                        changed = true;
+                    }
+                }
+                if dx != 0 { h.dev.push(EV_REL, REL_X, dx); changed = true; }
+                if dy != 0 { h.dev.push(EV_REL, REL_Y, dy); changed = true; }
+                if wheel != 0 { h.dev.push(EV_REL, REL_WHEEL, wheel); changed = true; }
+                *prev_btns = btns;
+                if changed { h.dev.sync(); }
+            }
         }
-        HidKind::Mouse { prev_btns } => {
-            if data.len() < 3 { return }
-            let btns = data[0];
-            let dx = data[1] as i8 as i32;
-            let dy = data[2] as i8 as i32;
-            let wheel = if data.len() >= 4 { data[3] as i8 as i32 } else { 0 };
-            let mut changed = false;
-            let bmap = [(0u8, BTN_LEFT), (1u8, BTN_RIGHT), (2u8, BTN_MIDDLE)];
-            for (bit, code) in bmap {
-                let was = (*prev_btns >> bit) & 1;
-                let now = (btns >> bit) & 1;
-                if was != now {
-                    h.dev.push(EV_KEY, code, now as i32);
-                    changed = true;
-                }
-            }
-            if dx != 0 { h.dev.push(EV_REL, REL_X, dx); changed = true; }
-            if dy != 0 { h.dev.push(EV_REL, REL_Y, dy); changed = true; }
-            if wheel != 0 { h.dev.push(EV_REL, REL_WHEEL, wheel); changed = true; }
-            *prev_btns = btns;
-            if changed { h.dev.sync(); }
-        }
+    }
+    // Deliver translated keystrokes to console TTY outside HIDS lock (avoids lock nesting!)
+    if vt_len > 0 {
+        crate::tty::console_feed_bytes(&vt_feed[..vt_len]);
     }
 }
 
@@ -147,7 +247,7 @@ pub fn attach(
         for &k in HID_TO_KEY.iter().chain(MOD_KEYS.iter()) {
             if k != 0 { idev.set_key_bit(k); }
         }
-        HidKind::Keyboard { prev: [0; 8] }
+        HidKind::Keyboard { prev: [0; 8], caps: false }
     } else {
         idev.ev_bits |= (1u64 << EV_KEY) | (1u64 << EV_REL);
         idev.set_key_bit(BTN_LEFT);

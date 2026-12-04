@@ -116,6 +116,19 @@ pub fn init(rsdp: u64) {
     DEVS.set(devs);
 }
 
+/// Hard PCI blocklist (bare-metal MSI Z690 safety): NEVER size BARs, enable
+/// decoding, or bind drivers to the host NVMe drives, SPI flash, or host NIC.
+const PCI_BLOCKLIST: &[(u8, u8, u8)] = &[
+    (0x72, 0x00, 0), // Arch root LUKS NVMe (SN8000S)
+    (0x02, 0x00, 0), // Windows NVMe (Samsung)
+    (0x00, 0x1f, 5), // Z690 SPI flash controller
+    (0x05, 0x00, 0), // Host NIC
+];
+
+fn is_blocklisted(bus: u8, dev: u8, func: u8) -> bool {
+    PCI_BLOCKLIST.iter().any(|&(b, d, f)| b == bus && d == dev && f == func)
+}
+
 fn scan_bus(ecam: &mut Ecam, bus: u8, out: &mut Vec<Arc<Dev>>) {
     if bus > ecam.end { return }
     let b = ecam.bus(bus);
@@ -124,6 +137,13 @@ fn scan_bus(ecam: &mut Ecam, bus: u8, out: &mut Vec<Arc<Dev>>) {
             let cfg = b + ((dev as u64) << 15) + ((func as u64) << 12);
             let id = unsafe { core::ptr::read_volatile(cfg as *const u32) };
             if id & 0xffff == 0xffff { if func == 0 { break } continue }
+            if is_blocklisted(bus, dev, func) {
+                let hdr = unsafe { core::ptr::read_volatile((cfg + 0x0e) as *const u8) };
+                crate::println!("pci: 0000:{:02x}:{:02x}.{} {:04x}:{:04x} BLOCKLISTED (untouched)",
+                    bus, dev, func, id as u16, (id >> 16) as u16);
+                if func == 0 && (hdr & 0x80) == 0 { break }
+                continue;
+            }
             let d = probe(cfg, bus, dev, func);
             let hdr = d.r8(0x0e);
             let secondary = if hdr & 0x7f == 1 { Some(d.r8(0x19)) } else { None };

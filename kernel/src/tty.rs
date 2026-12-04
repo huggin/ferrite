@@ -61,6 +61,13 @@ pub fn init() {
 }
 pub fn console() -> Arc<dyn Inode> { CONSOLE.get().clone() }
 pub fn console_wq() -> &'static WaitQueue { &CONSOLE.get().wq }
+pub fn set_console_winsize(rows: u16, cols: u16) {
+    if let Some(tty) = CONSOLE.try_get() {
+        let mut ld = tty.ld.lock();
+        ld.winsize[0] = rows;
+        ld.winsize[1] = cols;
+    }
+}
 pub fn open_ctty() -> KResult<Arc<dyn Inode>> {
     let cur = task::current();
     if cur.proc.inner.lock().ctty { Ok(console()) } else { Err(ENXIO) }
@@ -91,11 +98,12 @@ fn echo(t: &Termios, c: u8) {
     }
 }
 
-pub fn serial_irq() {
-    let tty = CONSOLE.get();
+/// Feed input bytes (from COM1 serial IRQ or USB HID keyboard) through the console line discipline.
+pub fn console_feed_bytes(bytes: &[u8]) {
+    let Some(tty) = CONSOLE.try_get() else { return };
     let mut sigs = 0u32;
-    while crate::console::rx_ready() {
-        let mut c = crate::console::rx_byte();
+    for &raw in bytes {
+        let mut c = raw;
         let mut ld = tty.ld.lock();
         let t = ld.t;
         if c == b'\r' { if t.iflag & IGNCR != 0 { continue } if t.iflag & ICRNL != 0 { c = b'\n'; } }
@@ -149,6 +157,16 @@ pub fn serial_irq() {
         let pg = tty.fg_pgrp.load(Ordering::Relaxed);
         if pg > 0 { let _ = signal::kill(-pg, sigs); }
     }
+}
+
+pub fn serial_irq() {
+    let mut buf = [0u8; 64];
+    let mut n = 0;
+    while crate::console::rx_ready() && n < buf.len() {
+        buf[n] = crate::console::rx_byte();
+        n += 1;
+    }
+    if n > 0 { console_feed_bytes(&buf[..n]); }
 }
 
 const TCGETS: u32 = 0x5401; const TCSETS: u32 = 0x5402; const TCSETSW: u32 = 0x5403; const TCSETSF: u32 = 0x5404;

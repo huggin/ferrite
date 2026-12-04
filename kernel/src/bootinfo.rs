@@ -14,17 +14,30 @@ struct ModEntry { paddr: u64, size: u64, cmdline: u64, _r: u64 }
 struct MemEntry { addr: u64, size: u64, typ: u32, _r: u32 }
 
 pub struct BootInfo {
-    pub ram: [(u64, u64); 32],
+    pub ram: [(u64, u64); 128],
     pub nram: usize,
+    pub acpi: [(u64, u64); 32],
+    pub nacpi: usize,
     pub initrd: (u64, u64),
     pub cmdline: &'static str,
     pub rsdp: u64,
 }
 
+/// Static copy of kernel command line so `frame::init` can never overwrite it on UEFI.
+static mut CMDLINE_BUF: [u8; 4096] = [0; 4096];
+
 pub fn parse_pvh(pa: u64) -> BootInfo {
     let si = unsafe { &*(p2v(pa) as *const StartInfo) };
     assert_eq!(si.magic, 0x336ec578, "bad PVH magic");
-    let mut bi = BootInfo { ram: [(0, 0); 32], nram: 0, initrd: (0, 0), cmdline: "", rsdp: if si.rsdp_paddr != 0 { si.rsdp_paddr } else { scan_rsdp() } };
+    let mut bi = BootInfo {
+        ram: [(0, 0); 128],
+        nram: 0,
+        acpi: [(0, 0); 32],
+        nacpi: 0,
+        initrd: (0, 0),
+        cmdline: "",
+        rsdp: if si.rsdp_paddr != 0 { si.rsdp_paddr } else { scan_rsdp() },
+    };
     if si.nr_modules > 0 {
         let m = unsafe { &*(p2v(si.modlist_paddr) as *const ModEntry) };
         bi.initrd = (m.paddr, m.size);
@@ -33,7 +46,11 @@ pub fn parse_pvh(pa: u64) -> BootInfo {
         let p = p2v(si.cmdline_paddr) as *const u8;
         let mut n = 0;
         while unsafe { *p.add(n) } != 0 && n < 4096 { n += 1 }
-        bi.cmdline = unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(p, n)) };
+        unsafe {
+            core::ptr::copy_nonoverlapping(p, core::ptr::addr_of_mut!(CMDLINE_BUF) as *mut u8, n);
+            let slice = core::slice::from_raw_parts(core::ptr::addr_of!(CMDLINE_BUF) as *const u8, n);
+            bi.cmdline = core::str::from_utf8_unchecked(slice);
+        }
     }
     let (ks, ke) = crate::mm::kernel_phys_range();
     // no heap yet: fixed-size arrays only
@@ -41,10 +58,20 @@ pub fn parse_pvh(pa: u64) -> BootInfo {
     if bi.initrd.1 != 0 { reserved[2] = (bi.initrd.0 & !0xfff, (bi.initrd.0 + bi.initrd.1 + 0xfff) & !0xfff); }
     let ents = unsafe { core::slice::from_raw_parts(p2v(si.memmap_paddr) as *const MemEntry, si.memmap_entries as usize) };
     for e in ents {
+        if e.size == 0 { continue }
+        let end = e.addr.saturating_add(e.size);
+        if e.typ == 3 || e.typ == 4 {
+            // ACPI Reclaimable / ACPI NVS: remember so paging maps them for MADT/MCFG reads.
+            if bi.nacpi < bi.acpi.len() {
+                bi.acpi[bi.nacpi] = (e.addr, end);
+                bi.nacpi += 1;
+            }
+            continue;
+        }
         if e.typ != 1 { continue }
         let mut segs = [(0u64, 0u64); 8];
         let mut n = 1;
-        segs[0] = (e.addr, e.addr + e.size);
+        segs[0] = (e.addr, end);
         for &(rs, re) in &reserved {
             if re <= rs { continue }
             let mut out = [(0u64, 0u64); 8];
@@ -57,7 +84,14 @@ pub fn parse_pvh(pa: u64) -> BootInfo {
             segs = out; n = m;
         }
         for &s in &segs[..n] {
-            if s.1 > s.0 + 4096 && bi.nram < 32 { bi.ram[bi.nram] = s; bi.nram += 1; }
+            if s.1 <= s.0 + 4096 { continue }
+            // Coalesce directly adjacent usable RAM segments (common in UEFI memmaps)
+            if bi.nram > 0 && bi.ram[bi.nram - 1].1 == s.0 {
+                bi.ram[bi.nram - 1].1 = s.1;
+            } else if bi.nram < bi.ram.len() {
+                bi.ram[bi.nram] = s;
+                bi.nram += 1;
+            }
         }
     }
     bi

@@ -21,15 +21,15 @@ fn calibrate() -> u64 {
         let (khz, ..) = cpu::cpuid(0x4000_0010, 0);
         if khz != 0 { return khz as u64; }
     }
-    // 2. CPUID 0x15 crystal ratio (Raptor Lake: 38.4 MHz crystal)
+    // 2. CPUID 0x15 crystal ratio (Raptor Lake i7-13700: 38.4 MHz * 110 / 2 = 2112 MHz)
     let (max, ..) = cpu::cpuid(0, 0);
     if max >= 0x15 {
         let (den, num, hz, _) = cpu::cpuid(0x15, 0);
         if den != 0 && num != 0 && hz != 0 { return hz as u64 * num as u64 / den as u64 / 1000; }
-        if den != 0 && num != 0 && max >= 0x16 {
-            let (base_mhz, ..) = cpu::cpuid(0x16, 0);
-            if base_mhz != 0 { return base_mhz as u64 * 1000; }
-        }
+    }
+    if max >= 0x16 {
+        let (base_mhz, ..) = cpu::cpuid(0x16, 0);
+        if (base_mhz & 0xffff) != 0 { return (base_mhz & 0xffff) as u64 * 1000; }
     }
     // 3. PIT channel 2, 10 ms
     unsafe {

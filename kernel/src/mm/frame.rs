@@ -81,30 +81,45 @@ impl Buddy {
 }
 
 const LOW_LIMIT_PFN: usize = 1 << 20; // 4 GiB (mapped by boot_pml4)
+static mut DEFERRED_HIGH_META: bool = false;
+static mut FULL_NPAGES: usize = 0;
 
 /// Memory regions handed over by the boot protocol, minus reserved ranges.
 /// Registers pages below 4 GiB first (before `paging::init` maps >4 GiB RAM);
 /// call `init_high(regions)` right after `paging::init`.
 pub fn init(regions: &[(u64, u64)]) {
     let max = regions.iter().map(|r| r.1).max().unwrap_or(0);
-    let npages = (max as usize).div_ceil(PAGE_SIZE);
-    let meta_bytes = npages * core::mem::size_of::<PageMeta>();
-    // carve metadata from the first <4 GiB region big enough
-    let mut carved = None;
+    let full_npages = (max as usize).div_ceil(PAGE_SIZE);
+    let full_meta_bytes = full_npages * core::mem::size_of::<PageMeta>();
+
+    // Find the largest <4 GiB region so large UEFI RAM maps + initramfs still fit PageMeta.
+    let mut best_low = (0u64, 0u64);
     for r in regions {
         let start = (r.0 + 4095) & !4095;
         let end = r.1.min(4u64 << 30);
-        if end > start && (end - start) as usize >= meta_bytes + PAGE_SIZE {
-            carved = Some((start, start + ((meta_bytes as u64 + 4095) & !4095)));
-            break;
+        if end > start && (end - start) > (best_low.1 - best_low.0) {
+            best_low = (start, end);
         }
     }
-    let (ms, me) = carved.expect("no room for page metadata below 4 GiB");
+    let avail_low = (best_low.1 - best_low.0) as usize;
+    let (npages, meta_bytes, deferred) = if avail_low >= full_meta_bytes + PAGE_SIZE {
+        (full_npages, full_meta_bytes, false)
+    } else {
+        // Temporary low-RAM metadata (<4 GiB, 8 MiB) until paging::init maps >=4 GiB RAM!
+        let low_np = full_npages.min(LOW_LIMIT_PFN);
+        let low_bytes = low_np * core::mem::size_of::<PageMeta>();
+        assert!(avail_low >= low_bytes + PAGE_SIZE, "no room for low page metadata below 4 GiB");
+        (low_np, low_bytes, true)
+    };
+    let ms = best_low.0;
+    let me = ms + ((meta_bytes as u64 + 4095) & !4095);
     let meta = p2v(ms) as *mut PageMeta;
     unsafe {
         core::ptr::write_bytes(meta as *mut u8, 0, meta_bytes);
         META = meta;
         NPAGES = npages;
+        DEFERRED_HIGH_META = deferred;
+        FULL_NPAGES = full_npages;
     }
     let mut b = BUDDY.lock();
     b.meta = meta;
@@ -122,13 +137,47 @@ pub fn init(regions: &[(u64, u64)]) {
     }
 }
 
-/// Register RAM pages at or above 4 GiB after `paging::init(max_phys)` has
-/// installed the full 1 GiB direct map.
+/// Register RAM pages at or above 4 GiB after `paging::init` has installed
+/// the full direct map. If `PageMeta` didn't fit below 4 GiB (e.g. 128 GiB RAM
+/// + large initramfs), relocates `PageMeta` into >=4 GiB RAM first.
 pub fn init_high(regions: &[(u64, u64)]) {
     let mut b = BUDDY.lock();
+    let mut skip_high = (0usize, 0usize);
+    if unsafe { DEFERRED_HIGH_META } {
+        let full_np = unsafe { FULL_NPAGES };
+        let full_bytes = full_np * core::mem::size_of::<PageMeta>();
+        let mut best_hi = (0u64, 0u64);
+        for r in regions {
+            let start = ((r.0 + 4095) & !4095).max(4u64 << 30);
+            let end = r.1;
+            if end > start && (end - start) > (best_hi.1 - best_hi.0) {
+                best_hi = (start, end);
+            }
+        }
+        assert!((best_hi.1 - best_hi.0) as usize >= full_bytes + PAGE_SIZE, "no room for high PageMeta");
+        let hms = best_hi.0;
+        let hme = hms + ((full_bytes as u64 + 4095) & !4095);
+        let new_meta = p2v(hms) as *mut PageMeta;
+        unsafe {
+            core::ptr::write_bytes(new_meta as *mut u8, 0, full_bytes);
+            core::ptr::copy_nonoverlapping(META, new_meta, NPAGES);
+            META = new_meta;
+            NPAGES = full_np;
+            DEFERRED_HIGH_META = false;
+        }
+        b.meta = new_meta;
+        b.npages = full_np;
+        skip_high = ((hms >> 12) as usize, (hme >> 12) as usize);
+    }
     for r in regions {
-        let s = (((r.0 + 4095) >> 12) as usize).max(LOW_LIMIT_PFN);
+        let mut s = (((r.0 + 4095) >> 12) as usize).max(LOW_LIMIT_PFN);
         let e = (r.1 >> 12) as usize;
+        if s >= e { continue }
+        let (a, z) = skip_high;
+        if z > a && s < z && e > a {
+            add_range(&mut b, s, a.max(s));
+            s = z.max(s);
+        }
         if s < e {
             add_range(&mut b, s, e);
         }

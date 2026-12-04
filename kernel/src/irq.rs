@@ -17,11 +17,19 @@ const X2APIC_ID: u32 = 0x802;
 
 static mut IOAPIC: u64 = 0;
 
-/// Local x2APIC setup shared by BSP and every AP.
+/// Local x2APIC setup shared by BSP and every AP (two-step xAPIC->x2APIC enable per Intel SDM).
 pub fn init_local() {
     unsafe {
-        let base = rdmsr(MSR_APIC_BASE);
-        wrmsr(MSR_APIC_BASE, base | (1 << 11) | (1 << 10));
+        let mut base = rdmsr(MSR_APIC_BASE);
+        if base & (1 << 11) == 0 {
+            base |= 1 << 11;
+            wrmsr(MSR_APIC_BASE, base);
+        }
+        if base & (1 << 10) == 0 {
+            base |= 1 << 10;
+            wrmsr(MSR_APIC_BASE, base);
+        }
+        wrmsr(0x828, 0); // clear ESR
         wrmsr(X2APIC_SVR, 0x100 | SPURIOUS_VEC as u64);
         // TSC-deadline mode (deadline = 0 disarms the timer until programmed)
         wrmsr(X2APIC_LVT_TIMER, (0b10 << 17) | TIMER_VEC as u64);

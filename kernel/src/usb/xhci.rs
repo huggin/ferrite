@@ -363,14 +363,20 @@ impl Xhci {
         }
     }
 
-    /// Check if root port `port` (1-based) has a connected device; reset it and return xHCI speed ID.
+    /// Check if root port `port` (1-based) has a connected device; power on if needed, reset, and return xHCI speed ID.
     pub fn probe_and_reset_port(&self, port: u8) -> Option<u8> {
         let portsc_addr = {
             let g = self.inner.lock();
             if port == 0 || port > g.max_ports { return None }
             g.op + 0x400 + ((port as u64 - 1) * 0x10)
         };
-        let v = r32(portsc_addr);
+        let mut v = r32(portsc_addr);
+        // Ensure Port Power (PP, bit 9) is enabled on real hardware xHCI controllers
+        if v & (1 << 9) == 0 {
+            w32(portsc_addr, 1 << 9);
+            delay_us(20_000);
+            v = r32(portsc_addr);
+        }
         if v & 1 == 0 { return None } // CCS == 0: nothing attached
         // USB3 ports may already be enabled (PED=1) on connect
         if v & 2 == 0 {
@@ -407,7 +413,16 @@ impl Xhci {
         if cc == CC_SUCCESS && slot > 0 { Some(slot) } else { None }
     }
 
-    pub fn address_device(&self, slot: u8, port: u8, speed: u8) -> bool {
+    /// Address a root or hub-downstream USB device (with xHCI Route String + TT Hub Slot/Port).
+    pub fn address_device_ex(
+        &self,
+        slot: u8,
+        root_port: u8,
+        route_string: u32,
+        speed: u8,
+        parent_hub_slot: u8,
+        parent_port: u8,
+    ) -> bool {
         let _cl = self.cmd_lock.lock();
         let Some(out_pfn) = frame::alloc_zeroed() else { return false };
         let Some(in_pfn) = frame::alloc_zeroed() else { return false };
@@ -435,8 +450,15 @@ impl Xhci {
                 icc.add(1).write_volatile(0x3);
                 // Slot Context (offset csz)
                 let sc = in_va.add(csz) as *mut u32;
-                sc.add(0).write_volatile(((speed as u32) << 20) | (1 << 27)); // Context Entries = 1
-                sc.add(1).write_volatile((port as u32) << 16);
+                sc.add(0).write_volatile((route_string & 0x000f_ffff) | ((speed as u32) << 20) | (1 << 27));
+                sc.add(1).write_volatile((root_port as u32) << 16);
+                // TT Hub Slot ID & TT Port Number when LS/FS device sits behind a HS hub
+                let tt = if parent_hub_slot != 0 && (speed == 1 || speed == 2) {
+                    (parent_hub_slot as u32) | ((parent_port as u32) << 8)
+                } else {
+                    0
+                };
+                sc.add(2).write_volatile(tt);
                 // EP0 Context (offset 2 * csz)
                 let ep0 = in_va.add(2 * csz) as *mut u32;
                 ep0.add(0).write_volatile(0);
@@ -463,6 +485,37 @@ impl Xhci {
         }
         matches!(self.wait_cmd(500), Some((CC_SUCCESS, _)))
     }
+
+    /// Mark an addressed slot as an external USB Hub in its xHCI Slot Context (xHCI 4.6.6).
+    pub fn configure_hub(&self, slot: u8, num_ports: u8, speed: u8) -> bool {
+        let _cl = self.cmd_lock.lock();
+        {
+            let mut g = self.inner.lock();
+            let csz = g.ctx_size;
+            let Some(Some(st)) = g.slots.get(slot as usize) else { return false };
+            let in_pa = st.in_ctx_pa;
+            unsafe {
+                core::ptr::write_bytes(st.in_ctx_va, 0, 4096);
+                let icc = st.in_ctx_va as *mut u32;
+                icc.add(1).write_volatile(1); // A0 (Slot Context)
+                core::ptr::copy_nonoverlapping(st.out_ctx_va, st.in_ctx_va.add(csz), csz);
+                let sc = st.in_ctx_va.add(csz) as *mut u32;
+                let dw0 = sc.add(0).read_volatile() | (1 << 26); // Hub = 1
+                let dw1 = (sc.add(1).read_volatile() & 0x00ff_ffff) | ((num_ports as u32) << 24);
+                let mut dw2 = sc.add(2).read_volatile();
+                if speed == 3 { dw2 |= 3 << 16; } // TTT = 32 FS bit-times for HS hub
+                sc.add(0).write_volatile(dw0);
+                sc.add(1).write_volatile(dw1);
+                sc.add(2).write_volatile(dw2);
+            }
+            g.cmd_res.done = false;
+            g.cmd_ring.push(in_pa, 0, (TRB_CONFIG_EP << 10) | ((slot as u32) << 24));
+            g.ring_db(0, 0);
+        }
+        matches!(self.wait_cmd(500), Some((CC_SUCCESS, _)))
+    }
+
+    pub fn sleep_ms(&self, ms: u64) { delay_us(ms * 1000); }
 
     pub fn update_ep0_mps(&self, slot: u8, mps: u16) -> bool {
         let _cl = self.cmd_lock.lock();

@@ -46,19 +46,54 @@ pub fn invpcid_single(id: u16) {
     unsafe { core::arch::asm!("invpcid {}, [{}]", in(reg) 1u64, in(reg) &desc, options(nostack)) };
 }
 
-/// Build the final kernel address space: direct map of all RAM with 1 GiB
-/// pages (global, NX), kernel image window kept from boot.
-pub fn init(max_phys: u64) {
+fn overlaps_any(lo: u64, hi: u64, ranges: &[(u64, u64)]) -> bool {
+    ranges.iter().any(|&(s, e)| e > s && s < hi && e > lo)
+}
+
+/// Build the final kernel address space:
+/// - Below 4 GiB: 2 MiB pages covering ONLY actual RAM, ACPI/NVS, kernel, initrd,
+///   and 0..2 MiB low memory — leaving the PCI MMIO hole / LAPIC / IOAPIC unmapped
+///   so there are ZERO WB-over-MMIO cacheability aliases on bare metal.
+/// - At/above 4 GiB: 1 GiB pages ONLY for GiB slots overlapping actual RAM/ACPI/initrd
+///   (never covering 64-bit PCI BARs such as RTX 5090 BAR1).
+pub fn init(max_phys: u64, ram: &[(u64, u64)], acpi: &[(u64, u64)], initrd: (u64, u64), rsdp: u64) {
     let pml4 = frame::alloc_zeroed().expect("pml4") as u64 * 4096;
     let t = table(pml4);
     let boot = unsafe { &boot_pml4 };
     t[511] = boot[511];
-    // direct map: up to 512 GiB per PDPT; we need one PDPT (this machine has < 512 GiB)
+    let kr = crate::mm::kernel_phys_range();
+    let rsdp_range = if rsdp != 0 { (rsdp & !0xfff, (rsdp & !0xfff) + 4096) } else { (0, 0) };
+    let extra = [kr, (initrd.0, initrd.0.saturating_add(initrd.1)), rsdp_range];
     let gib = max_phys.max(4 << 30).div_ceil(1 << 30);
     assert!(gib <= 512);
     let pdpt = frame::alloc_zeroed().unwrap() as u64 * 4096;
     let pt = table(pdpt);
-    for i in 0..gib as usize { pt[i] = ((i as u64) << 30) | P | W | PS | G | NX; }
+
+    // 0..4 GiB: 2 MiB granularity to skip PCI MMIO holes cleanly
+    for g in 0..4usize {
+        let pd_pa = frame::alloc_zeroed().unwrap() as u64 * 4096;
+        let pd = table(pd_pa);
+        for m in 0..512usize {
+            let lo = ((g as u64) << 30) + ((m as u64) << 21);
+            let hi = lo + (2 << 20);
+            let map = lo == 0
+                || overlaps_any(lo, hi, ram)
+                || overlaps_any(lo, hi, acpi)
+                || overlaps_any(lo, hi, &extra);
+            if map {
+                pd[m] = lo | P | W | PS | G | NX;
+            }
+        }
+        pt[g] = pd_pa | P | W;
+    }
+    // >= 4 GiB: 1 GiB pages ONLY where RAM/ACPI/initrd exist
+    for i in 4..gib as usize {
+        let lo = (i as u64) << 30;
+        let hi = lo + (1 << 30);
+        if overlaps_any(lo, hi, ram) || overlaps_any(lo, hi, acpi) || overlaps_any(lo, hi, &extra) {
+            pt[i] = lo | P | W | PS | G | NX;
+        }
+    }
     t[256] = pdpt | P | W;
     // pre-create the remaining kernel PDPTs so every user PML4 can share them
     for i in 257..511 {

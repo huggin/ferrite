@@ -48,14 +48,18 @@ pub fn cmdline() -> &'static str { CMDLINE.try_get().copied().unwrap_or("") }
 #[unsafe(no_mangle)]
 pub extern "C" fn kmain(start_info: u64) -> ! {
     console::init();
+    console::port80(0x10);
     let bi = bootinfo::parse_pvh(start_info);
     CMDLINE.set(bi.cmdline);
     let ram = &bi.ram[..bi.nram];
+    let acpi = &bi.acpi[..bi.nacpi];
     for r in ram { println!("ram: {:#x}-{:#x}", r.0, r.1); }
-    let max_phys = ram.iter().map(|r| r.1).max().unwrap_or(0);
+    let max_phys = ram.iter().chain(acpi.iter()).map(|r| r.1).max().unwrap_or(0)
+        .max(bi.initrd.0.saturating_add(bi.initrd.1));
     mm::frame::init(ram);
-    mm::paging::init(max_phys);
+    mm::paging::init(max_phys, ram, acpi, bi.initrd, bi.rsdp);
     mm::frame::init_high(ram);
+    console::port80(0x20);
     arch::gdt::init_bsp();
     arch::trap::init();
     arch::smp::init_cpu_local(0);
@@ -67,6 +71,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     let (ioapic, cpus) = bootinfo::madt(bi.rsdp);
     irq::init(ioapic);
     arch::smp::init(&cpus);
+    console::port80(0x30);
     pci::init(bi.rsdp);
     let (np, nf) = mm::frame::stats();
     println!("ferrite: {} MiB RAM ({} MiB free), TSC {} MHz, {} CPU(s), cmdline '{}'",
@@ -77,10 +82,12 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     fs::set_root(root.clone());
     let devdir = fs::tmpfs::TmpDir::new_root();
     fs::dev::init(&devdir);
+    console::port80(0x40);
     fb::init(bi.cmdline);
     syscall::fs::set_devtmpfs(devdir.clone());
     sysfs::init();
     pci::sysfs(&sysfs::root());
+    console::port80(0x50);
     usb::init();
     inet::init(bi.cmdline);
     sound::init();
@@ -95,6 +102,10 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     for d in [&b"dev"[..], b"proc", b"sys", b"tmp", b"run"] { let _ = root.create(d, fs::S_IFDIR | 0o755, 0); }
     let _ = fs::mount(b"/dev", devdir, "devtmpfs", b"devtmpfs");
     tty::init();
+    if let Some((rows, cols)) = fb::fbcon_winsize() {
+        tty::set_console_winsize(rows, cols);
+    }
+    console::port80(0x60);
 
     // tasks: the boot context becomes the idle task (and APs get their own idle tasks)
     let kmm = mm::vm::Mm::new().expect("kernel mm");
@@ -143,8 +154,15 @@ fn start_init(path: &[u8]) {
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     cpu::irq_disable();
+    console::port80(0xEE);
     arch::smp::stop_other_cpus();
-    unsafe { console::force_unlock() };
-    println!("\nKERNEL PANIC (CPU {}): {}", arch::gdt::cpu_id_safe(), info);
+    console::mark_ram_ring_panic();
+    unsafe {
+        console::force_unlock();
+        fb::force_unlock_panic();
+    }
+    println!("\n================ KERNEL PANIC (CPU {}) ================", arch::gdt::cpu_id_safe());
+    println!("{}", info);
+    println!("=======================================================");
     power::poweroff(0x7f);
 }
