@@ -8,7 +8,7 @@ use crate::arch::trap::TrapFrame;
 use crate::errno::*;
 use crate::fs::Inode;
 use crate::sync::{RawRwLock, RawSpinLock};
-use super::paging::{self, table, A, ADDR_MASK, D, NX, P, PS, U, W};
+use super::paging::{self, table, A, ADDR_MASK, D, NX, P, PCD, PS, PWT, U, W};
 use super::{frame, page_ptr, PAGE_SIZE, USER_END};
 
 pub const PROT_READ: u32 = 1;
@@ -25,6 +25,9 @@ pub const MAP_FIXED_NOREPLACE: u32 = 0x100000;
 
 /// PTE software bit: page is mapped but PROT_NONE (P cleared, frame kept).
 const SW_PROTNONE: u64 = 1 << 9;
+/// PTE software bit: device MMIO mapping (e.g. `/dev/fb0`, PCI BARs) — not
+/// tracked in RAM buddy `frame::refcount` (never call `frame::get/put`).
+const SW_MMIO: u64 = 1 << 10;
 
 #[derive(Clone)]
 pub struct Vma {
@@ -440,7 +443,8 @@ impl Mm {
             if e & (P | SW_PROTNONE) != 0 {
                 let pa = e & ADDR_MASK;
                 let keep_w = e & W != 0 && prot & PROT_WRITE != 0;
-                pt[i] = pa | pte_flags(prot, keep_w);
+                let mmio_bits = e & (SW_MMIO | PWT | PCD);
+                pt[i] = pa | pte_flags(prot, keep_w) | mmio_bits;
                 if use_invlpg { unsafe { cpu::invlpg(a) }; }
                 modified = true;
             }
@@ -677,16 +681,21 @@ impl Mm {
         // not present: populate
         let new = if let Some(f) = &vma.file {
             let idx = vma.pgoff + (page - vma.start) / 4096;
-            let fp = f.get_page(idx)?; // takes a reference
-            if vma.shared() {
-                ((fp as u64) << 12) | pte_flags(vma.prot, true)
-            } else if write {
-                let np = frame::alloc_page().ok_or(ENOMEM)?;
-                unsafe { core::ptr::copy_nonoverlapping(page_ptr(fp), page_ptr(np), PAGE_SIZE) };
-                frame::put(fp);
-                ((np as u64) << 12) | pte_flags(vma.prot, true)
+            if let Some((pa, wc)) = f.mmio_page(idx) {
+                let cache = if wc { PWT } else { PCD | PWT };
+                (pa & ADDR_MASK) | pte_flags(vma.prot, true) | SW_MMIO | cache
             } else {
-                ((fp as u64) << 12) | pte_flags(vma.prot, false)
+                let fp = f.get_page(idx)?; // takes a reference
+                if vma.shared() {
+                    ((fp as u64) << 12) | pte_flags(vma.prot, true)
+                } else if write {
+                    let np = frame::alloc_page().ok_or(ENOMEM)?;
+                    unsafe { core::ptr::copy_nonoverlapping(page_ptr(fp), page_ptr(np), PAGE_SIZE) };
+                    frame::put(fp);
+                    ((np as u64) << 12) | pte_flags(vma.prot, true)
+                } else {
+                    ((fp as u64) << 12) | pte_flags(vma.prot, false)
+                }
             }
         } else if write || vma.shared() {
             let np = frame::alloc_zeroed().ok_or(ENOMEM)?;
@@ -843,6 +852,10 @@ fn copy_level(src: u64, level: u32, base: u64, vmas: &BTreeMap<u64, Vma>) -> KRe
         }
         if level == 1 {
             if e & (P | SW_PROTNONE) == 0 { continue }
+            if e & SW_MMIO != 0 {
+                d[i] = e;
+                continue;
+            }
             let pfn = ((e & ADDR_MASK) >> 12) as usize;
             frame::get(pfn);
             let shared = find_vma(vmas, va).map(|v| v.shared()).unwrap_or(false);
@@ -865,7 +878,9 @@ fn free_level(pa: u64, level: u32, batch: &mut frame::FreeBatch) {
     for i in 0..512 {
         let e = t[i];
         if level == 1 {
-            if e & (P | SW_PROTNONE) != 0 { batch.put(((e & ADDR_MASK) >> 12) as usize); }
+            if e & (P | SW_PROTNONE) != 0 && e & SW_MMIO == 0 {
+                batch.put(((e & ADDR_MASK) >> 12) as usize);
+            }
         } else if level == 2 && e & PS != 0 {
             put_huge(e);
         } else if e & P != 0 {
@@ -908,7 +923,9 @@ impl Mm {
             let e = pt[i];
             if e & (P | SW_PROTNONE) != 0 {
                 pt[i] = 0;
-                gather.push(((e & ADDR_MASK) >> 12) as usize);
+                if e & SW_MMIO == 0 {
+                    gather.push(((e & ADDR_MASK) >> 12) as usize);
+                }
                 if flushed < 4 { unsafe { cpu::invlpg(a) }; }
                 flushed += 1;
             }

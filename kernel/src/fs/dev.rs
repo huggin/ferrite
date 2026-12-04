@@ -70,6 +70,8 @@ pub fn open_chr(rdev: u64) -> KResult<Arc<dyn Inode>> {
         (1, 9) => Ok(MEMDEVS.get()[4].clone()),
         (5, 0) => crate::tty::open_ctty(),
         (5, 1) | (4, 64) => Ok(crate::tty::console()),
+        (5, 2) => crate::tty::open_ptmx(),
+        (136, min) => crate::tty::open_pts(min as u32),
         _ => match CHRDEVS.lock().iter().find(|c| c.0 == maj) { Some(c) => (c.2)(rdev), None => Err(ENXIO) },
     }
 }
@@ -106,7 +108,7 @@ pub fn init(devdir: &Arc<TmpDir>) {
     DEVDIR.set(devdir.clone());
     MEMDEVS.set([0u8, 1, 2, 3, 4].map(|k| Arc::new(Mem { kind: k, ino: alloc_ino() }) as Arc<dyn Inode>));
     for (name, rdev) in [("null", mkdev(1, 3)), ("zero", mkdev(1, 5)), ("full", mkdev(1, 7)), ("random", mkdev(1, 8)),
-                         ("urandom", mkdev(1, 9)), ("tty", mkdev(5, 0)), ("ttyS0", mkdev(4, 64))] {
+                         ("urandom", mkdev(1, 9)), ("tty", mkdev(5, 0)), ("ptmx", mkdev(5, 2)), ("ttyS0", mkdev(4, 64))] {
         let _ = devdir.create(name.as_bytes(), S_IFCHR | 0o666, rdev);
     }
     devdir.insert(b"console", Arc::new(ConsoleDev(alloc_ino())));
@@ -115,5 +117,7 @@ pub fn init(devdir: &Arc<TmpDir>) {
     let _ = devdir.symlink(b"stdout", b"/proc/self/fd/1");
     let _ = devdir.symlink(b"stderr", b"/proc/self/fd/2");
     let _ = devdir.create(b"shm", S_IFDIR | 0o1777, 0);
-    let _ = devdir.create(b"pts", S_IFDIR | 0o755, 0);
+    if let Ok(pts) = devdir.create(b"pts", S_IFDIR | 0o755, 0) {
+        crate::tty::set_pts_dir(pts);
+    }
 }

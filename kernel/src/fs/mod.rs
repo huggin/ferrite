@@ -131,6 +131,9 @@ pub trait Inode: Send + Sync + Any {
     fn seekable(&self) -> bool { true }
     /// Page frame backing file page `idx` (with a reference taken), for mmap.
     fn get_page(&self, idx: u64) -> KResult<usize> { Err(ENODEV) }
+    /// Direct MMIO physical address + write-combining flag for device `mmap`
+    /// (e.g. `/dev/fb0` or PCI BARs). Returns `None` for normal RAM-backed files.
+    fn mmio_page(&self, _idx: u64) -> Option<(u64, bool)> { None }
 
     // directories
     fn lookup(&self, name: &[u8]) -> KResult<Arc<dyn Inode>> { Err(ENOTDIR) }
@@ -332,6 +335,7 @@ fn same(a: &Arc<dyn Inode>, b: &Arc<dyn Inode>) -> bool { Arc::as_ptr(a) as *con
 pub fn mount(path: &[u8], root: Arc<dyn Inode>, fstype: &'static str, source: &[u8]) -> KResult<()> {
     let (mp, canon) = resolve(None, path, true)?;
     if !mp.is_dir() { return Err(ENOTDIR) }
+    if same(&root, &mp) { return Ok(()) }
     let _g = VFS_BRLOCK.write();
     let m = unsafe { &mut *MOUNTS.0.get() };
     m.push(Mount { root, mountpoint: mp, path: canon, fstype, source: source.to_vec() });
@@ -534,7 +538,10 @@ fn resolve_depth(start: Option<Start>, path: &[u8], follow: bool, _depth: u32, w
         if comp == b".." {
             if same(&cur, root) { continue }
             let mut c = cur.clone();
-            while let Some(mp) = mountpoint_of(&c) { c = mp; }
+            while let Some(mp) = mountpoint_of(&c) {
+                if same(&mp, &c) { break }
+                c = mp;
+            }
             cur = c.parent().unwrap_or_else(|| root.clone());
             if want_path { if let Some(p) = cpath.iter().rposition(|&b| b == b'/') { cpath.truncate(p.max(1)); } }
             continue;

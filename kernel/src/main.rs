@@ -9,6 +9,7 @@ mod console;
 mod arch;
 mod bootinfo;
 mod errno;
+mod fb;
 mod fs;
 mod irq;
 mod mm;
@@ -71,6 +72,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     fs::set_root(root.clone());
     let devdir = fs::tmpfs::TmpDir::new_root();
     fs::dev::init(&devdir);
+    fb::init();
     syscall::fs::set_devtmpfs(devdir.clone());
     sysfs::init();
     pci::sysfs(&sysfs::root());
@@ -110,10 +112,11 @@ fn start_init(path: &[u8]) {
     let saved = arch::gdt::percpu().current;
     arch::gdt::percpu().current = Arc::as_ptr(&t) as u64;
     {
+        let con_ino = fs::resolve_inode(None, b"/dev/console", true).unwrap_or_else(|_| tty::console());
         let files = t.files();
         let mut ft = files.lock();
         for _ in 0..3 {
-            let con = fs::File::new(tty::console(), fs::O_RDWR, b"/dev/console".to_vec()).unwrap();
+            let con = fs::File::new(con_ino.clone(), fs::O_RDWR, b"/dev/console".to_vec()).unwrap();
             ft.alloc(con, false).unwrap();
         }
     }

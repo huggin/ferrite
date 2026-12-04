@@ -22,7 +22,8 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -
     } else {
         let f = super::fs::file(fd)?;
         let m = f.inode.mode() & S_IFMT;
-        let chr = if m == S_IFCHR { f.inode.get_page(0).map(crate::mm::frame::put) } else { Ok(()) };
+        let is_mmio = m == S_IFCHR && f.inode.mmio_page(0).is_some();
+        let chr = if m == S_IFCHR && !is_mmio { f.inode.get_page(0).map(crate::mm::frame::put) } else { Ok(()) };
         if chr == Err(ENODEV) {
             None // /dev/zero and friends: anonymous
         } else {
