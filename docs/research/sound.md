@@ -53,6 +53,8 @@ A driver whose `trigger` must sleep can declare `nonatomic() = true`. The core t
 
 After an underrun, the next stream on the same device played 0.2 s (one full ring) faster than real time. In the first version, the core recorded the xrun in the interrupt handler but sent `STOP` only at the application's next ioctl, which in the underrun test came 0.5 s later. During that time QEMU kept the voice running with nothing queued, and its audio clock later caught up on the next stream. Linux stops within one period, from a work item. Ferrite has no kernel threads, so the virtio driver now sends `STOP` without waiting for the reply. Requests on the control queue are handled in order, so a later `RELEASE` or `START` still lands after the `STOP`. The PCM core now stops the device inside the interrupt handler.
 
+A `PREPARE` right after a `DROP` sometimes failed with `EBADFD`, after a 1 s wait. The latency benchmark below found it, because each of its runs is a `START`, a wait for the first period, then a `DROP` and a `PREPARE`, and half of those runs failed. A period re-queued by a completion just before the stop is announced on the tx queue, and QEMU may handle the control queue's `RELEASE` before it takes that message off the tx queue. `RELEASE` returns only messages the device has taken, so the late message stayed on the stopped stream until the next `RELEASE`. `sync_stop` now sends `RELEASE` again every 20 ms while messages are still out, for up to 1 s.
+
 ## Proofs
 
 All runs use QEMU 11 with `-device virtio-sound-pci` and `-audiodev wav`, pinned to CPUs 16-23. `scripts/wavcheck.py` reads channel 0 of the recorded WAV file.
@@ -70,7 +72,7 @@ wavcheck: PASS build/sound-smoke/out-ferrite-virtio-tone.wav: 440.00 Hz, rms 0.3
 
 | Command | Result on ferrite | Linux 7.3.6 |
 |---|---|---|
-| `aplay /tone.wav` (default device, dmix) | rc 0; 440.01 Hz, 1.999 s, 0 gaps, other-than-tone -66.5 dB | not measured |
+| `aplay /tone.wav` (default device: alsa-lib's plug over hw for this card) | rc 0; 440.01 Hz, 1.999 s, 0 gaps, other-than-tone -66.5 dB | not measured |
 | `speaker-test -D hw:0,0 -c 2 -t sine -f 440 -l 1` | rc 0; 440.07 Hz, 3.000 s, 0 gaps, -79.6 dB | identical numbers |
 | `aplay -D plughw:0,0 -r 44100 -f S16_LE -c 1 -d 1 /dev/zero` | rc 0 | rc 0 |
 
@@ -113,6 +115,16 @@ TICK_TIME: ALL
 | `pcm_mmap` | 1 s of `MMAP_INTERLEAVED` through `snd_pcm_mmap_begin`/`commit`, with an explicit start | PASS: 17 commits, 16 wakeups, drained after 1.002 s |
 
 The tests also pass in other orders. One run went xrun, mmap, nonblock, xrun, mmap, and every test passed with the expected timing.
+
+**Start latency and period wakeups (`pcm_latency`, also in the tests mode).** The test uses raw ioctls, S16_LE stereo at 48 kHz, 10 ms periods and 4 periods per ring. It makes 20 starts of a prefilled ring and times the gap from the `START` ioctl to the first `STATUS` that shows `hw_ptr` moved. It then plays 3 s paced by `poll()` and records the spacing of the period wakeups. Both kernels ran under the same QEMU configuration, pinned to CPUs 16-19:
+
+| | ferrite, 1 CPU | Linux 7.3.6, 1 CPU | ferrite, 4 CPUs | Linux 7.3.6, 4 CPUs |
+|---|---|---|---|---|
+| `START` to first position change, median (min, max) | 10.05 ms (6.31, 10.09) | 9.96 ms (5.04, 9.99) | 10.06 ms (5.46, 10.12) | 9.93 ms (2.01, 9.99) |
+| wakeup spacing: mean, standard deviation | 10.021 ms, 0.590 ms | 10.001 ms, 0.589 ms | 10.030 ms, 0.592 ms | 10.032 ms, 0.094 ms |
+| largest deviation from 10 ms | 9.995 ms | 9.983 ms | 9.995 ms | 0.991 ms |
+
+QEMU sets most of these numbers, not the guest. virtio-sound reports position only when a period comes back, so the first position change is the first period completion, about one period after `START` on both kernels. The wakeup spacing follows QEMU's audio timer, which sometimes returns two periods together, so a largest deviation near one period appears on both kernels. The one Linux run at 4 CPUs without such a pair (standard deviation 0.094 ms) is a single run, not a trend. Ferrite's mean spacing is 0.2 % longer than 10 ms in three runs out of four. That is about 6 ms over 3 s, close to the noise in these runs. The guest code under test is the interrupt-to-wakeup path, and it costs microseconds, far below QEMU's millisecond timer. Measuring it needs a device whose position moves in steps much finer than a period.
 
 **No regressions.** `cargo build` in `kernel/` finishes with 0 warnings. `cargo build --features nvidia` also finishes with 0 warnings. `taskset -c 16-23 ./scripts/compare.sh` prints `PASS 30/30`.
 
