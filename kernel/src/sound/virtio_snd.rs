@@ -315,17 +315,32 @@ impl Backend for VStream {
     /// virtsnd_pcm_sync_stop: RELEASE makes the device hand back every queued
     /// message. `stopped` stays set until that has happened, so a failed
     /// flush is retried by the next prepare, hw_params or close.
+    ///
+    /// RELEASE is sent again while messages are still out. A period re-queued
+    /// by a completion just before the stop is kicked on the tx queue, and
+    /// QEMU may handle the control queue's RELEASE before it takes that
+    /// message off the tx queue; RELEASE flushes only what the device has
+    /// taken, so the late message would sit on the stopped stream until the
+    /// next RELEASE. Without the retry, every PREPARE that followed a DROP
+    /// right after a period completion failed with EBADFD after waiting 1 s.
     fn sync_stop(&self) {
         if !self.stopped.load(Ordering::Acquire) { return }
-        if let Err(e) = dev().pcm_cmd(R_PCM_RELEASE, self.sid) {
-            crate::println!("virtio-snd: SID {}: RELEASE failed: {:?}", self.sid, e);
-            return;
-        }
         let deadline = crate::time::now() + 1_000_000_000;
-        let r = wait_until(&[&self.msg_empty], Some(deadline), || if self.inflight.load(Ordering::Acquire) == 0 { Some(()) } else { None });
-        if r.is_err() {
-            crate::println!("virtio-snd: SID {}: failed to flush I/O queue", self.sid);
-            return;
+        let empty = || if self.inflight.load(Ordering::Acquire) == 0 { Some(()) } else { None };
+        loop {
+            if let Err(e) = dev().pcm_cmd(R_PCM_RELEASE, self.sid) {
+                crate::println!("virtio-snd: SID {}: RELEASE failed: {:?}", self.sid, e);
+                return;
+            }
+            let now = crate::time::now();
+            match wait_until(&[&self.msg_empty], Some((now + 20_000_000).min(deadline)), empty) {
+                Ok(()) => break,
+                Err(ETIMEDOUT) if now < deadline => continue,
+                Err(_) => {
+                    crate::println!("virtio-snd: SID {}: failed to flush I/O queue", self.sid);
+                    return;
+                }
+            }
         }
         self.stopped.store(false, Ordering::Release);
     }
