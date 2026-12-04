@@ -3,11 +3,14 @@
 //!
 //! From the volume it was loaded from it reads:
 //!   \EFI\ferrite\ferrite         kernel ELF (required)
-//!   \EFI\ferrite\initramfs.cpio  initramfs (optional: no module if missing)
+//!   \EFI\ferrite\initramfs.cpio.zst  zstd initramfs, decompressed here
+//!   \EFI\ferrite\initramfs.cpio  plain initramfs, used when there is no .zst
+//!                                (optional: no module if neither exists)
 //!   \EFI\ferrite\cmdline.txt     kernel command line (optional: empty)
 //!
 //! Then it loads the kernel's PT_LOAD segments at their physical addresses,
-//! puts the initramfs below 4 GiB, builds a PVH `hvm_start_info` (cmdline,
+//! puts the uncompressed initramfs below 4 GiB if it fits (above otherwise),
+//! builds a PVH `hvm_start_info` (cmdline,
 //! one module, ACPI RSDP, E820 map converted from the UEFI memory map),
 //! appends `efifb=<base>,<width>,<height>,<stride>,<bgrx|rgbx>` for the GOP
 //! framebuffer, exits boot services and drops to 32-bit protected mode to
@@ -25,6 +28,7 @@ extern crate alloc;
 mod elf;
 mod pvh;
 mod trampoline;
+mod zst;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -40,6 +44,7 @@ use uefi::{CStr16, cstr16, println};
 
 const KERNEL_PATH: &CStr16 = cstr16!("\\EFI\\ferrite\\ferrite");
 const INITRD_PATH: &CStr16 = cstr16!("\\EFI\\ferrite\\initramfs.cpio");
+const INITRD_ZST_PATH: &CStr16 = cstr16!("\\EFI\\ferrite\\initramfs.cpio.zst");
 const CMDLINE_PATH: &CStr16 = cstr16!("\\EFI\\ferrite\\cmdline.txt");
 
 /// Highest address for anything the 32-bit entry or the kernel's boot page
@@ -72,6 +77,9 @@ fn main() -> Status {
         return e.status();
     }
     println!("ferrite-loader {}: booting ferrite via its PVH entry", env!("CARGO_PKG_VERSION"));
+    // The boot manager arms a 5-minute watchdog; reading and decompressing a
+    // multi-GB initramfs on slow firmware could get close. Timeout 0 disarms it.
+    let _ = boot::set_watchdog_timer(0, 0x10000, None);
     match prepare() {
         Ok(p) => boot_kernel(p),
         Err(msg) => {
@@ -92,10 +100,15 @@ fn prepare() -> Result<Prepared, String> {
     let mut root = sfs.open_volume().map_err(|e| alloc::format!("open_volume: {e:?}"))?;
     let kernel = read_file(&mut root, KERNEL_PATH)?.ok_or_else(|| alloc::format!("{KERNEL_PATH} not found"))?;
     println!("ferrite-loader: read {} ({} bytes)", KERNEL_PATH, kernel.len());
-    let initrd = read_file(&mut root, INITRD_PATH)?;
+    // initramfs.cpio.zst wins over initramfs.cpio when both are present
+    let t = Timer::start();
+    let (initrd, compressed) = match read_file(&mut root, INITRD_ZST_PATH)? {
+        Some(d) => (Some(d), true),
+        None => (read_file(&mut root, INITRD_PATH)?, false),
+    };
     match &initrd {
-        Some(d) => println!("ferrite-loader: read {} ({} bytes)", INITRD_PATH, d.len()),
-        None => println!("ferrite-loader: warning: {} not found, booting without an initramfs", INITRD_PATH),
+        Some(d) => println!("ferrite-loader: read {} ({} bytes) {}", if compressed { INITRD_ZST_PATH } else { INITRD_PATH }, d.len(), t.rate(d.len())),
+        None => println!("ferrite-loader: warning: no {} or {}, booting without an initramfs", INITRD_ZST_PATH, INITRD_PATH),
     }
     let cmdline_file = read_file(&mut root, CMDLINE_PATH)?;
     if cmdline_file.is_none() { println!("ferrite-loader: warning: {} not found, empty cmdline", CMDLINE_PATH) }
@@ -120,12 +133,21 @@ fn prepare() -> Result<Prepared, String> {
     println!("ferrite-loader: kernel at {lo:#x}-{hi:#x}, PVH entry {entry:#x}");
     drop(kernel);
 
-    // --- initramfs, below 4 GiB
+    // --- initramfs: below 4 GiB when it fits there, anywhere otherwise. The
+    // kernel only touches it through its direct map, after mm::paging::init
+    // has mapped all of RAM, so above 4 GiB is fine (see kmain).
     let (rd_pa, rd_len) = match initrd {
+        Some(d) if !d.is_empty() && compressed => {
+            let t = Timer::start();
+            let (pa, len) = zst::decompress(&d)?;
+            println!("ferrite-loader: decompressed {} -> {len} bytes {} (output rate)", d.len(), t.rate(len as usize));
+            println!("ferrite-loader: initramfs at {pa:#x}-{:#x}", pa + len);
+            (pa, len)
+        }
         Some(d) if !d.is_empty() => {
-            let pa = alloc_below_4g(d.len().div_ceil(PAGE as usize), MemoryType::LOADER_DATA, "initramfs")?;
+            let pa = alloc_pages_prefer_low(d.len().div_ceil(PAGE as usize), "initramfs")?;
             unsafe { core::ptr::copy_nonoverlapping(d.as_ptr(), pa as *mut u8, d.len()) };
-            println!("ferrite-loader: initramfs at {pa:#x} ({} bytes)", d.len());
+            println!("ferrite-loader: initramfs at {pa:#x}-{:#x}", pa + d.len() as u64);
             (pa, d.len() as u64)
         }
         _ => (0, 0),
@@ -230,14 +252,77 @@ fn read_file(root: &mut uefi::proto::media::file::Directory, path: &CStr16) -> R
         FileType::Dir(_) => return Err(alloc::format!("{path} is a directory")),
     };
     let info = f.get_boxed_info::<FileInfo>().map_err(|e| alloc::format!("stat {path}: {e:?}"))?;
-    let mut buf = alloc::vec![0u8; info.file_size() as usize];
+    let size = info.file_size() as usize;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(size).map_err(|_| alloc::format!("no memory for {path} ({size} bytes)"))?;
+    buf.resize(size, 0);
+    // 16 MiB per Read call: some firmware FAT drivers misbehave on huge reads,
+    // and a dot per 256 MiB shows the read is alive.
     let mut off = 0;
     while off < buf.len() {
-        let n = f.read(&mut buf[off..]).map_err(|e| alloc::format!("read {path}: {e:?}"))?;
+        let end = (off + (16 << 20)).min(buf.len());
+        let n = f.read(&mut buf[off..end]).map_err(|e| alloc::format!("read {path}: {e:?}"))?;
         if n == 0 { return Err(alloc::format!("read {path}: short read at {off}")) }
+        if (off + n) >> 28 != off >> 28 { uefi::print!(".") }
         off += n;
     }
+    if size >= 1 << 28 { println!() }
     Ok(Some(buf))
+}
+
+/// Pages for big buffers: below 4 GiB if there is room, else the lowest free
+/// range above that fits. Not AnyPages: EDK2 hands out the top of memory, and
+/// ferrite sizes its direct map from the highest *usable* RAM address, which
+/// excludes the initramfs; an initramfs at the very top of RAM would sit
+/// outside the direct map (kernel/src/main.rs, `max_phys`).
+pub(crate) fn alloc_pages_prefer_low(pages: usize, what: &str) -> Result<u64, String> {
+    if let Ok(pa) = alloc_below_4g(pages, MemoryType::LOADER_DATA, what) { return Ok(pa) }
+    let mm = boot::memory_map(MemoryType::LOADER_DATA).map_err(|e| alloc::format!("GetMemoryMap: {e:?}"))?;
+    let mut free: Vec<(u64, u64)> = mm.entries()
+        .filter(|d| d.ty == MemoryType::CONVENTIONAL && d.page_count >= pages as u64)
+        .map(|d| (d.phys_start, d.page_count))
+        .collect();
+    drop(mm);
+    free.sort_unstable();
+    for (start, _) in free {
+        if let Ok(p) = boot::allocate_pages(AllocateType::Address(start), MemoryType::LOADER_DATA, pages) {
+            return Ok(p.as_ptr() as u64);
+        }
+    }
+    Err(alloc::format!("no {} MiB of contiguous memory for the {what}", pages / 256))
+}
+
+pub(crate) fn free_pages(pa: u64, pages: usize) {
+    if let Some(p) = core::ptr::NonNull::new(pa as *mut u8) {
+        let _ = unsafe { boot::free_pages(p, pages) };
+    }
+}
+
+/// Wall-clock timing from the TSC, calibrated once against the firmware's
+/// Stall (good to a few percent, plenty for "how long did this take").
+struct Timer(u64);
+static TSC_PER_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+impl Timer {
+    fn tsc() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
+    fn per_ms() -> u64 {
+        use core::sync::atomic::Ordering::Relaxed;
+        let mut r = TSC_PER_MS.load(Relaxed);
+        if r == 0 {
+            let t0 = Self::tsc();
+            boot::stall(core::time::Duration::from_millis(20));
+            r = ((Self::tsc() - t0) / 20).max(1);
+            TSC_PER_MS.store(r, Relaxed);
+        }
+        r
+    }
+    fn start() -> Self { Self::per_ms(); Timer(Self::tsc()) }
+    fn ms(&self) -> u64 { (Self::tsc() - self.0) / Self::per_ms() }
+    fn elapsed(&self) -> String { let ms = self.ms(); alloc::format!("{}.{:03} s", ms / 1000, ms % 1000) }
+    /// "in X s, Y MB/s" for `bytes` moved since start.
+    fn rate(&self, bytes: usize) -> String {
+        let ms = self.ms().max(1);
+        alloc::format!("in {}, {} MB/s", self.elapsed(), bytes as u64 / 1000 / ms)
+    }
 }
 
 fn alloc_below_4g(pages: usize, ty: MemoryType, what: &str) -> Result<u64, String> {
