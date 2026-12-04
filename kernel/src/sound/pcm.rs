@@ -116,8 +116,10 @@ pub trait Backend: Send + Sync {
     fn buffer_bytes_max(&self) -> u32 { u32::MAX }
     /// true: `trigger` may sleep, so it is never called from interrupt
     /// context; a stop found there (xrun, end of drain) is issued from the next
-    /// process-context call. false: `trigger` is safe in interrupt context
-    /// (register writes, as on HDA) and stops happen at once.
+    /// process-context call. false: `trigger(Stop)` is safe in interrupt
+    /// context (register writes on HDA, a request queued without waiting on
+    /// virtio) and stops happen at once. Start, pause and release always run
+    /// in process context.
     fn nonatomic(&self) -> bool { true }
     fn open(&self) -> KResult<()> { Ok(()) }
     fn hw_params(&self, s: &Setup) -> KResult<()>;
@@ -394,8 +396,7 @@ impl Substream {
         if self.is_playback() && rt.silence_size > 0 { self.playback_silence(&mut rt, None); }
         drop(rt);
         if let Err(e) = self.backend.trigger(Trigger::Start) {
-            let mut rt = self.st.lock();
-            rt.state = if e == EPIPE { XRUN } else { PREPARED };
+            self.st.lock().state = if e == EPIPE { XRUN } else { PREPARED };
             let _ = self.backend.trigger(Trigger::Stop);
             return Err(e);
         }

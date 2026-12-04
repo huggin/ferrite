@@ -40,6 +40,8 @@ const Q_CONTROL: u16 = 0;
 const Q_TX: u16 = 2;
 const Q_RX: u16 = 3;
 const NO_VECTOR: u16 = 0xffff;
+/// offset of the asynchronous STOP request in a stream's header page
+const STOP_SLOT: u64 = 2048;
 
 /// VIRTIO_SND_PCM_FMT_* -> ALSA format
 const V2A_FORMAT: [u32; 25] = [22, 20, 21, 0, 1, 2, 4, 40, 42, 36, 38, 32, 34, 25, 27, 6, 8, 10, 12, 14, 16, 48, 49, 50, 18];
@@ -79,11 +81,12 @@ impl Dev {
             core::ptr::copy_nonoverlapping(req.as_ptr(), va as *mut u8, req.len());
             core::ptr::write_bytes((va + 2048) as *mut u8, 0, resp_len);
         }
-        q.push(&[(self.ctrl_pa, req.len() as u32)], &[(self.ctrl_pa + 2048, resp_len as u32)]).ok_or(EBUSY)?;
+        let id = q.push(&[(self.ctrl_pa, req.len() as u32)], &[(self.ctrl_pa + 2048, resp_len as u32)]).ok_or(EBUSY)?;
         q.kick();
         let deadline = crate::time::now() + 1_000_000_000;
         loop {
-            if q.pop().is_some() { break }
+            // other completions are asynchronous requests (`ctl_async`): nothing waits for them
+            if q.pop().is_some_and(|(done, _)| done == id) { break }
             if crate::time::now() > deadline { crate::println!("virtio-snd: control request {:#x} timed out", u32::from_le_bytes(req[0..4].try_into().unwrap())); return Err(EIO) }
             core::hint::spin_loop();
         }
@@ -93,6 +96,20 @@ impl Dev {
             S_IO_ERR => Err(EIO),
             _ => Err(EINVAL),
         }
+    }
+    /// Queue a request without waiting for the answer (any context, like
+    /// Linux's virtsnd_ctl_msg_send_async). The device works through the
+    /// control queue in order, so a later synchronous request is answered
+    /// after this one has taken effect. `slot_pa` holds 8 request bytes and
+    /// 4 response bytes that stay untouched until the device answers.
+    fn ctl_async(&self, slot_pa: u64, req: [u8; 8]) -> KResult<()> {
+        let mut q = self.ctrl.lock();
+        // whoever holds the lock is the only possible waiter, so everything used now is asynchronous
+        while q.pop().is_some() {}
+        unsafe { core::ptr::copy_nonoverlapping(req.as_ptr(), p2v(slot_pa) as *mut u8, 8) };
+        q.push(&[(slot_pa, 8)], &[(slot_pa + 8, 4)]).ok_or(EBUSY)?;
+        q.kick();
+        Ok(())
     }
     fn pcm_cmd(&self, code: u32, sid: u32) -> KResult<()> {
         let mut r = [0u8; 8];
@@ -122,7 +139,8 @@ struct VStream {
     stopped: AtomicBool,
     paused: AtomicBool,
     msg_empty: WaitQueue,
-    /// per period: xfer header (stream id) at i*16, status at i*16+8
+    /// per period: xfer header (stream id) at i*16, status at i*16+8;
+    /// the asynchronous STOP request at STOP_SLOT
     hdr_pa: u64,
 }
 
@@ -168,6 +186,10 @@ impl VStream {
 impl Backend for VStream {
     fn hw(&self) -> Hw { self.hw }
     fn constrain(&self, c: &mut Constraints) { c.integer(params::PERIODS) }
+    /// STOP goes out without waiting for the device, so the core may stop
+    /// the stream from the interrupt handler the moment it finds an xrun or
+    /// the end of a drain (Linux gets the same promptness from a work item).
+    fn nonatomic(&self) -> bool { false }
     fn hw_params(&self, s: &Setup) -> KResult<()> {
         if self.inflight.load(Ordering::Acquire) != 0 { return Err(EBADFD) }
         let vfmt = V2A_FORMAT.iter().position(|&f| f == s.format).ok_or(EINVAL)?;
@@ -211,7 +233,11 @@ impl Backend for VStream {
                 let was_paused = self.paused.swap(t == Trigger::PausePush, Ordering::Relaxed);
                 if t == Trigger::Stop { self.stopped.store(true, Ordering::Relaxed); }
                 // a paused stream is already stopped on the device
-                if was_paused { Ok(()) } else { dev().pcm_cmd(R_PCM_STOP, self.sid) }
+                if was_paused { return Ok(()) }
+                let mut r = [0u8; 8];
+                r[0..4].copy_from_slice(&R_PCM_STOP.to_le_bytes());
+                r[4..8].copy_from_slice(&self.sid.to_le_bytes());
+                dev().ctl_async(self.hdr_pa + STOP_SLOT, r)
             }
         }
     }
