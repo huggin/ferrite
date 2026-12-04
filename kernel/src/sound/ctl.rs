@@ -7,6 +7,7 @@ use core::sync::atomic::{AtomicI32, AtomicBool, Ordering};
 use crate::errno::*;
 use crate::fs::{alloc_ino, File, Inode, Stat, S_IFCHR};
 use crate::mm::uaccess;
+use crate::task::wait::{wait_until, WaitQueue};
 use super::Card;
 
 pub const CTL_VERSION: u32 = 0x0002000a;
@@ -34,11 +35,16 @@ pub struct CtlFile {
     rdev: u64,
     subscribed: AtomicBool,
     prefer_subdevice: AtomicI32,
+    /// readers of events wait here (no mixer elements yet, so nothing wakes them but signals)
+    wq: WaitQueue,
 }
+
+/// sizeof(struct snd_ctl_event)
+const EVENT_SIZE: usize = 72;
 
 impl CtlFile {
     pub fn new(card: Arc<Card>, rdev: u64) -> Arc<dyn Inode> {
-        Arc::new(CtlFile { card, ino: alloc_ino(), rdev, subscribed: AtomicBool::new(false), prefer_subdevice: AtomicI32::new(-1) })
+        Arc::new(CtlFile { card, ino: alloc_ino(), rdev, subscribed: AtomicBool::new(false), prefer_subdevice: AtomicI32::new(-1), wq: WaitQueue::new() })
     }
     fn card_info(&self, arg: u64) -> KResult<i64> {
         let c = &self.card;
@@ -118,12 +124,17 @@ impl Inode for CtlFile {
             _ => Err(ENOTTY),
         }
     }
-    /// Events only come from mixer elements, so none are ever readable.
-    fn read_at(&self, _off: u64, _buf: &mut crate::fs::IoBuf, f: Option<&File>) -> KResult<usize> {
+    /// snd_ctl_read. Events only come from mixer elements, so none ever
+    /// arrive: a non-blocking read gets EAGAIN and a blocking one sleeps
+    /// until a signal interrupts it, as on Linux with an idle mixer.
+    fn read_at(&self, _off: u64, buf: &mut crate::fs::IoBuf, f: Option<&File>) -> KResult<usize> {
         if !self.subscribed.load(Ordering::Relaxed) { return Err(EBADFD) }
+        if buf.len() < EVENT_SIZE { return Err(EINVAL) }
         if f.map(|f| f.nonblock()).unwrap_or(false) { return Err(EAGAIN) }
+        wait_until(&[&self.wq], None, || None::<()>)?;
         Err(EAGAIN)
     }
     fn poll(&self, _f: &File) -> u32 { 0 }
+    fn wait_queue(&self) -> Option<&WaitQueue> { Some(&self.wq) }
     fn as_any(&self) -> &dyn Any { self }
 }
