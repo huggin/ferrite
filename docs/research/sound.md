@@ -32,7 +32,7 @@ The code lives in `kernel/src/sound/` and is split by what Linux splits.
 
 **The runtime.** `pcm.rs` keeps Linux's state machine (OPEN, SETUP, PREPARED, RUNNING, XRUN, DRAINING, PAUSED) and Linux's pointer model: `hw_ptr` and `appl_ptr` count frames modulo a `boundary` (the buffer size doubled while it fits in a signed long), so `avail` and `delay` match Linux to the frame. `update_hw_ptr0`, `update_state`, `playback_silence` and the transfer loop are ports of the Linux functions, with nanosecond time in place of jiffies. Start threshold, stop threshold, `avail_min` wakeups, blocking and `O_NONBLOCK` transfers (`EAGAIN`), poll (`POLLOUT|POLLWRNORM` when `avail >= avail_min`, `POLLERR` after an xrun), `SYNC_PTR` in both directions, `STATUS`/`STATUS_EXT`, `DELAY`, `HWSYNC`, `REWIND`/`FORWARD`, `PAUSE`, `XRUN`, `CHANNEL_INFO` and the timestamps all follow Linux.
 
-**The ring buffer** is physically contiguous pages, allocated at `HW_PARAMS` (one buddy allocation, with the pages past the buffer handed back). Each page has its own reference count, so a user mapping that outlives `HW_FREE` keeps its pages. User space maps it at offset 0 through the inode's `get_page`. The status and control records at offsets `0x80000000` and `0x81000000` are refused with `ENXIO`, so alsa-lib uses `SYNC_PTR` for every pointer update. The output is the same, at the cost of one extra ioctl per transfer.
+**The ring buffer** is physically contiguous pages, allocated at `HW_PARAMS` (one buddy allocation, with the pages past the buffer handed back) and reference-counted as a whole: the runtime, every message queued to the device and every user mapping hold their own reference, so the pages go back only when the last of them lets go. User space maps it at offset 0. Each `mmap` gets its own mapping object tied to the ring of that moment, and while any mapping exists `HW_PARAMS` and `HW_FREE` fail with `EBADFD` and the substream stays busy after `close`, as on Linux. The status and control records at offsets `0x80000000` and `0x81000000` are refused with `ENXIO`, so alsa-lib uses `SYNC_PTR` for every pointer update. The output is the same, at the cost of one extra ioctl per transfer.
 
 **Drain** waits until the device has played everything up to `appl_ptr`. The device may still have periods queued past that point, so drain first overwrites the ring from `appl_ptr` to the end of the free space with the format's silence. That is why the recorded tone ends at exactly 2.000 s and no stale audio follows it.
 
@@ -47,7 +47,7 @@ The code lives in `kernel/src/sound/` and is split by what Linux splits.
 
 A driver whose `trigger` must sleep can declare `nonatomic() = true`. The core then records stops found in interrupt context (an xrun, or the end of a drain) and issues them from the next process-context call.
 
-**The virtio driver** probes `1af4:1059`, negotiates `VIRTIO_F_VERSION_1`, and sets up the control, event, tx and rx queues through the existing `virtio.rs` transport. Completions on tx and rx share one MSI-X vector. At probe it asks for every stream's `PCM_INFO`, and each stream becomes a substream on the PCM device named by the stream's HDA node id. Control requests are polled with a 1 s timeout. `START` queues every period of the ring in order, and each completion advances the position by one period, calls `period_elapsed`, and queues the period again while the stream runs. This works because QEMU copies a message's data when it starts playing that message, not when the message is queued, so a period queued again right away still carries what the application writes into it in time. `sync_stop` sends `RELEASE` and waits until the device has returned every message, as Linux does.
+**The virtio driver** probes `1af4:1059`, negotiates `VIRTIO_F_VERSION_1`, and sets up the control, event, tx and rx queues through the existing `virtio.rs` transport. Completions on tx and rx share one MSI-X vector. At probe it asks for every stream's `PCM_INFO`, and each stream becomes a substream on the PCM device named by the stream's HDA node id. Control requests are polled with a 1 s timeout, from process context only, with no spinlock held (a sleeping mutex keeps them in order). `START` queues every period of the ring in order, and each completion advances the position by one period, calls `period_elapsed`, and queues the period again while the stream runs. This works because QEMU copies a message's data when it starts playing that message, not when the message is queued, so a period queued again right away still carries what the application writes into it in time. `sync_stop` sends `RELEASE` and waits until the device has returned every message, as Linux does.
 
 ## Problems found while testing
 
@@ -104,7 +104,7 @@ TICK_TIME: ALL
 
 `aplay -v` on the default device also matches, down to `buffer_size 24000`, `period_size 6000` and `boundary 6755399441055744000`.
 
-**C tests (`scripts/sound-smoke.sh ferrite virtio tests`).** These are in `user/sound/` and link against the host's libasound. Linux passes the same three tests with the same counts. Linux's drain times are 0.992 s and 1.000 s, against 0.995 s and 1.002 s on ferrite.
+**C tests (`scripts/sound-smoke.sh ferrite virtio tests`).** These are in `user/sound/` and link against the host's libasound. The first three are below; the seven added for the code review are under "Review fixes". Linux passes the same three tests with the same counts. Linux's drain times are 0.992 s and 1.000 s, against 0.995 s and 1.002 s on ferrite.
 
 | Test | What it checks | Ferrite output |
 |---|---|---|
@@ -114,7 +114,7 @@ TICK_TIME: ALL
 
 The tests also pass in other orders. One run went xrun, mmap, nonblock, xrun, mmap, and every test passed with the expected timing.
 
-**No regressions.** `cargo build` in `kernel/` finishes with 0 warnings. `cargo build --features nvidia` builds, with the three warnings that were already in `kernel/src/nvidia/`. `taskset -c 16-23 ./scripts/compare.sh` prints `PASS 30/30`.
+**No regressions.** `cargo build` in `kernel/` finishes with 0 warnings. `cargo build --features nvidia` also finishes with 0 warnings. `taskset -c 16-23 ./scripts/compare.sh` prints `PASS 30/30`.
 
 ## Not implemented
 
@@ -131,10 +131,39 @@ The tests also pass in other orders. One run went xrun, mmap, nonblock, xrun, mm
 **Limits to know.**
 
 - The position moves in whole periods, because virtio reports nothing finer. Linux has the same limit.
-- Control requests are polled with a spinlock held. QEMU answers them at once, but a slow device could hold a CPU for up to the 1 s timeout.
+- Control requests are polled for up to 1 s. No lock with interrupts off is held while polling, but the calling thread spins rather than sleeping until the device answers.
 - The free-running queueing relies on QEMU reading a message's data when it plays it. If a device copied data at queue time instead, it would play stale periods, and the fix would be Linux's approach of queueing a period only once the application has filled it.
 - `/proc/asound/devices` lists only the nodes ferrite creates. Linux's file also lists the timer and other devices from loaded modules.
 
+## Review fixes
+
+An independent review of the first version found the problems below. Each fix has a regression test in `user/sound/` that the `tests` mode runs; `raw.h` issues the ioctls directly where several threads share one PCM. All ten tests pass on ferrite and on Linux 7.3.6, with one CPU and with `SMP=4`. The pre-review kernel (9ba90a4) fails six of the seven new tests, three of them with a kernel panic; only `pcm_stress` passes there.
+
+| Finding | Fix | Test, and what the pre-review kernel did |
+|---|---|---|
+| A blocked write kept the old frame size after another thread's `HW_PARAMS`, so it overran the new ring (or, for capture, copied out kernel memory) | the transfer reads frame size, ring and buffer size again after every wait, and copies through a bounds-checked slice of a ring it holds a reference to | `pcm_hwparams_race`: page-fault panic in `mm/vm.rs` |
+| Wakeups ran with the PCM lock held; waking an epoll instance takes its lock, whose readiness scan takes the PCM lock | wakeups are collected and issued after the lock is released (`RtGuard`), as `fs/pipe.rs` does | `pcm_epoll` (`SMP=4`): spinlock deadlock panic |
+| The ring could be freed while the device still held messages pointing into it: `sync_stop` forgot a failed `RELEASE`, `HW_PARAMS` freed the ring before the in-flight check, and a completion could queue a message after a stop | each queued message holds a reference to its ring; the transfer flag is tested and the message queued under one lock; `stopped` is cleared only after a successful flush | `pcm_stress` (passed before too: QEMU always answers `RELEASE`) |
+| A data mapping outlived `close`, `HW_FREE` and `HW_PARAMS`, and could fault in a later ring's pages | mapping accounting through a per-mapping object (see below); `snd_pcm_mmap_data`'s checks at `mmap` time | `pcm_mmap_life`: mapped with RW access, freed the ring under the mapping, reopened while mapped |
+| Write and drain timeouts covered the whole wait, so a long pause ended a write with `EIO` | a new timeout at every wakeup; `PAUSED` keeps waiting, as in Linux's `wait_for_avail` and `snd_pcm_drain` | `pcm_pause_wait`: the write returned after 0.30 s with 13200 of 48000 frames |
+| `DRAIN` held the operation mutex while waiting, so `STATUS` and `DROP` from other threads blocked | the drain waits without the mutex; `DROP` ends it at once | `pcm_drain_drop`: `STATUS` blocked until the drain ended (0.99 s) |
+| `START` on empty playback gave `EPIPE` even with `stop_threshold` at the boundary; non-blocking `DRAIN` gave 0; `STATUS_EXT` offset overflow; a blocking control read gave `EAGAIN` | Linux's `snd_pcm_playback_data` rule; `EAGAIN` after starting the drain; checked arithmetic (`EFAULT`); the read sleeps until an event or a signal | `pcm_abi`: kernel panic at the old `pcm.rs:719` |
+| virtio: descriptor ids from the device were not bounds-checked, completion status and capture length ignored, `inflight` could underflow, node ids >= 8 collided on minors, sub-byte formats gave a frame size of 0 | all checked; such streams and formats are skipped at probe | none: QEMU never sends these |
+
+Two review points stay as they were. `STATUS` reports a delay of 0 for capture in DRAINING; that matches Linux's `snd_pcm_status64`, which reports a delay only while `snd_pcm_running`, and that is false for capture in DRAINING. And control requests still poll: the only one sent from interrupt context is `STOP`, which is queued without waiting, so no interrupt path waits for the device.
+
+`pcm_hwparams_race` accepts two outcomes. Linux's virtio driver queues data as soon as it is written, so it refuses the new `HW_PARAMS` with `EBADFD` and the writer returns the 48000 frames it wrote. Ferrite's driver queues only from `START`, so it accepts the new setup, and the writer finishes in the new format into the new ring (96000 one-byte frames, `appl_ptr` 48000).
+
+```
+pcm_abi: PASS START empty -32, with stop_threshold=boundary 0 (RUNNING); bad pointers STATUS_EXT -14 SYNC_PTR -14 WRITEI -14; non-blocking DRAIN empty -11 (SETUP), with data -11 (DRAINING); control read unsubscribed -77, short -22, non-blocking -11, blocking -4 after 1.0 s
+pcm_hwparams_race: PASS writer blocked 1 in state PREPARED; HW_PARAMS 0, SW_PARAMS 0, PREPARE 0, START 0 under it; write returned 96000 frames (err 0) 0.9 s later; state RUNNING, appl_ptr 48000; the write went on in the new format
+pcm_drain_drop: PASS STATUS during the drain answered in under 50 ms with state DRAINING; DROP 0; DRAIN returned 0 under 50 ms after it (0.20 s after it began); state SETUP
+pcm_pause_wait: PASS PAUSE 0 (state PAUSED), writer still blocked after 600 ms paused: yes, PAUSE release 0; write returned 48000 frames (err 0) after 1.50 s
+pcm_mmap_life: PASS mmap with RW access -22, too long -22, past the end -22, whole ring 0; while mapped HW_FREE -77, HW_PARAMS -77; open after close while mapped -16; after munmap open 0, HW_PARAMS 0, mmap 0, HW_FREE 0
+pcm_epoll: PASS 96000 frames in 2.003 s, 36 epoll wakeups, 0 epoll timeouts, other threads ran SW_PARAMS/STATUS and epoll loops
+pcm_stress: PASS 40 rounds of open/play/stop/reconfigure/close in 0.01 s
+```
+
 ## Changes outside the sound files
 
-The mmap path for character devices (`kernel/src/syscall/mm.rs`) used to check `get_page(0)` whatever the offset. It now checks the page at the mapped offset (`get_page(off >> 12)`), so a driver can refuse some offsets and serve others. The only other character devices that implement `get_page` are the two NVIDIA nodes in `kernel/src/nvidia/dev.rs`, and both ignore the index, so nothing else changes.
+`Inode` (`kernel/src/fs/mod.rs`) gains `mmap_object(off, len, prot)`, which returns `None` by default. `sys_mmap` (`kernel/src/syscall/mm.rs`) asks a character device for it first. If the device returns an object, the mapping holds that object instead of the inode, so it serves the pages and is dropped with the last piece of the mapping. The PCM uses this to count its mappings and to tie each one to the ring it mapped. Every other character device returns `None` and goes through the old path unchanged.
