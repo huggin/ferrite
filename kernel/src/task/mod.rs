@@ -16,7 +16,7 @@ use crate::arch::{cpu, gdt};
 use crate::arch::trap::TrapFrame;
 use crate::fs::{FdTable, Inode};
 use crate::mm::{frame, p2v, vm::Mm};
-use crate::sync::{RawSpinLock, SpinLock};
+use crate::sync::{LazyBrRwLock, SpinLock};
 use signal::{SigAction, SigInfo};
 use wait::WaitQueue;
 
@@ -157,13 +157,14 @@ pub struct Task {
     state: AtomicU32,
     pub on_cpu: AtomicU8,
     pub running_cpu: AtomicI32,
+    pub last_cpu: AtomicU32,
     pub cpu_affinity: AtomicU64,
     pub proc: Arc<process::Process>,
     pub mm: SpinLock<Arc<Mm>>,
     pml4: AtomicU64,
     mm_ptr: AtomicPtr<Mm>,
-    pub files: SpinLock<Arc<RawSpinLock<FdTable>>>,
-    files_ptr: AtomicPtr<RawSpinLock<FdTable>>,
+    pub files: SpinLock<Arc<LazyBrRwLock<FdTable>>>,
+    files_ptr: AtomicPtr<LazyBrRwLock<FdTable>>,
     /// True if another thread shares this FdTable (CLONE_FILES); false lets
     /// syscalls borrow &File lock-free like Linux's __fget_light.
     pub files_shared: AtomicBool,
@@ -198,22 +199,23 @@ pub fn find_task(tid: i32) -> Option<Arc<Task>> { TASKS.lock().get(&tid).and_the
 pub fn all_tids() -> Vec<i32> { TASKS.lock().keys().copied().collect() }
 
 impl Task {
-    pub fn new(tid: i32, proc: Arc<process::Process>, mm: Arc<Mm>, files: Arc<RawSpinLock<FdTable>>, fs: Arc<SpinLock<FsCtx>>) -> Arc<Task> {
+    pub fn new(tid: i32, proc: Arc<process::Process>, mm: Arc<Mm>, files: Arc<LazyBrRwLock<FdTable>>, fs: Arc<SpinLock<FsCtx>>) -> Arc<Task> {
         let t = Self::new_uninit_fpu(tid, proc, mm, files, fs);
         unsafe { FpuArea::write_initial(t.fpu_ptr()); }
         t
     }
     /// Create a Task leaving `fpu` uninitialized for callers (such as `clone`)
     /// that immediately overwrite it, avoiding a redundant 1 KiB zero + copy.
-    pub fn new_uninit_fpu(tid: i32, proc: Arc<process::Process>, mm: Arc<Mm>, files: Arc<RawSpinLock<FdTable>>, fs: Arc<SpinLock<FsCtx>>) -> Arc<Task> {
+    pub fn new_uninit_fpu(tid: i32, proc: Arc<process::Process>, mm: Arc<Mm>, files: Arc<LazyBrRwLock<FdTable>>, fs: Arc<SpinLock<FsCtx>>) -> Arc<Task> {
         let kstack = frame::alloc_kstack(KSTACK_ORDER).expect("kstack");
         let pml4 = mm.cr3();
         let mm_ptr = AtomicPtr::new(Arc::as_ptr(&mm) as *mut Mm);
-        let files_ptr = AtomicPtr::new(Arc::as_ptr(&files) as *mut RawSpinLock<FdTable>);
+        let files_ptr = AtomicPtr::new(Arc::as_ptr(&files) as *mut LazyBrRwLock<FdTable>);
         let now = crate::time::now();
         let t = Arc::new(Task {
             tid, kstack, ctx_rsp: UnsafeCell::new(0), state: AtomicU32::new(State::New as u32),
-            on_cpu: AtomicU8::new(ON_CPU_OFF), running_cpu: AtomicI32::new(-1), cpu_affinity: AtomicU64::new(u64::MAX),
+            on_cpu: AtomicU8::new(ON_CPU_OFF), running_cpu: AtomicI32::new(-1),
+            last_cpu: AtomicU32::new(0), cpu_affinity: AtomicU64::new(u64::MAX),
             proc, mm: SpinLock::new(mm), pml4: AtomicU64::new(pml4), mm_ptr,
             files: SpinLock::new(files), files_ptr, files_shared: AtomicBool::new(false), user_flags: UserFlags::new(), exec_killed: AtomicBool::new(false), fs: SpinLock::new(fs),
             sig: SpinLock::new(ThreadSig::new()),
@@ -257,10 +259,10 @@ impl Task {
     /// task itself replaces its mm (execve/exit), so the borrow is stable
     /// for as long as the caller does not exec.
     #[inline] pub fn mm_ref(&self) -> &Mm { unsafe { &*self.mm_ptr.load(Ordering::Acquire) } }
-    pub fn files(&self) -> Arc<RawSpinLock<FdTable>> { self.files.lock().clone() }
+    pub fn files(&self) -> Arc<LazyBrRwLock<FdTable>> { self.files.lock().clone() }
     /// Owner fast path to the fd table (see `mm_ref`).
-    #[inline] pub fn fdt(&self) -> &RawSpinLock<FdTable> { unsafe { &*self.files_ptr.load(Ordering::Acquire) } }
-    pub fn set_files(&self, f: Arc<RawSpinLock<FdTable>>) -> Arc<RawSpinLock<FdTable>> {
+    #[inline] pub fn fdt(&self) -> &LazyBrRwLock<FdTable> { unsafe { &*self.files_ptr.load(Ordering::Acquire) } }
+    pub fn set_files(&self, f: Arc<LazyBrRwLock<FdTable>>) -> Arc<LazyBrRwLock<FdTable>> {
         let mut g = self.files.lock();
         self.files_ptr.store(Arc::as_ptr(&f) as *mut _, Ordering::Release);
         core::mem::replace(&mut *g, f)

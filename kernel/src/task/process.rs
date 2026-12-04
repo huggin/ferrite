@@ -7,7 +7,7 @@ use crate::arch::trap::TrapFrame;
 use crate::errno::*;
 use crate::fs::FdTable;
 use crate::mm::{uaccess, vm::Mm};
-use crate::sync::{RawSpinLock, SpinLock};
+use crate::sync::{LazyBrRwLock, SpinLock};
 use super::signal::{self, SigAction};
 use super::wait::{wait_uninterruptible, wait_until, WaitQueue};
 use super::*;
@@ -133,10 +133,12 @@ pub fn clone(f: &TrapFrame, a: CloneArgs) -> KResult<i32> {
     let tid = alloc_tid();
     let mm = if fl & CLONE_VM != 0 { cur.mm() } else { cur.mm().fork()? };
     let files = if fl & CLONE_FILES != 0 {
+        let f = cur.files();
+        f.enable_percpu();
         cur.files_shared.store(true, Ordering::Release);
-        cur.files()
+        f
     } else {
-        Arc::new(RawSpinLock::new(cur.files().lock().clone()))
+        Arc::new(LazyBrRwLock::new(cur.files().read().clone()))
     };
     let fs = if fl & CLONE_FS != 0 { cur.fs.lock().clone() } else {
         let g = cur.fs.lock().clone(); let g = g.lock();
@@ -219,7 +221,7 @@ pub fn exit_thread(status: i32) -> ! {
     };
     // drop resources we can release now (reuse shared empty FdTable to avoid heap alloc on exit)
     let empty_fdt = EMPTY_FDT.try_get().cloned().unwrap_or_else(|| {
-        let f = Arc::new(RawSpinLock::new(FdTable::new()));
+        let f = Arc::new(LazyBrRwLock::new(FdTable::new()));
         EMPTY_FDT.set(f.clone());
         f
     });
@@ -240,7 +242,7 @@ pub fn exit_thread(status: i32) -> ! {
 }
 
 pub static KERNEL_MM: crate::sync::Once<Arc<Mm>> = crate::sync::Once::new();
-static EMPTY_FDT: crate::sync::Once<Arc<RawSpinLock<FdTable>>> = crate::sync::Once::new();
+static EMPTY_FDT: crate::sync::Once<Arc<LazyBrRwLock<FdTable>>> = crate::sync::Once::new();
 
 fn exit_process(proc: &Arc<Process>, status: i32) {
     crate::fs::locks::release_all_posix(proc.pid);

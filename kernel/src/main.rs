@@ -93,7 +93,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     task::process::KERNEL_MM.set(kmm.clone());
     let idle_proc = task::process::Process::new(0, alloc::sync::Weak::new(), 0, 0);
     let idle_fs = Arc::new(sync::SpinLock::new(task::FsCtx { cwd: fs::root(), cwd_path: b"/".to_vec(), umask: 0o022 }));
-    let idle = task::Task::new(0, idle_proc.clone(), kmm.clone(), Arc::new(sync::RawSpinLock::new(fs::FdTable::new())), idle_fs.clone());
+    let idle = task::Task::new(0, idle_proc.clone(), kmm.clone(), Arc::new(sync::LazyBrRwLock::new(fs::FdTable::new())), idle_fs.clone());
     idle.set_state(task::State::Running);
     task::sched::init_idle(idle);
     task::sched::start_aps(idle_proc, idle_fs, kmm);

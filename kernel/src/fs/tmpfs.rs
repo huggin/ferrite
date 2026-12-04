@@ -3,10 +3,11 @@
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use crate::errno::*;
 use crate::mm::{frame, page_ptr};
-use crate::sync::RawSpinLock;
+use crate::sync::{RawRwLock, RawSpinLock};
 use crate::fs::Inode as _;
 use super::*;
 
@@ -33,13 +34,13 @@ impl Meta {
 
 macro_rules! meta_ops {
     () => {
-        fn set_mode(&self, mode: u32) -> KResult<()> { let mut m = self.meta.lock(); m.mode = (m.mode & S_IFMT) | (mode & 0o7777); m.ctime = now_ts(); Ok(()) }
+        fn set_mode(&self, mode: u32) -> KResult<()> { let mut m = self.meta.write(); m.mode = (m.mode & S_IFMT) | (mode & 0o7777); m.ctime = now_ts(); Ok(()) }
         fn set_owner(&self, uid: u32, gid: u32) -> KResult<()> {
-            let mut m = self.meta.lock();
+            let mut m = self.meta.write();
             if uid != u32::MAX { m.uid = uid } if gid != u32::MAX { m.gid = gid } m.ctime = now_ts(); Ok(())
         }
         fn set_times(&self, a: Option<(i64, i64)>, mt: Option<(i64, i64)>) -> KResult<()> {
-            let mut m = self.meta.lock();
+            let mut m = self.meta.write();
             if let Some(a) = a { m.atime = a } if let Some(t) = mt { m.mtime = t } m.ctime = now_ts(); Ok(())
         }
         fn as_any(&self) -> &dyn Any { self }
@@ -50,8 +51,8 @@ macro_rules! meta_ops {
 
 pub struct TmpFile {
     pub ino: u64,
-    pub meta: RawSpinLock<Meta>,
-    data: RawSpinLock<FileData>,
+    pub meta: RawRwLock<Meta>,
+    data: RawRwLock<FileData>,
     size: AtomicU64,
     writers: AtomicU32,
     exec_count: AtomicU32,
@@ -64,8 +65,8 @@ impl TmpFile {
         let ino = m.ino;
         Arc::new(TmpFile {
             ino,
-            meta: RawSpinLock::new(m),
-            data: RawSpinLock::new(FileData { pages: Vec::new(), size: 0 }),
+            meta: RawRwLock::new(m),
+            data: RawRwLock::new(FileData { pages: Vec::new(), size: 0 }),
             size: AtomicU64::new(0),
             writers: AtomicU32::new(0),
             exec_count: AtomicU32::new(0),
@@ -93,22 +94,22 @@ impl Drop for TmpFile {
 }
 
 impl Inode for TmpFile {
-    fn stat(&self) -> Stat { let size = self.size.load(Ordering::Relaxed); self.meta.lock().stat(size) }
-    fn mode(&self) -> u32 { self.meta.lock().mode }
+    fn stat(&self) -> Stat { let size = self.size.load(Ordering::Relaxed); self.meta.read().stat(size) }
+    fn mode(&self) -> u32 { self.meta.read().mode }
     fn kind(&self) -> u32 { S_IFREG }
 
     fn read_at(&self, off: u64, buf: &mut IoBuf, _f: Option<&File>) -> KResult<usize> {
         let mut done = 0usize;
         let want = buf.len();
         // Fast path (Linux filemap_read / copy_page_to_iter_nofault): copy
-        // directly to a resident user buffer under `self.data`, avoiding two
-        // atomic frame refcount ops per page. Falls back on fault.
+        // directly to a resident user buffer under `self.data.read()`, avoiding two
+        // atomic frame refcount ops per page and allowing parallel readers on SMP.
         if let IoBuf::U(uaddr, _) = *buf {
             if want > 0 {
                 uaccess::check(uaddr, want)?;
                 let mut need_fault = false;
                 {
-                    let d = self.data.lock();
+                    let d = self.data.read();
                     while done < want {
                         let pos = off + done as u64;
                         if pos >= d.size { break }
@@ -136,7 +137,7 @@ impl Inode for TmpFile {
         while done < want {
             let pos = off + done as u64;
             let (pfn, avail) = {
-                let d = self.data.lock();
+                let d = self.data.read();
                 if pos >= d.size { break }
                 let idx = (pos / 4096) as usize;
                 let pfn = d.pages.get(idx).copied().unwrap_or(0);
@@ -181,7 +182,7 @@ impl Inode for TmpFile {
             let in_page = (pos % 4096) as usize;
             let n = (want - done).min(4096 - in_page);
             let pfn = {
-                let mut d = self.data.lock();
+                let mut d = self.data.write();
                 if d.pages.len() <= idx { d.pages.resize(idx + 1, 0); }
                 if d.pages[idx] == 0 {
                     let p = frame::alloc_zeroed().ok_or(ENOSPC)?;
@@ -197,7 +198,7 @@ impl Inode for TmpFile {
             match r {
                 Ok(c) => {
                     done += c;
-                    let mut d = self.data.lock();
+                    let mut d = self.data.write();
                     if pos + c as u64 > d.size {
                         d.size = pos + c as u64;
                         self.size.store(d.size, Ordering::Relaxed);
@@ -208,13 +209,13 @@ impl Inode for TmpFile {
             }
         }
         let t = now_ts();
-        let mut m = self.meta.lock();
+        let mut m = self.meta.write();
         m.mtime = t; m.ctime = t;
         Ok(done)
     }
 
     fn truncate(&self, len: u64) -> KResult<()> {
-        let mut d = self.data.lock();
+        let mut d = self.data.write();
         let keep = len.div_ceil(4096) as usize;
         if d.pages.len() > keep {
             let mut batch = frame::FreeBatch::new();
@@ -233,12 +234,22 @@ impl Inode for TmpFile {
         self.size.store(len, Ordering::Relaxed);
         drop(d);
         let t = now_ts();
-        let mut m = self.meta.lock(); m.mtime = t; m.ctime = t;
+        let mut m = self.meta.write(); m.mtime = t; m.ctime = t;
         Ok(())
     }
 
     fn get_page(&self, idx: u64) -> KResult<usize> {
-        let mut d = self.data.lock();
+        {
+            let d = self.data.read();
+            if d.size == 0 || idx >= d.size.div_ceil(4096) { return Err(ENXIO) }
+            if let Some(&p) = d.pages.get(idx as usize) {
+                if p != 0 {
+                    frame::get(p);
+                    return Ok(p);
+                }
+            }
+        }
+        let mut d = self.data.write();
         if d.size == 0 || idx >= d.size.div_ceil(4096) { return Err(ENXIO) }
         let idx = idx as usize;
         if d.pages.len() <= idx { d.pages.resize(idx + 1, 0); }
@@ -288,7 +299,18 @@ impl TmpDirEntries {
     fn is_empty(&self) -> bool { self.by_name.is_empty() }
 }
 
-pub struct TmpDir { pub ino: u64, pub meta: RawSpinLock<Meta>, entries: RawSpinLock<TmpDirEntries>, parent: RawSpinLock<Weak<dyn Inode>>, unlinked: AtomicBool, me: Weak<TmpDir> }
+pub struct TmpDir {
+    pub ino: u64,
+    pub meta: RawRwLock<Meta>,
+    /// Directory entries guarded by `super::VFS_BRLOCK` (zero-bounce per-CPU read lock).
+    entries: UnsafeCell<TmpDirEntries>,
+    len: AtomicUsize,
+    parent: RawSpinLock<Weak<dyn Inode>>,
+    unlinked: AtomicBool,
+    me: Weak<TmpDir>,
+}
+unsafe impl Sync for TmpDir {}
+unsafe impl Send for TmpDir {}
 
 impl TmpDir {
     pub fn new_root() -> Arc<Self> { Self::new_root_mode(0o755) }
@@ -297,8 +319,9 @@ impl TmpDir {
         let ino = m.ino;
         let d = Arc::new_cyclic(|me: &Weak<TmpDir>| TmpDir {
             ino,
-            meta: RawSpinLock::new(m),
-            entries: RawSpinLock::new(TmpDirEntries::new()),
+            meta: RawRwLock::new(m),
+            entries: UnsafeCell::new(TmpDirEntries::new()),
+            len: AtomicUsize::new(0),
             parent: RawSpinLock::new(Weak::<TmpDir>::new()),
             unlinked: AtomicBool::new(false),
             me: me.clone(),
@@ -311,146 +334,180 @@ impl TmpDir {
         let ino = m.ino;
         Arc::new_cyclic(|me: &Weak<TmpDir>| TmpDir {
             ino,
-            meta: RawSpinLock::new(m),
-            entries: RawSpinLock::new(TmpDirEntries::new()),
+            meta: RawRwLock::new(m),
+            entries: UnsafeCell::new(TmpDirEntries::new()),
+            len: AtomicUsize::new(0),
             parent: RawSpinLock::new(w),
             unlinked: AtomicBool::new(false),
             me: me.clone(),
         })
     }
     fn arc(&self) -> Arc<TmpDir> { self.me.upgrade().unwrap() }
+    #[inline] unsafe fn entries_ref(&self) -> &TmpDirEntries { unsafe { &*self.entries.get() } }
+    #[inline] unsafe fn entries_mut(&self) -> &mut TmpDirEntries { unsafe { &mut *self.entries.get() } }
     /// Insert an arbitrary inode (device nodes, mount helpers).
-    pub fn insert(&self, name: &[u8], i: Arc<dyn Inode>) { self.entries.lock().insert(name.to_vec(), i); }
-    fn touch(&self) { let t = now_ts(); let mut m = self.meta.lock(); m.mtime = t; m.ctime = t; }
-    /// Walk a clean relative sub-path of `TmpDir`s without bumping `Arc`
-    /// refcounts on intermediate directories (top-down lock order, deadlock-free).
-    /// Returns `Ok(Some(R))` when resolved in tmpfs, `Ok(None)` to fall back to
-    /// general VFS lookup (mountpoints, symlinks, `.`/`..`, non-tmpfs dirs).
+    pub fn insert(&self, name: &[u8], i: Arc<dyn Inode>) {
+        let _vfs = super::VFS_BRLOCK.write();
+        let e = unsafe { self.entries_mut() };
+        e.insert(name.to_vec(), i);
+        self.len.store(e.by_name.len(), Ordering::Relaxed);
+    }
+    fn touch(&self) { let t = now_ts(); let mut m = self.meta.write(); m.mtime = t; m.ctime = t; }
+    /// Walk a clean relative sub-path of `TmpDir`s under ONE per-CPU `VFS_BRLOCK.read()`
+    /// guard — zero intermediate `Arc` refcount bumps, zero `MOUNTS` locks, and zero
+    /// cross-CPU cache-line bouncing across all cores.
     pub fn walk_fast<R>(&self, rest: &[u8], follow: bool, depth: u8, f: impl FnOnce(&Arc<dyn Inode>) -> R) -> KResult<Option<R>> {
-        if depth == 0 || self.unlinked.load(Ordering::Relaxed) { return Ok(None) }
-        let end = rest.iter().position(|&c| c == b'/').unwrap_or(rest.len());
-        let comp = &rest[..end];
-        if comp.is_empty() || comp == b"." || comp == b".." { return Ok(None) }
-        if comp.len() > 255 { return Err(ENAMETOOLONG) }
-        let guard = self.entries.lock();
-        let Some(next) = guard.get(comp) else { return Err(ENOENT) };
-        let at_end = end == rest.len();
-        if let Some(mroot) = super::mounted_on(next) {
-            drop(guard);
+        let _vfs = super::VFS_BRLOCK.read();
+        self.walk_fast_locked(rest, follow, depth, f)
+    }
+    fn walk_fast_locked<R>(&self, mut rest: &[u8], follow: bool, mut depth: u8, f: impl FnOnce(&Arc<dyn Inode>) -> R) -> KResult<Option<R>> {
+        let mut dir = self;
+        loop {
+            if depth == 0 || dir.unlinked.load(Ordering::Relaxed) { return Ok(None) }
+            let end = rest.iter().position(|&c| c == b'/').unwrap_or(rest.len());
+            let comp = &rest[..end];
+            if comp.is_empty() || comp == b"." || comp == b".." { return Ok(None) }
+            if comp.len() > 255 { return Err(ENAMETOOLONG) }
+            let e = unsafe { dir.entries_ref() };
+            let Some(mut next) = e.get(comp) else { return Err(ENOENT) };
+            if let Some(mroot) = unsafe { super::mounted_on_ref(next) } {
+                next = mroot;
+            }
+            let at_end = end == rest.len();
             if at_end {
-                if follow && mroot.kind() == S_IFLNK { return Ok(None) }
-                return Ok(Some(f(&mroot)));
+                if follow && next.kind() == S_IFLNK { return Ok(None) }
+                return Ok(Some(f(next)));
             }
-            if let Some(sub) = mroot.as_any().downcast_ref::<TmpDir>() {
-                return sub.walk_fast(&rest[end + 1..], follow, depth - 1, f);
+            if let Some(sub) = next.as_any().downcast_ref::<TmpDir>() {
+                dir = sub;
+                rest = &rest[end + 1..];
+                depth -= 1;
+            } else if !next.is_dir() {
+                return if next.kind() == S_IFLNK { Ok(None) } else { Err(ENOTDIR) };
+            } else {
+                return Ok(None);
             }
-            return Ok(None);
-        }
-        if at_end {
-            if follow && next.kind() == S_IFLNK { return Ok(None) }
-            return Ok(Some(f(next)));
-        }
-        if let Some(sub) = next.as_any().downcast_ref::<TmpDir>() {
-            sub.walk_fast(&rest[end + 1..], follow, depth - 1, f)
-        } else if !next.is_dir() {
-            if next.kind() == S_IFLNK { Ok(None) } else { Err(ENOTDIR) }
-        } else {
-            Ok(None)
         }
     }
 }
 
 impl Inode for TmpDir {
     fn stat(&self) -> Stat {
-        let sz = (2 + self.entries.lock().by_name.len()) as u64 * 20;
-        self.meta.lock().stat(sz)
+        let sz = (2 + self.len.load(Ordering::Relaxed)) as u64 * 20;
+        self.meta.read().stat(sz)
     }
-    fn mode(&self) -> u32 { self.meta.lock().mode }
+    fn mode(&self) -> u32 { self.meta.read().mode }
     fn kind(&self) -> u32 { S_IFDIR }
     fn seekable(&self) -> bool { true }
     fn lookup(&self, name: &[u8]) -> KResult<Arc<dyn Inode>> {
         if self.unlinked.load(Ordering::Relaxed) { return Err(ENOENT) }
-        self.entries.lock().get(name).cloned().ok_or(ENOENT)
+        let _vfs = super::VFS_BRLOCK.read();
+        unsafe { self.entries_ref() }.get(name).cloned().ok_or(ENOENT)
     }
     fn create(&self, name: &[u8], mode: u32, rdev: u64) -> KResult<Arc<dyn Inode>> {
         if self.unlinked.load(Ordering::Relaxed) { return Err(ENOENT) }
-        let mut e = self.entries.lock();
-        if e.contains_key(name) { return Err(EEXIST) }
-        let i: Arc<dyn Inode> = match mode & S_IFMT {
-            S_IFDIR => { self.meta.lock().nlink += 1; TmpDir::new_child(&self.arc(), mode) }
-            S_IFREG | 0 => TmpFile::new(mode),
-            S_IFCHR | S_IFBLK => Arc::new(DevNode { meta: RawSpinLock::new(Meta { rdev, ..Meta::new(mode) }) }),
-            S_IFIFO => super::pipe::Fifo::new(mode),
-            S_IFSOCK => Arc::new(DevNode { meta: RawSpinLock::new(Meta::new(mode)) }),
-            _ => return Err(EINVAL),
+        let i = {
+            let _vfs = super::VFS_BRLOCK.write();
+            if self.unlinked.load(Ordering::Relaxed) { return Err(ENOENT) }
+            let e = unsafe { self.entries_mut() };
+            if e.contains_key(name) { return Err(EEXIST) }
+            let i: Arc<dyn Inode> = match mode & S_IFMT {
+                S_IFDIR => { self.meta.write().nlink += 1; TmpDir::new_child(&self.arc(), mode) }
+                S_IFREG | 0 => TmpFile::new(mode),
+                S_IFCHR | S_IFBLK => Arc::new(DevNode { meta: RawRwLock::new(Meta { rdev, ..Meta::new(mode) }) }),
+                S_IFIFO => super::pipe::Fifo::new(mode),
+                S_IFSOCK => Arc::new(DevNode { meta: RawRwLock::new(Meta::new(mode)) }),
+                _ => return Err(EINVAL),
+            };
+            e.insert(name.to_vec(), i.clone());
+            self.len.store(e.by_name.len(), Ordering::Relaxed);
+            i
         };
-        e.insert(name.to_vec(), i.clone());
-        drop(e);
         self.touch();
         Ok(i)
     }
     fn link(&self, name: &[u8], target: &Arc<dyn Inode>) -> KResult<()> {
         if self.unlinked.load(Ordering::Relaxed) { return Err(ENOENT) }
-        let mut e = self.entries.lock();
-        if e.contains_key(name) { return Err(EEXIST) }
-        if let Some(f) = target.as_any().downcast_ref::<TmpFile>() { f.meta.lock().nlink += 1; }
-        else if let Some(f) = target.as_any().downcast_ref::<Symlink>() { f.meta.lock().nlink += 1; }
-        else if target.is_dir() { return Err(EPERM) }
-        e.insert(name.to_vec(), target.clone());
-        drop(e);
+        {
+            let _vfs = super::VFS_BRLOCK.write();
+            if self.unlinked.load(Ordering::Relaxed) { return Err(ENOENT) }
+            let e = unsafe { self.entries_mut() };
+            if e.contains_key(name) { return Err(EEXIST) }
+            if let Some(f) = target.as_any().downcast_ref::<TmpFile>() { f.meta.write().nlink += 1; }
+            else if let Some(f) = target.as_any().downcast_ref::<Symlink>() { f.meta.write().nlink += 1; }
+            else if target.is_dir() { return Err(EPERM) }
+            e.insert(name.to_vec(), target.clone());
+            self.len.store(e.by_name.len(), Ordering::Relaxed);
+        }
         self.touch();
         Ok(())
     }
     fn unlink(&self, name: &[u8], dir: bool) -> KResult<()> {
-        let mut e = self.entries.lock();
-        let i = e.get(name).ok_or(ENOENT)?.clone();
-        if dir {
-            let d = i.as_any().downcast_ref::<TmpDir>().ok_or(ENOTDIR)?;
-            if !d.entries.lock().is_empty() { return Err(ENOTEMPTY) }
-            self.meta.lock().nlink -= 1;
-            d.meta.lock().nlink = 0;
-            d.unlinked.store(true, Ordering::Relaxed);
-        } else {
-            if i.is_dir() { return Err(EISDIR) }
-            if let Some(f) = i.as_any().downcast_ref::<TmpFile>() { let mut m = f.meta.lock(); m.nlink = m.nlink.saturating_sub(1); m.ctime = now_ts(); }
-            if let Some(f) = i.as_any().downcast_ref::<Symlink>() { let mut m = f.meta.lock(); m.nlink = m.nlink.saturating_sub(1); }
-        }
-        e.remove(name);
-        drop(e);
+        let removed = {
+            let _vfs = super::VFS_BRLOCK.write();
+            let e = unsafe { self.entries_mut() };
+            let i = e.get(name).ok_or(ENOENT)?.clone();
+            if dir {
+                let d = i.as_any().downcast_ref::<TmpDir>().ok_or(ENOTDIR)?;
+                if !unsafe { d.entries_ref() }.is_empty() { return Err(ENOTEMPTY) }
+                self.meta.write().nlink -= 1;
+                d.meta.write().nlink = 0;
+                d.unlinked.store(true, Ordering::Relaxed);
+            } else {
+                if i.is_dir() { return Err(EISDIR) }
+                if let Some(f) = i.as_any().downcast_ref::<TmpFile>() { let mut m = f.meta.write(); m.nlink = m.nlink.saturating_sub(1); m.ctime = now_ts(); }
+                if let Some(f) = i.as_any().downcast_ref::<Symlink>() { let mut m = f.meta.write(); m.nlink = m.nlink.saturating_sub(1); }
+            }
+            let r = e.remove(name);
+            self.len.store(e.by_name.len(), Ordering::Relaxed);
+            r
+        };
+        drop(removed);
         self.touch();
         Ok(())
     }
     fn rename(&self, old: &[u8], newdir: &Arc<dyn Inode>, new: &[u8]) -> KResult<()> {
         let nd = newdir.as_any().downcast_ref::<TmpDir>().ok_or(EXDEV)?;
         let same = core::ptr::eq(self, nd);
-        let i = self.entries.lock().get(old).cloned().ok_or(ENOENT)?;
-        if same && old == new { return Ok(()) }
-        // target checks
-        if let Some(t) = nd.entries.lock().get(new).cloned() {
-            if Arc::ptr_eq(&t, &i) { return Ok(()) }
-            if i.is_dir() {
-                let td = t.as_any().downcast_ref::<TmpDir>().ok_or(ENOTDIR)?;
-                if !td.entries.lock().is_empty() { return Err(ENOTEMPTY) }
-                nd.meta.lock().nlink -= 1;
-                td.meta.lock().nlink = 0;
-                td.unlinked.store(true, Ordering::Relaxed);
-            } else if t.is_dir() { return Err(EISDIR) }
-        }
-        // refuse moving a directory into its own subtree
-        if let Some(d) = i.as_any().downcast_ref::<TmpDir>() {
-            let mut p: Option<Arc<dyn Inode>> = Some(newdir.clone());
-            while let Some(x) = p {
-                if core::ptr::eq(Arc::as_ptr(&x) as *const u8, d as *const TmpDir as *const u8) { return Err(EINVAL) }
-                p = x.parent();
+        let replaced = {
+            let _vfs = super::VFS_BRLOCK.write();
+            let i = unsafe { self.entries_ref() }.get(old).cloned().ok_or(ENOENT)?;
+            if same && old == new { return Ok(()) }
+            // target checks
+            let mut replaced = None;
+            if let Some(t) = unsafe { nd.entries_ref() }.get(new).cloned() {
+                if Arc::ptr_eq(&t, &i) { return Ok(()) }
+                if i.is_dir() {
+                    let td = t.as_any().downcast_ref::<TmpDir>().ok_or(ENOTDIR)?;
+                    if !unsafe { td.entries_ref() }.is_empty() { return Err(ENOTEMPTY) }
+                    nd.meta.write().nlink -= 1;
+                    td.meta.write().nlink = 0;
+                    td.unlinked.store(true, Ordering::Relaxed);
+                } else if t.is_dir() { return Err(EISDIR) }
+                replaced = Some(t);
             }
-            if !same {
-                *d.parent.lock() = Arc::downgrade(newdir);
-                self.meta.lock().nlink -= 1;
-                nd.meta.lock().nlink += 1;
+            // refuse moving a directory into its own subtree
+            if let Some(d) = i.as_any().downcast_ref::<TmpDir>() {
+                let mut p: Option<Arc<dyn Inode>> = Some(newdir.clone());
+                while let Some(x) = p {
+                    if core::ptr::eq(Arc::as_ptr(&x) as *const u8, d as *const TmpDir as *const u8) { return Err(EINVAL) }
+                    p = x.parent();
+                }
+                if !same {
+                    *d.parent.lock() = Arc::downgrade(newdir);
+                    self.meta.write().nlink -= 1;
+                    nd.meta.write().nlink += 1;
+                }
             }
-        }
-        self.entries.lock().remove(old);
-        nd.entries.lock().insert(new.to_vec(), i);
+            let se = unsafe { self.entries_mut() };
+            se.remove(old);
+            self.len.store(se.by_name.len(), Ordering::Relaxed);
+            let ne = unsafe { nd.entries_mut() };
+            ne.insert(new.to_vec(), i);
+            nd.len.store(ne.by_name.len(), Ordering::Relaxed);
+            replaced
+        };
+        drop(replaced);
         self.touch();
         if !same { nd.touch(); }
         Ok(())
@@ -458,63 +515,76 @@ impl Inode for TmpDir {
     fn rename_exchange(&self, old: &[u8], newdir: &Arc<dyn Inode>, new: &[u8]) -> KResult<()> {
         let nd = newdir.as_any().downcast_ref::<TmpDir>().ok_or(EXDEV)?;
         let same = core::ptr::eq(self, nd);
-        let a = self.entries.lock().get(old).cloned().ok_or(ENOENT)?;
-        let b = nd.entries.lock().get(new).cloned().ok_or(ENOENT)?;
-        if same && old == new { return Ok(()) }
-        if !same {
-            if let Some(da) = a.as_any().downcast_ref::<TmpDir>() {
-                let mut p: Option<Arc<dyn Inode>> = Some(newdir.clone());
-                while let Some(x) = p {
-                    if core::ptr::eq(Arc::as_ptr(&x) as *const u8, da as *const TmpDir as *const u8) { return Err(EINVAL) }
-                    p = x.parent();
+        {
+            let _vfs = super::VFS_BRLOCK.write();
+            let a = unsafe { self.entries_ref() }.get(old).cloned().ok_or(ENOENT)?;
+            let b = unsafe { nd.entries_ref() }.get(new).cloned().ok_or(ENOENT)?;
+            if same && old == new { return Ok(()) }
+            if !same {
+                if let Some(da) = a.as_any().downcast_ref::<TmpDir>() {
+                    let mut p: Option<Arc<dyn Inode>> = Some(newdir.clone());
+                    while let Some(x) = p {
+                        if core::ptr::eq(Arc::as_ptr(&x) as *const u8, da as *const TmpDir as *const u8) { return Err(EINVAL) }
+                        p = x.parent();
+                    }
+                }
+                if let Some(db) = b.as_any().downcast_ref::<TmpDir>() {
+                    let mut p: Option<Arc<dyn Inode>> = Some(self.arc() as Arc<dyn Inode>);
+                    while let Some(x) = p {
+                        if core::ptr::eq(Arc::as_ptr(&x) as *const u8, db as *const TmpDir as *const u8) { return Err(EINVAL) }
+                        p = x.parent();
+                    }
+                }
+                if let Some(da) = a.as_any().downcast_ref::<TmpDir>() {
+                    *da.parent.lock() = Arc::downgrade(newdir);
+                    self.meta.write().nlink -= 1;
+                    nd.meta.write().nlink += 1;
+                }
+                if let Some(db) = b.as_any().downcast_ref::<TmpDir>() {
+                    let s_arc: Arc<dyn Inode> = self.arc();
+                    *db.parent.lock() = Arc::downgrade(&s_arc);
+                    nd.meta.write().nlink -= 1;
+                    self.meta.write().nlink += 1;
                 }
             }
-            if let Some(db) = b.as_any().downcast_ref::<TmpDir>() {
-                let mut p: Option<Arc<dyn Inode>> = Some(self.arc() as Arc<dyn Inode>);
-                while let Some(x) = p {
-                    if core::ptr::eq(Arc::as_ptr(&x) as *const u8, db as *const TmpDir as *const u8) { return Err(EINVAL) }
-                    p = x.parent();
-                }
-            }
-            if let Some(da) = a.as_any().downcast_ref::<TmpDir>() {
-                *da.parent.lock() = Arc::downgrade(newdir);
-                self.meta.lock().nlink -= 1;
-                nd.meta.lock().nlink += 1;
-            }
-            if let Some(db) = b.as_any().downcast_ref::<TmpDir>() {
-                let s_arc: Arc<dyn Inode> = self.arc();
-                *db.parent.lock() = Arc::downgrade(&s_arc);
-                nd.meta.lock().nlink -= 1;
-                self.meta.lock().nlink += 1;
-            }
+            let se = unsafe { self.entries_mut() };
+            se.insert(old.to_vec(), b);
+            self.len.store(se.by_name.len(), Ordering::Relaxed);
+            let ne = unsafe { nd.entries_mut() };
+            ne.insert(new.to_vec(), a);
+            nd.len.store(ne.by_name.len(), Ordering::Relaxed);
         }
-        self.entries.lock().insert(old.to_vec(), b);
-        nd.entries.lock().insert(new.to_vec(), a);
         self.touch();
         if !same { nd.touch(); }
         Ok(())
     }
     fn symlink(&self, name: &[u8], target: &[u8]) -> KResult<Arc<dyn Inode>> {
         if self.unlinked.load(Ordering::Relaxed) { return Err(ENOENT) }
-        let mut e = self.entries.lock();
-        if e.contains_key(name) { return Err(EEXIST) }
-        let s: Arc<dyn Inode> = Arc::new(Symlink { meta: RawSpinLock::new(Meta::new(S_IFLNK | 0o777)), target: target.to_vec() });
-        e.insert(name.to_vec(), s.clone());
-        drop(e);
+        let s = {
+            let _vfs = super::VFS_BRLOCK.write();
+            if self.unlinked.load(Ordering::Relaxed) { return Err(ENOENT) }
+            let e = unsafe { self.entries_mut() };
+            if e.contains_key(name) { return Err(EEXIST) }
+            let s: Arc<dyn Inode> = Arc::new(Symlink { meta: RawRwLock::new(Meta::new(S_IFLNK | 0o777)), target: target.to_vec() });
+            e.insert(name.to_vec(), s.clone());
+            self.len.store(e.by_name.len(), Ordering::Relaxed);
+            s
+        };
         self.touch();
         Ok(s)
     }
     fn readdir(&self, pos: u64) -> KResult<Option<(DirEntry, u64)>> {
         if self.unlinked.load(Ordering::Relaxed) { return Ok(None) }
         match pos {
-            0 => return Ok(Some((DirEntry { ino: self.meta.lock().ino, typ: DT_DIR, name: b".".to_vec() }, 1))),
+            0 => return Ok(Some((DirEntry { ino: self.ino, typ: DT_DIR, name: b".".to_vec() }, 1))),
             1 => {
-                let ino = self.parent().map(|p| p.stat().ino).unwrap_or(self.meta.lock().ino);
+                let ino = self.parent().map(|p| p.stat().ino).unwrap_or(self.ino);
                 return Ok(Some((DirEntry { ino, typ: DT_DIR, name: b"..".to_vec() }, 2)));
             }
             _ => {}
         }
-        let e = self.entries.lock();
+        let _vfs = super::VFS_BRLOCK.read();
+        let e = unsafe { self.entries_ref() };
         match e.by_cookie.range(pos..).next() {
             Some((&cookie, (name, i))) => {
                 let st = i.stat();
@@ -561,7 +631,8 @@ impl Inode for TmpDir {
             }
             pos = 2;
         }
-        let e = self.entries.lock();
+        let _vfs = super::VFS_BRLOCK.read();
+        let e = unsafe { self.entries_ref() };
         for (&cookie, (name, i)) in e.by_cookie.range(pos..) {
             let (ino, typ) = if let Some(tf) = i.as_any().downcast_ref::<TmpFile>() {
                 (tf.ino, DT_REG)
@@ -584,12 +655,12 @@ impl Inode for TmpDir {
 
 // ---------------- symlinks ----------------
 
-pub struct Symlink { pub meta: RawSpinLock<Meta>, target: Vec<u8> }
+pub struct Symlink { pub meta: RawRwLock<Meta>, target: Vec<u8> }
 impl Symlink {
-    pub fn new(target: &[u8]) -> Arc<Self> { Arc::new(Symlink { meta: RawSpinLock::new(Meta::new(S_IFLNK | 0o777)), target: target.to_vec() }) }
+    pub fn new(target: &[u8]) -> Arc<Self> { Arc::new(Symlink { meta: RawRwLock::new(Meta::new(S_IFLNK | 0o777)), target: target.to_vec() }) }
 }
 impl Inode for Symlink {
-    fn stat(&self) -> Stat { self.meta.lock().stat(self.target.len() as u64) }
+    fn stat(&self) -> Stat { self.meta.read().stat(self.target.len() as u64) }
     fn readlink(&self) -> KResult<Vec<u8>> { Ok(self.target.clone()) }
     fn kind(&self) -> u32 { S_IFLNK }
     meta_ops!();
@@ -597,11 +668,11 @@ impl Inode for Symlink {
 
 // ---------------- device nodes (mknod) ----------------
 
-pub struct DevNode { pub meta: RawSpinLock<Meta> }
+pub struct DevNode { pub meta: RawRwLock<Meta> }
 impl Inode for DevNode {
-    fn stat(&self) -> Stat { self.meta.lock().stat(0) }
+    fn stat(&self) -> Stat { self.meta.read().stat(0) }
     fn open_target(self: Arc<Self>) -> Option<KResult<Arc<dyn Inode>>> {
-        let m = self.meta.lock();
+        let m = self.meta.read();
         if m.mode & S_IFMT == S_IFCHR { Some(super::dev::open_chr(m.rdev)) } else { Some(Err(ENXIO)) }
     }
     meta_ops!();

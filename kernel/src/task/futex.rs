@@ -1,16 +1,37 @@
-//! Futexes: hashed wait queues keyed by (address space, user address).
-use alloc::collections::BTreeMap;
+//! Futexes: 64-bucket cache-line-padded hash table keyed by (address space, user address).
+//! Zero global waitqueue lock: `futex::wake` wakes waiting tasks directly via `sched::wake`.
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 use crate::errno::*;
 use crate::mm::{paging, uaccess};
-use crate::sync::RawSpinLock;
+use crate::sync::{CachePadded, RawSpinLock};
 use super::wait::wait_until;
 use super::*;
 
-struct Waiter { task: Arc<Task>, bitset: u32, woken: core::sync::atomic::AtomicBool }
-static TABLE: RawSpinLock<BTreeMap<(u64, u64), Vec<Arc<Waiter>>>> = RawSpinLock::new(BTreeMap::new());
-static FUTEX_WQ: WaitQueue = WaitQueue::new();
+struct Waiter { task: Arc<Task>, bitset: u32, woken: AtomicBool }
+
+const NBUCKETS: usize = 64;
+type Bucket = Vec<((u64, u64), Vec<Arc<Waiter>>)>;
+static BUCKETS: [CachePadded<RawSpinLock<Bucket>>; NBUCKETS] =
+    [const { CachePadded::new(RawSpinLock::new(Vec::new())) }; NBUCKETS];
+
+#[inline(always)]
+fn bucket_idx(k: (u64, u64)) -> usize {
+    let h = k.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (k.1 >> 2).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    ((h ^ (h >> 32)) as usize) & (NBUCKETS - 1)
+}
+
+#[inline]
+fn bucket_push(b: &mut Bucket, k: (u64, u64), w: Arc<Waiter>) {
+    for (ek, v) in b.iter_mut() {
+        if *ek == k {
+            v.push(w);
+            return;
+        }
+    }
+    b.push((k, alloc::vec![w]));
+}
 
 fn key(addr: u64, private: bool) -> KResult<(u64, u64)> {
     if addr & 3 != 0 { return Err(EINVAL) }
@@ -28,38 +49,67 @@ fn key(addr: u64, private: bool) -> KResult<(u64, u64)> {
 pub fn wait(addr: u64, val: u32, deadline: Option<u64>, bitset: u32, private: bool) -> KResult<i64> {
     if bitset == 0 { return Err(EINVAL) }
     let k = key(addr, private)?;
-    // Pre-fault `addr` outside TABLE.lock so #PF/mm.inner cannot nest under TABLE.
+    // Pre-fault `addr` outside bucket lock so #PF/mm.inner cannot nest under it.
     let _ = uaccess::read::<u32>(addr)?;
-    let w = Arc::new(Waiter { task: current_arc(), bitset, woken: core::sync::atomic::AtomicBool::new(false) });
+    let w = Arc::new(Waiter { task: current_arc(), bitset, woken: AtomicBool::new(false) });
+    let bi = bucket_idx(k);
     {
-        let mut t = TABLE.lock();
-        // compare while holding the table lock so a waker cannot slip in between
+        let mut b = BUCKETS[bi].0.lock();
+        // compare while holding the bucket lock so a waker cannot slip in between
         let cur: u32 = uaccess::read(addr)?;
         if cur != val { return Err(EAGAIN) }
-        t.entry(k).or_default().push(w.clone());
+        bucket_push(&mut b, k, w.clone());
     }
-    let r = wait_until(&[&FUTEX_WQ], deadline, || if w.woken.load(core::sync::atomic::Ordering::Acquire) { Some(()) } else { None });
+    // No shared WaitQueue needed: `wake_key` wakes `w.task` directly via `sched::wake`.
+    let r = wait_until(&[], deadline, || if w.woken.load(Ordering::Acquire) { Some(()) } else { None });
     if r.is_err() {
-        let mut t = TABLE.lock();
-        if let Some(v) = t.get_mut(&k) { v.retain(|x| !Arc::ptr_eq(x, &w)); if v.is_empty() { t.remove(&k); } }
-        if w.woken.load(core::sync::atomic::Ordering::Acquire) { return Ok(0) }
+        let mut b = BUCKETS[bi].0.lock();
+        if let Some(pos) = b.iter().position(|(ek, _)| *ek == k) {
+            b[pos].1.retain(|x| !Arc::ptr_eq(x, &w));
+            if b[pos].1.is_empty() { b.swap_remove(pos); }
+        }
+        if w.woken.load(Ordering::Acquire) { return Ok(0) }
     }
     match r { Ok(()) => Ok(0), Err(ETIMEDOUT) => Err(ETIMEDOUT), Err(_) => Err(ERESTARTSYS) }
 }
 
 fn wake_key(k: (u64, u64), n: u32, bitset: u32) -> usize {
+    if n == 0 { return 0 }
+    let bi = bucket_idx(k);
+    // Fast path for the 99% common case (n == 1): zero Vec heap allocation!
+    if n == 1 {
+        let single = {
+            let mut b = BUCKETS[bi].0.lock();
+            if let Some(pos) = b.iter().position(|(ek, _)| *ek == k) {
+                let v = &mut b[pos].1;
+                let found = v.iter().position(|w| w.bitset & bitset != 0).map(|i| v.remove(i));
+                if v.is_empty() { b.swap_remove(pos); }
+                found
+            } else {
+                None
+            }
+        };
+        return if let Some(w) = single {
+            w.woken.store(true, Ordering::Release);
+            sched::wake(&w.task);
+            1
+        } else {
+            0
+        };
+    }
     let mut woken = Vec::new();
     {
-        let mut t = TABLE.lock();
-        if let Some(v) = t.get_mut(&k) {
+        let mut b = BUCKETS[bi].0.lock();
+        if let Some(pos) = b.iter().position(|(ek, _)| *ek == k) {
+            let v = &mut b[pos].1;
             let mut i = 0;
             while i < v.len() && (woken.len() as u32) < n {
                 if v[i].bitset & bitset != 0 { woken.push(v.remove(i)); } else { i += 1; }
             }
-            if v.is_empty() { t.remove(&k); }
+            if v.is_empty() { b.swap_remove(pos); }
         }
     }
-    for w in &woken { w.woken.store(true, core::sync::atomic::Ordering::Release); sched::wake(&w.task); }
+    for w in &woken { w.woken.store(true, Ordering::Release); sched::wake(&w.task); }
     woken.len()
 }
 
@@ -76,24 +126,59 @@ pub fn wake_shared(addr: u64, n: u32, bitset: u32, private: bool) -> KResult<i64
 pub fn requeue(addr: u64, n_wake: u32, n_requeue: u32, addr2: u64, cmp: Option<u32>, private: bool) -> KResult<i64> {
     let k1 = key(addr, private)?;
     let k2 = key(addr2, private)?;
-    let mut moved = Vec::new();
-    {
-        let t = TABLE.lock();
+    if cmp.is_some() { let _ = uaccess::read::<u32>(addr)?; }
+    let bi1 = bucket_idx(k1);
+    let bi2 = bucket_idx(k2);
+    let mut woken = Vec::new();
+    let moved_cnt: usize;
+    if bi1 == bi2 {
+        let mut b = BUCKETS[bi1].0.lock();
         if let Some(c) = cmp { let v: u32 = uaccess::read(addr)?; if v != c { return Err(EAGAIN) } }
-        drop(t);
-    }
-    let woke = wake_key(k1, n_wake, u32::MAX);
-    {
-        let mut t = TABLE.lock();
-        if let Some(v) = t.get_mut(&k1) {
-            let n = (n_requeue as usize).min(v.len());
-            moved.extend(v.drain(..n));
-            if v.is_empty() { t.remove(&k1); }
+        let mut moved = Vec::new();
+        if let Some(pos) = b.iter().position(|(ek, _)| *ek == k1) {
+            let v = &mut b[pos].1;
+            let nw = (n_wake as usize).min(v.len());
+            woken.extend(v.drain(..nw));
+            let nr = (n_requeue as usize).min(v.len());
+            moved.extend(v.drain(..nr));
+            if v.is_empty() { b.swap_remove(pos); }
         }
-        let cnt = moved.len();
-        if cnt > 0 { t.entry(k2).or_default().extend(moved); }
-        return Ok((woke + cnt) as i64);
+        moved_cnt = moved.len();
+        if moved_cnt > 0 {
+            if let Some(pos) = b.iter().position(|(ek, _)| *ek == k2) {
+                b[pos].1.extend(moved);
+            } else {
+                b.push((k2, moved));
+            }
+        }
+    } else {
+        // Lock in canonical bucket index order to prevent AB-BA deadlocks.
+        let (lo, hi) = if bi1 < bi2 { (bi1, bi2) } else { (bi2, bi1) };
+        let mut g_lo = BUCKETS[lo].0.lock();
+        let mut g_hi = BUCKETS[hi].0.lock();
+        let (b1, b2) = if bi1 < bi2 { (&mut *g_lo, &mut *g_hi) } else { (&mut *g_hi, &mut *g_lo) };
+        if let Some(c) = cmp { let v: u32 = uaccess::read(addr)?; if v != c { return Err(EAGAIN) } }
+        let mut moved = Vec::new();
+        if let Some(pos) = b1.iter().position(|(ek, _)| *ek == k1) {
+            let v = &mut b1[pos].1;
+            let nw = (n_wake as usize).min(v.len());
+            woken.extend(v.drain(..nw));
+            let nr = (n_requeue as usize).min(v.len());
+            moved.extend(v.drain(..nr));
+            if v.is_empty() { b1.swap_remove(pos); }
+        }
+        moved_cnt = moved.len();
+        if moved_cnt > 0 {
+            if let Some(pos) = b2.iter().position(|(ek, _)| *ek == k2) {
+                b2[pos].1.extend(moved);
+            } else {
+                b2.push((k2, moved));
+            }
+        }
     }
+    let woke = woken.len();
+    for w in &woken { w.woken.store(true, Ordering::Release); sched::wake(&w.task); }
+    Ok((woke + moved_cnt) as i64)
 }
 
 pub fn wake_op(addr: u64, n: u32, addr2: u64, n2: u32, op: u32, private: bool) -> KResult<i64> {
@@ -115,7 +200,7 @@ pub fn wake_op(addr: u64, n: u32, addr2: u64, n2: u32, op: u32, private: bool) -
 
 /// Walk the robust futex list at thread exit.
 pub fn exit_robust_list(t: &Task) {
-    let head = t.robust_list.load(core::sync::atomic::Ordering::Relaxed);
+    let head = t.robust_list.load(Ordering::Relaxed);
     if head == 0 { return }
     let Ok(first) = uaccess::read::<u64>(head) else { return };
     let Ok(off) = uaccess::read::<i64>(head + 8) else { return };

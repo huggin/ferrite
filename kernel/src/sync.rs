@@ -1,10 +1,9 @@
 //! IRQ-safe and plain spinlocks, with debug-build deadlock detection and
 //! IRQ-context enforcement (SMP Stage 0).
+use alloc::boxed::Box;
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, Ordering};
-#[cfg(debug_assertions)]
-use core::sync::atomic::AtomicU32;
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, Ordering};
 use crate::arch::cpu;
 
 #[cfg(debug_assertions)]
@@ -167,6 +166,233 @@ impl<T: ?Sized> Drop for RawSpinGuard<'_, T> {
         self.lock.holder.store(UNHELD, Ordering::Relaxed);
         self.lock.locked.store(false, Ordering::Release);
     }
+}
+
+/// Cache-line padded wrapper to prevent false sharing across CPU cores.
+#[repr(C, align(64))]
+pub struct CachePadded<T>(pub T);
+impl<T> CachePadded<T> {
+    pub const fn new(v: T) -> Self { Self(v) }
+}
+impl<T> Deref for CachePadded<T> {
+    type Target = T;
+    #[inline(always)] fn deref(&self) -> &T { &self.0 }
+}
+impl<T> DerefMut for CachePadded<T> {
+    #[inline(always)] fn deref_mut(&mut self) -> &mut T { &mut self.0 }
+}
+
+/// Non-IRQ reader-writer spinlock (for per-inode locks like `TmpFile::data` /
+/// `TmpFile::meta` where concurrent readers should not serialize).
+pub struct RawRwLock<T: ?Sized> {
+    /// >= 0: active reader count; -1: held exclusively by a writer.
+    state: AtomicI32,
+    data: UnsafeCell<T>,
+}
+unsafe impl<T: ?Sized + Send + Sync> Sync for RawRwLock<T> {}
+unsafe impl<T: ?Sized + Send> Send for RawRwLock<T> {}
+
+pub struct RawRwReadGuard<'a, T: ?Sized> { lock: &'a RawRwLock<T> }
+pub struct RawRwWriteGuard<'a, T: ?Sized> { lock: &'a RawRwLock<T> }
+
+impl<T> RawRwLock<T> {
+    pub const fn new(v: T) -> Self {
+        Self { state: AtomicI32::new(0), data: UnsafeCell::new(v) }
+    }
+    pub fn get_mut(&mut self) -> &mut T { self.data.get_mut() }
+}
+impl<T: ?Sized> RawRwLock<T> {
+    #[inline]
+    pub fn read(&self) -> RawRwReadGuard<'_, T> {
+        #[cfg(debug_assertions)]
+        if crate::arch::gdt::in_irq() { irq_lock_panic(); }
+        loop {
+            let s = self.state.load(Ordering::Relaxed);
+            if s >= 0 && self.state.compare_exchange_weak(s, s + 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+                return RawRwReadGuard { lock: self };
+            }
+            cpu::pause();
+        }
+    }
+    #[inline]
+    pub fn write(&self) -> RawRwWriteGuard<'_, T> {
+        #[cfg(debug_assertions)]
+        if crate::arch::gdt::in_irq() { irq_lock_panic(); }
+        loop {
+            if self.state.compare_exchange_weak(0, -1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+                return RawRwWriteGuard { lock: self };
+            }
+            while self.state.load(Ordering::Relaxed) != 0 { cpu::pause(); }
+        }
+    }
+}
+impl<T: ?Sized> Deref for RawRwReadGuard<'_, T> { type Target = T; #[inline] fn deref(&self) -> &T { unsafe { &*self.lock.data.get() } } }
+impl<T: ?Sized> Drop for RawRwReadGuard<'_, T> {
+    #[inline] fn drop(&mut self) { self.lock.state.fetch_sub(1, Ordering::Release); }
+}
+impl<T: ?Sized> Deref for RawRwWriteGuard<'_, T> { type Target = T; #[inline] fn deref(&self) -> &T { unsafe { &*self.lock.data.get() } } }
+impl<T: ?Sized> DerefMut for RawRwWriteGuard<'_, T> { #[inline] fn deref_mut(&mut self) -> &mut T { unsafe { &mut *self.lock.data.get() } } }
+impl<T: ?Sized> Drop for RawRwWriteGuard<'_, T> {
+    #[inline] fn drop(&mut self) { self.lock.state.store(0, Ordering::Release); }
+}
+
+/// Per-CPU read-biased non-IRQ rwlock (Linux `brlock` / `percpu_rwsem` pattern).
+/// Each CPU increments only its own cache-line-padded counter on `read()`, so
+/// concurrent readers across N cores cause ZERO cross-CPU cache-line bouncing!
+/// `BrReadGuard` records the CPU slot it incremented so migration is 100% safe.
+pub const BRLOCK_SLOTS: usize = 64;
+pub struct BrLock {
+    writer: CachePadded<AtomicU32>,
+    readers: [CachePadded<AtomicU32>; BRLOCK_SLOTS],
+}
+pub struct BrReadGuard<'a> { lock: &'a BrLock, slot: usize }
+pub struct BrWriteGuard<'a> { lock: &'a BrLock }
+
+impl BrLock {
+    pub const fn new() -> Self {
+        Self {
+            writer: CachePadded::new(AtomicU32::new(0)),
+            readers: [const { CachePadded::new(AtomicU32::new(0)) }; BRLOCK_SLOTS],
+        }
+    }
+    #[inline]
+    pub fn read(&self) -> BrReadGuard<'_> {
+        #[cfg(debug_assertions)]
+        if crate::arch::gdt::in_irq() { irq_lock_panic(); }
+        let slot = (crate::arch::gdt::cpu_id_safe() as usize) & (BRLOCK_SLOTS - 1);
+        loop {
+            while self.writer.0.load(Ordering::Acquire) != 0 { cpu::pause(); }
+            self.readers[slot].0.fetch_add(1, Ordering::SeqCst);
+            if self.writer.0.load(Ordering::SeqCst) == 0 {
+                return BrReadGuard { lock: self, slot };
+            }
+            self.readers[slot].0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    #[inline]
+    pub fn write(&self) -> BrWriteGuard<'_> {
+        #[cfg(debug_assertions)]
+        if crate::arch::gdt::in_irq() { irq_lock_panic(); }
+        while self.writer.0.compare_exchange_weak(0, 1, Ordering::SeqCst, Ordering::Relaxed).is_err() {
+            while self.writer.0.load(Ordering::Relaxed) != 0 { cpu::pause(); }
+        }
+        let n = (crate::arch::smp::online_cpus() as usize).min(BRLOCK_SLOTS);
+        for c in 0..n {
+            while self.readers[c].0.load(Ordering::SeqCst) != 0 { cpu::pause(); }
+        }
+        BrWriteGuard { lock: self }
+    }
+}
+impl Drop for BrReadGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.lock.readers[self.slot].0.fetch_sub(1, Ordering::Release);
+    }
+}
+impl Drop for BrWriteGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.lock.writer.0.store(0, Ordering::Release);
+    }
+}
+
+/// Per-object read-biased non-IRQ rwlock with lazily allocated 16-slot
+/// cache-line-padded per-CPU reader counters (used for `FdTable`):
+/// - Single-threaded processes pay 0 extra heap bytes (`slots == null`).
+/// - Multi-threaded processes (`CLONE_FILES`) call `enable_percpu()` once so
+///   concurrent `pread`/`read`/`write` across up to 16 CPUs cause ZERO
+///   cache-line bouncing on the `FdTable` lock.
+pub const LAZY_BR_SLOTS: usize = 16;
+pub struct LazyBrRwLock<T> {
+    writer: AtomicU32,
+    fallback_readers: AtomicU32,
+    slots: AtomicPtr<[CachePadded<AtomicU32>; LAZY_BR_SLOTS]>,
+    data: UnsafeCell<T>,
+}
+unsafe impl<T: Send + Sync> Sync for LazyBrRwLock<T> {}
+unsafe impl<T: Send> Send for LazyBrRwLock<T> {}
+
+pub struct LazyBrReadGuard<'a, T> {
+    lock: &'a LazyBrRwLock<T>,
+    counter: *const AtomicU32,
+}
+pub struct LazyBrWriteGuard<'a, T> {
+    lock: &'a LazyBrRwLock<T>,
+}
+
+impl<T> LazyBrRwLock<T> {
+    pub const fn new(v: T) -> Self {
+        Self {
+            writer: AtomicU32::new(0),
+            fallback_readers: AtomicU32::new(0),
+            slots: AtomicPtr::new(core::ptr::null_mut()),
+            data: UnsafeCell::new(v),
+        }
+    }
+    /// Lazily install per-CPU cache-line-padded reader slots (called on `CLONE_FILES`).
+    pub fn enable_percpu(&self) {
+        if !self.slots.load(Ordering::Acquire).is_null() { return }
+        let boxed = Box::new([const { CachePadded::new(AtomicU32::new(0)) }; LAZY_BR_SLOTS]);
+        let ptr = Box::into_raw(boxed);
+        if self.slots.compare_exchange(core::ptr::null_mut(), ptr, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            unsafe { drop(Box::from_raw(ptr)); }
+        }
+    }
+    #[inline]
+    pub fn read(&self) -> LazyBrReadGuard<'_, T> {
+        #[cfg(debug_assertions)]
+        if crate::arch::gdt::in_irq() { irq_lock_panic(); }
+        let sp = self.slots.load(Ordering::Acquire);
+        let counter: *const AtomicU32 = if !sp.is_null() {
+            let slot = (crate::arch::gdt::cpu_id_safe() as usize) & (LAZY_BR_SLOTS - 1);
+            unsafe { &(*sp)[slot].0 as *const AtomicU32 }
+        } else {
+            &self.fallback_readers as *const AtomicU32
+        };
+        loop {
+            while self.writer.load(Ordering::Acquire) != 0 { cpu::pause(); }
+            unsafe { (*counter).fetch_add(1, Ordering::SeqCst) };
+            if self.writer.load(Ordering::SeqCst) == 0 {
+                return LazyBrReadGuard { lock: self, counter };
+            }
+            unsafe { (*counter).fetch_sub(1, Ordering::SeqCst) };
+        }
+    }
+    #[inline]
+    pub fn lock(&self) -> LazyBrWriteGuard<'_, T> {
+        #[cfg(debug_assertions)]
+        if crate::arch::gdt::in_irq() { irq_lock_panic(); }
+        while self.writer.compare_exchange_weak(0, 1, Ordering::SeqCst, Ordering::Relaxed).is_err() {
+            while self.writer.load(Ordering::Relaxed) != 0 { cpu::pause(); }
+        }
+        while self.fallback_readers.load(Ordering::SeqCst) != 0 { cpu::pause(); }
+        let sp = self.slots.load(Ordering::SeqCst);
+        if !sp.is_null() {
+            let n = (crate::arch::smp::online_cpus() as usize).min(LAZY_BR_SLOTS);
+            for c in 0..n {
+                while unsafe { (*sp)[c].0.load(Ordering::SeqCst) } != 0 { cpu::pause(); }
+            }
+        }
+        LazyBrWriteGuard { lock: self }
+    }
+    #[inline] pub fn data_ptr(&self) -> *mut T { self.data.get() }
+}
+impl<T> Drop for LazyBrRwLock<T> {
+    fn drop(&mut self) {
+        let sp = *self.slots.get_mut();
+        if !sp.is_null() {
+            unsafe { drop(Box::from_raw(sp)); }
+        }
+    }
+}
+impl<T> Deref for LazyBrReadGuard<'_, T> { type Target = T; #[inline] fn deref(&self) -> &T { unsafe { &*self.lock.data.get() } } }
+impl<T> Drop for LazyBrReadGuard<'_, T> {
+    #[inline] fn drop(&mut self) { unsafe { (*self.counter).fetch_sub(1, Ordering::Release) }; }
+}
+impl<T> Deref for LazyBrWriteGuard<'_, T> { type Target = T; #[inline] fn deref(&self) -> &T { unsafe { &*self.lock.data.get() } } }
+impl<T> DerefMut for LazyBrWriteGuard<'_, T> { #[inline] fn deref_mut(&mut self) -> &mut T { unsafe { &mut *self.lock.data.get() } } }
+impl<T> Drop for LazyBrWriteGuard<'_, T> {
+    #[inline] fn drop(&mut self) { self.lock.writer.store(0, Ordering::Release); }
 }
 
 /// Write-once cell for boot-time globals.

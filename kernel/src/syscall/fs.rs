@@ -12,10 +12,10 @@ pub const AT_REMOVEDIR: u32 = 0x200;
 pub const AT_SYMLINK_FOLLOW: u32 = 0x400;
 pub const AT_EMPTY_PATH: u32 = 0x1000;
 
-pub fn file(fd: i32) -> KResult<Arc<File>> { current().fdt().lock().get(fd) }
+pub fn file(fd: i32) -> KResult<Arc<File>> { current().fdt().read().get(fd) }
 
 /// Borrow `&File` without locking or refcounting when the task's FdTable is
-/// unshared (Linux `__fget_light`); falls back to `file(fd)` for CLONE_FILES.
+/// unshared (Linux `__fget_light`); uses zero-bounce per-CPU read lock for CLONE_FILES.
 #[inline(always)]
 pub(super) fn with_file<T>(fd: i32, f: impl FnOnce(&File) -> KResult<T>) -> KResult<T> {
     let cur = current();
@@ -23,7 +23,7 @@ pub(super) fn with_file<T>(fd: i32, f: impl FnOnce(&File) -> KResult<T>) -> KRes
         let tbl = unsafe { &*cur.fdt().data_ptr() };
         return f(tbl.get_ref(fd)?);
     }
-    let arc = cur.fdt().lock().get(fd)?;
+    let arc = cur.fdt().read().get(fd)?;
     f(&arc)
 }
 

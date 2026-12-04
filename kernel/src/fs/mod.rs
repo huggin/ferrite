@@ -315,7 +315,13 @@ impl FdTable {
 // ---------------- namespace ----------------
 
 struct Mount { root: Arc<dyn Inode>, mountpoint: Arc<dyn Inode>, path: Vec<u8>, fstype: &'static str, source: Vec<u8> }
-static MOUNTS: RawSpinLock<Vec<Mount>> = RawSpinLock::new(Vec::new());
+struct SyncMounts(core::cell::UnsafeCell<Vec<Mount>>);
+unsafe impl Sync for SyncMounts {}
+/// Per-CPU read-biased lock guarding BOTH `MOUNTS` and `tmpfs::TmpDir::entries`.
+/// Concurrent path walks (`stat`/`open`) across N cores acquire `VFS_BRLOCK.read()`
+/// once on their own CPU's L1 cache line with zero cross-CPU cache-line bouncing.
+pub(super) static VFS_BRLOCK: crate::sync::BrLock = crate::sync::BrLock::new();
+static MOUNTS: SyncMounts = SyncMounts(core::cell::UnsafeCell::new(Vec::new()));
 static ROOT: crate::sync::Once<Arc<dyn Inode>> = crate::sync::Once::new();
 
 #[inline] pub fn root() -> Arc<dyn Inode> { ROOT.get().clone() }
@@ -326,23 +332,31 @@ fn same(a: &Arc<dyn Inode>, b: &Arc<dyn Inode>) -> bool { Arc::as_ptr(a) as *con
 pub fn mount(path: &[u8], root: Arc<dyn Inode>, fstype: &'static str, source: &[u8]) -> KResult<()> {
     let (mp, canon) = resolve(None, path, true)?;
     if !mp.is_dir() { return Err(ENOTDIR) }
-    let mut m = MOUNTS.lock();
+    let _g = VFS_BRLOCK.write();
+    let m = unsafe { &mut *MOUNTS.0.get() };
     m.push(Mount { root, mountpoint: mp, path: canon, fstype, source: source.to_vec() });
-    publish_mountpoints(&m);
+    publish_mountpoints(m);
     Ok(())
 }
 pub fn umount(path: &[u8]) -> KResult<()> {
     let (_, canon) = resolve(None, path, true)?;
-    let mut m = MOUNTS.lock();
-    let i = m.iter().rposition(|x| x.path == canon).ok_or(EINVAL)?;
-    m.remove(i);
-    publish_mountpoints(&m);
+    let removed = {
+        let _g = VFS_BRLOCK.write();
+        let m = unsafe { &mut *MOUNTS.0.get() };
+        let i = m.iter().rposition(|x| x.path == canon).ok_or(EINVAL)?;
+        let r = m.remove(i);
+        publish_mountpoints(m);
+        r
+    };
+    drop(removed);
     Ok(())
 }
 pub fn mounts_text() -> Vec<u8> {
     let mut s = Vec::new();
     s.extend_from_slice(b"rootfs / rootfs rw 0 0\n");
-    for m in MOUNTS.lock().iter() {
+    let _g = VFS_BRLOCK.read();
+    let mounts = unsafe { &*MOUNTS.0.get() };
+    for m in mounts.iter() {
         s.extend_from_slice(&m.source); s.push(b' ');
         s.extend_from_slice(&m.path); s.push(b' ');
         s.extend_from_slice(m.fstype.as_bytes());
@@ -374,13 +388,23 @@ pub(super) fn is_mountpoint_ptr(me: usize) -> bool {
     }
     false
 }
+/// Zero-copy, zero-Arc-bump mountpoint lookup while caller holds `VFS_BRLOCK.read()`.
+#[inline]
+pub(super) unsafe fn mounted_on_ref<'a>(i: &Arc<dyn Inode>) -> Option<&'a Arc<dyn Inode>> {
+    if !is_mountpoint_ptr(Arc::as_ptr(i) as *const u8 as usize) { return None }
+    let mounts = unsafe { &*MOUNTS.0.get() };
+    mounts.iter().rev().find(|m| same(&m.mountpoint, i)).map(|m| &m.root)
+}
 #[inline]
 pub(super) fn mounted_on(i: &Arc<dyn Inode>) -> Option<Arc<dyn Inode>> {
     if !is_mountpoint_ptr(Arc::as_ptr(i) as *const u8 as usize) { return None }
-    MOUNTS.lock().iter().rev().find(|m| same(&m.mountpoint, i)).map(|m| m.root.clone())
+    let _g = VFS_BRLOCK.read();
+    unsafe { mounted_on_ref(i).cloned() }
 }
 fn mountpoint_of(root: &Arc<dyn Inode>) -> Option<Arc<dyn Inode>> {
-    MOUNTS.lock().iter().rev().find(|m| same(&m.root, root)).map(|m| m.mountpoint.clone())
+    let _g = VFS_BRLOCK.read();
+    let mounts = unsafe { &*MOUNTS.0.get() };
+    mounts.iter().rev().find(|m| same(&m.root, root)).map(|m| m.mountpoint.clone())
 }
 
 /// Starting directory for a lookup: `dirfd` relative or cwd.

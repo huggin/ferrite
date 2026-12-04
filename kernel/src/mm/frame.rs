@@ -148,16 +148,24 @@ fn add_range(b: &mut Buddy, mut s: usize, e: usize) {
 pub fn meta(pfn: usize) -> &'static PageMeta { unsafe { &*META.add(pfn) } }
 
 /// Per-CPU cache of single free pages (Linux "pcp" lists): order-0
-/// alloc/free never touch the buddy lists or the pages' memory.
-const PCP_HIGH: usize = 512;
+/// alloc/free hit only this CPU's cache-line-isolated list with zero buddy
+/// contention across cores.
+const PCP_HIGH: usize = 256;
 const PCP_BATCH: usize = 64;
 struct Pcp { n: usize, pfns: [usize; PCP_HIGH] }
-static PCP: SpinLock<Pcp> = SpinLock::new(Pcp { n: 0, pfns: [0; PCP_HIGH] });
+static PCPS: [crate::sync::CachePadded<SpinLock<Pcp>>; crate::arch::smp::MAX_CPUS] =
+    [const { crate::sync::CachePadded::new(SpinLock::new(Pcp { n: 0, pfns: [0; PCP_HIGH] })) }; crate::arch::smp::MAX_CPUS];
+
+#[inline(always)]
+fn my_pcp() -> &'static SpinLock<Pcp> {
+    let c = (crate::arch::gdt::cpu_id_safe() as usize) & (crate::arch::smp::MAX_CPUS - 1);
+    &PCPS[c].0
+}
 
 /// Allocate 2^order contiguous pages, refcount 1. Contents undefined.
 pub fn alloc_pages(order: usize) -> Option<usize> {
     let pfn = if order == 0 {
-        let mut p = PCP.lock();
+        let mut p = my_pcp().lock();
         if p.n == 0 {
             let mut b = BUDDY.lock();
             while p.n < PCP_BATCH {
@@ -248,7 +256,7 @@ pub fn zero_page(pfn: usize) {
 }
 pub fn free_pages(pfn: usize, order: usize) {
     if order == 0 {
-        let mut p = PCP.lock();
+        let mut p = my_pcp().lock();
         if p.n == PCP_HIGH {
             let mut b = BUDDY.lock();
             for _ in 0..PCP_BATCH { p.n -= 1; let x = p.pfns[p.n]; b.free(x, 0); }
@@ -259,10 +267,10 @@ pub fn free_pages(pfn: usize, order: usize) {
     BUDDY.lock().free(pfn, order)
 }
 
-/// Return a batch of zero-refcount order-0 pages to PCP under a single lock.
+/// Return a batch of zero-refcount order-0 pages to this CPU's PCP under a single lock.
 pub fn free_pages_batch(pfns: &[usize]) {
     if pfns.is_empty() { return }
-    let mut p = PCP.lock();
+    let mut p = my_pcp().lock();
     for &pfn in pfns {
         if p.n == PCP_HIGH {
             let mut b = BUDDY.lock();
@@ -306,15 +314,23 @@ impl Drop for FreeBatch {
     fn drop(&mut self) { self.flush(); }
 }
 
-/// Small cache of order-2 (16 KiB) kernel stacks (Linux `cached_stacks` in
-/// `kernel/fork.c`): avoids buddy splitting/coalescing on every fork+exit.
+/// Per-CPU cache of order-2 (16 KiB) kernel stacks (Linux `cached_stacks` in
+/// `kernel/fork.c`): avoids buddy splitting/coalescing and cross-CPU lock
+/// contention on parallel fork+exit.
 const KSTACK_CACHE_CAP: usize = 8;
 struct KStackCache { n: usize, pfns: [usize; KSTACK_CACHE_CAP] }
-static KSTACK_CACHE: SpinLock<KStackCache> = SpinLock::new(KStackCache { n: 0, pfns: [0; KSTACK_CACHE_CAP] });
+static KSTACK_CACHES: [crate::sync::CachePadded<SpinLock<KStackCache>>; crate::arch::smp::MAX_CPUS] =
+    [const { crate::sync::CachePadded::new(SpinLock::new(KStackCache { n: 0, pfns: [0; KSTACK_CACHE_CAP] })) }; crate::arch::smp::MAX_CPUS];
+
+#[inline(always)]
+fn my_kstack_cache() -> &'static SpinLock<KStackCache> {
+    let c = (crate::arch::gdt::cpu_id_safe() as usize) & (crate::arch::smp::MAX_CPUS - 1);
+    &KSTACK_CACHES[c].0
+}
 
 pub fn alloc_kstack(order: usize) -> Option<usize> {
     if order == 2 {
-        let mut c = KSTACK_CACHE.lock();
+        let mut c = my_kstack_cache().lock();
         if c.n > 0 {
             c.n -= 1;
             let pfn = c.pfns[c.n];
@@ -326,7 +342,7 @@ pub fn alloc_kstack(order: usize) -> Option<usize> {
 }
 pub fn free_kstack(pfn: usize, order: usize) {
     if order == 2 {
-        let mut c = KSTACK_CACHE.lock();
+        let mut c = my_kstack_cache().lock();
         if c.n < KSTACK_CACHE_CAP {
             let n = c.n;
             c.pfns[n] = pfn;
@@ -351,8 +367,13 @@ pub fn put(pfn: usize) {
 pub fn refcount(pfn: usize) -> u32 { meta(pfn).refcount.load(Ordering::Acquire) }
 
 pub fn stats() -> (usize, usize) {
-    let n = PCP.lock().n;
-    let ks = KSTACK_CACHE.lock().n * 4;
+    let ncpus = (crate::arch::smp::online_cpus() as usize).min(crate::arch::smp::MAX_CPUS);
+    let mut n = 0usize;
+    let mut ks = 0usize;
+    for i in 0..ncpus {
+        n += PCPS[i].0.lock().n;
+        ks += KSTACK_CACHES[i].0.lock().n * 4;
+    }
     let b = BUDDY.lock();
     (b.npages, b.free_pages + n + ks)
 }
