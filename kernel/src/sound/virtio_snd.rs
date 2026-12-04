@@ -14,9 +14,18 @@
 //! message's data when it starts playing it, not when it is queued, so a
 //! period re-queued right after it completed carries whatever the
 //! application writes into it before the device gets round to it.
+//!
+//! Memory safety against the device: every queued message holds a
+//! reference to the ring it points into (`Tok::ring`), so a ring cannot be
+//! freed while the device may still read or write it. Whether a stream may
+//! queue (`xfer`) is changed and tested under the queue's lock, so once a
+//! stop has been issued no further message reaches the device.
+//!
+//! No interrupt-context path waits for the device: STOP (the only request
+//! sent from interrupt context) is queued without waiting, and synchronous
+//! control requests poll for their answer with no spinlock held.
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use alloc::vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use crate::errno::*;
 use crate::mm::{frame, p2v};
@@ -24,8 +33,8 @@ use crate::sync::{Once, SpinLock};
 use crate::task::wait::{wait_until, WaitQueue};
 use crate::virtio::{Queue, Transport, F_VERSION_1};
 use super::params::{self, Constraints, Hw};
-use super::pcm::{Backend, Meta, Setup, Substream, Trigger};
-use super::{Card, Pcm, CAPTURE, PLAYBACK};
+use super::pcm::{Backend, Meta, Ring, Setup, Substream, Trigger};
+use super::{Card, Mutex, Pcm, CAPTURE, PLAYBACK};
 
 const R_PCM_INFO: u32 = 0x0100;
 const R_PCM_SET_PARAMS: u32 = 0x0101;
@@ -42,6 +51,8 @@ const Q_RX: u16 = 3;
 const NO_VECTOR: u16 = 0xffff;
 /// offset of the asynchronous STOP request in a stream's header page
 const STOP_SLOT: u64 = 2048;
+/// PCM device numbers that fit Linux's static minors (8 per direction per card)
+const MAX_PCM_DEVICES: u32 = 8;
 
 /// VIRTIO_SND_PCM_FMT_* -> ALSA format
 const V2A_FORMAT: [u32; 25] = [22, 20, 21, 0, 1, 2, 4, 40, 42, 36, 38, 32, 34, 25, 27, 6, 8, 10, 12, 14, 16, 48, 49, 50, 18];
@@ -56,13 +67,32 @@ const PERIODS_MAX: u32 = 16;
 const PERIOD_MS_MIN: u32 = 10;
 const PERIOD_MS_MAX: u32 = 80;
 
-/// One virtqueue and, per descriptor head, which stream and period it carries.
-struct IoQueue { q: Queue, tok: Vec<(u16, u16)> }
+/// What a queued I/O message carries: its stream, its period, and a
+/// reference to the ring its data descriptor points into.
+struct Tok { stream: u16, period: u16, ring: Arc<Ring> }
+
+/// One I/O virtqueue and, per descriptor head, the message it carries.
+struct IoQueue { q: Queue, tok: Vec<Option<Tok>> }
+
+/// The control virtqueue. `sync` is the synchronous request in flight
+/// (its buffers belong to the device until `sync_done`).
+struct Ctrl { q: Queue, sync: Option<u16>, sync_done: bool }
+impl Ctrl {
+    /// Collect answered requests: the synchronous one is marked done,
+    /// asynchronous ones (STOP) need nothing more.
+    fn reap(&mut self) {
+        while let Some((id, _)) = self.q.pop() {
+            if self.sync == Some(id) { self.sync_done = true; }
+        }
+    }
+}
 
 struct Dev {
     _t: Transport,
-    ctrl: SpinLock<Queue>,
-    /// one page: request at 0, response at 2048
+    ctrl: SpinLock<Ctrl>,
+    /// serialises synchronous control requests (process context only)
+    ctl_mutex: Mutex,
+    /// one page: synchronous request at 0, its response at 2048
     ctrl_pa: u64,
     tx: SpinLock<IoQueue>,
     rx: SpinLock<IoQueue>,
@@ -70,24 +100,40 @@ struct Dev {
 }
 
 static DEV: Once<Arc<Dev>> = Once::new();
+static BAD_COMPLETION: AtomicBool = AtomicBool::new(false);
 
 impl Dev {
-    /// Send a control request and wait for the device's answer (polled:
-    /// QEMU answers control requests right away).
+    /// Send a control request and wait for the device's answer. Process
+    /// context only. The answer is polled for (QEMU answers at once) with no
+    /// spinlock held and interrupts enabled.
     fn ctl(&self, req: &[u8], resp_len: usize) -> KResult<Vec<u8>> {
-        let mut q = self.ctrl.lock();
+        let _m = self.ctl_mutex.lock();
         let va = p2v(self.ctrl_pa);
-        unsafe {
-            core::ptr::copy_nonoverlapping(req.as_ptr(), va as *mut u8, req.len());
-            core::ptr::write_bytes((va + 2048) as *mut u8, 0, resp_len);
+        {
+            let mut c = self.ctrl.lock();
+            c.reap();
+            // an earlier request never came back: its buffers are still the device's
+            if c.sync.is_some() && !c.sync_done { return Err(EIO) }
+            unsafe {
+                core::ptr::copy_nonoverlapping(req.as_ptr(), va as *mut u8, req.len());
+                core::ptr::write_bytes((va + 2048) as *mut u8, 0, resp_len);
+            }
+            let id = c.q.push(&[(self.ctrl_pa, req.len() as u32)], &[(self.ctrl_pa + 2048, resp_len as u32)]).ok_or(EBUSY)?;
+            c.sync = Some(id);
+            c.sync_done = false;
+            c.q.kick();
         }
-        let id = q.push(&[(self.ctrl_pa, req.len() as u32)], &[(self.ctrl_pa + 2048, resp_len as u32)]).ok_or(EBUSY)?;
-        q.kick();
         let deadline = crate::time::now() + 1_000_000_000;
         loop {
-            // other completions are asynchronous requests (`ctl_async`): nothing waits for them
-            if q.pop().is_some_and(|(done, _)| done == id) { break }
-            if crate::time::now() > deadline { crate::println!("virtio-snd: control request {:#x} timed out", u32::from_le_bytes(req[0..4].try_into().unwrap())); return Err(EIO) }
+            {
+                let mut c = self.ctrl.lock();
+                c.reap();
+                if c.sync_done { c.sync = None; break }
+            }
+            if crate::time::now() > deadline {
+                crate::println!("virtio-snd: control request {:#x} timed out", u32::from_le_bytes(req[0..4].try_into().unwrap()));
+                return Err(EIO);
+            }
             core::hint::spin_loop();
         }
         let resp = unsafe { core::slice::from_raw_parts((va + 2048) as *const u8, resp_len) }.to_vec();
@@ -101,14 +147,13 @@ impl Dev {
     /// Linux's virtsnd_ctl_msg_send_async). The device works through the
     /// control queue in order, so a later synchronous request is answered
     /// after this one has taken effect. `slot_pa` holds 8 request bytes and
-    /// 4 response bytes that stay untouched until the device answers.
+    /// 4 response bytes that only this stream's STOP uses.
     fn ctl_async(&self, slot_pa: u64, req: [u8; 8]) -> KResult<()> {
-        let mut q = self.ctrl.lock();
-        // whoever holds the lock is the only possible waiter, so everything used now is asynchronous
-        while q.pop().is_some() {}
+        let mut c = self.ctrl.lock();
+        c.reap();
         unsafe { core::ptr::copy_nonoverlapping(req.as_ptr(), p2v(slot_pa) as *mut u8, 8) };
-        q.push(&[(slot_pa, 8)], &[(slot_pa + 8, 4)]).ok_or(EBUSY)?;
-        q.kick();
+        c.q.push(&[(slot_pa, 8)], &[(slot_pa + 8, 4)]).ok_or(EBUSY)?;
+        c.q.kick();
         Ok(())
     }
     fn pcm_cmd(&self, code: u32, sid: u32) -> KResult<()> {
@@ -133,9 +178,11 @@ struct VStream {
     /// next period to queue, and messages the device holds
     tail: AtomicU32,
     inflight: AtomicU32,
-    /// completions feed the PCM core and re-queue periods
+    /// completions feed the PCM core and re-queue periods; changed and
+    /// tested only under this stream's queue lock
     xfer: AtomicBool,
-    /// stopped by a trigger: RELEASE is due before the next prepare/hw_params
+    /// stopped by a trigger: RELEASE is due before the next prepare/hw_params;
+    /// cleared only once the device has handed every message back
     stopped: AtomicBool,
     paused: AtomicBool,
     msg_empty: WaitQueue,
@@ -150,18 +197,20 @@ impl VStream {
     fn queue(&self) -> &SpinLock<IoQueue> { if self.dir == PLAYBACK { &dev().tx } else { &dev().rx } }
 
     /// Queue periods until the device holds all of them, in ring order.
-    fn top_up(&self) {
-        let Some(s) = *self.setup.lock() else { return };
-        let mut q = self.queue().lock();
+    /// Called with the queue lock held, so `xfer` cannot change meanwhile.
+    fn top_up(&self, q: &mut IoQueue) {
+        if !self.xfer.load(Ordering::Acquire) { return }
+        let Some(s) = self.setup.lock().clone() else { return };
         let mut pushed = false;
         while self.inflight.load(Ordering::Acquire) < s.periods && q.q.num_free >= 3 {
             let i = self.tail.load(Ordering::Relaxed);
             let hdr = self.hdr_pa + i as u64 * 16;
             unsafe { core::ptr::write_volatile(p2v(hdr) as *mut u32, self.sid) };
-            let data = (s.buf_pa + i as u64 * s.period_bytes as u64, s.period_bytes as u32);
+            let data = (s.ring.pa() + i as u64 * s.period_bytes as u64, s.period_bytes as u32);
             let id = if self.dir == PLAYBACK { q.q.push(&[(hdr, 4), data], &[(hdr + 8, 8)]) } else { q.q.push(&[(hdr, 4)], &[data, (hdr + 8, 8)]) };
             let Some(id) = id else { break };
-            q.tok[id as usize] = (self.idx as u16, i as u16);
+            let Some(slot) = q.tok.get_mut(id as usize) else { break };
+            *slot = Some(Tok { stream: self.idx as u16, period: i as u16, ring: s.ring.clone() });
             self.inflight.fetch_add(1, Ordering::AcqRel);
             self.tail.store((i + 1) % s.periods, Ordering::Relaxed);
             pushed = true;
@@ -169,17 +218,31 @@ impl VStream {
         if pushed { q.q.kick(); }
     }
 
-    /// A message came back from the device (interrupt context).
-    fn complete(&self) {
-        let Some(s) = *self.setup.lock() else { return };
-        let p = (self.pos.load(Ordering::Relaxed) + s.period_bytes) % s.buffer_bytes.max(1);
-        self.pos.store(p, Ordering::Release);
+    /// A message came back from the device (interrupt context, no locks held).
+    /// `written` is what the device wrote: the status, plus data for capture.
+    fn complete(&self, tok: Tok, written: u32) {
+        let status = unsafe { core::ptr::read_volatile(p2v(self.hdr_pa + tok.period as u64 * 16 + 8) as *const u32) };
+        if status != S_OK && !BAD_COMPLETION.swap(true, Ordering::Relaxed) {
+            crate::println!("virtio-snd: SID {}: I/O message status {:#x}", self.sid, status);
+        }
+        if let Some(s) = self.setup.lock().as_ref().filter(|s| Arc::ptr_eq(&s.ring, &tok.ring)) {
+            // capture: the device says how much it wrote (virtsnd_pcm_msg_complete)
+            let bytes = if self.dir == CAPTURE && written > 8 { (written as usize - 8).min(s.period_bytes) } else { s.period_bytes };
+            let p = (self.pos.load(Ordering::Relaxed) + bytes) % s.buffer_bytes.max(1);
+            self.pos.store(p, Ordering::Release);
+        }
+        drop(tok);
         let left = self.inflight.fetch_sub(1, Ordering::AcqRel) - 1;
         if self.xfer.load(Ordering::Acquire) {
             let running = self.sub.try_get().map(|sub| sub.period_elapsed()).unwrap_or(false);
-            if running && self.xfer.load(Ordering::Acquire) { self.top_up(); }
+            if running { self.top_up(&mut self.queue().lock()); }
         }
         if left == 0 { self.msg_empty.wake_all(); }
+    }
+    fn set_xfer(&self, on: bool) {
+        let mut q = self.queue().lock();
+        self.xfer.store(on, Ordering::Release);
+        if on { self.top_up(&mut q); }
     }
 }
 
@@ -191,9 +254,13 @@ impl Backend for VStream {
     /// the end of a drain (Linux gets the same promptness from a work item).
     fn nonatomic(&self) -> bool { false }
     fn hw_params(&self, s: &Setup) -> KResult<()> {
-        if self.inflight.load(Ordering::Acquire) != 0 { return Err(EBADFD) }
+        if self.inflight.load(Ordering::Acquire) != 0 {
+            crate::println!("virtio-snd: SID {}: invalid I/O queue state", self.sid);
+            return Err(EBADFD);
+        }
         let vfmt = V2A_FORMAT.iter().position(|&f| f == s.format).ok_or(EINVAL)?;
         let vrate = V2A_RATE.iter().position(|&(_, r)| r == s.rate).ok_or(EINVAL)?;
+        if s.frame_bytes == 0 { return Err(EINVAL) }
         let mut r = [0u8; 24];
         r[0..4].copy_from_slice(&R_PCM_SET_PARAMS.to_le_bytes());
         r[4..8].copy_from_slice(&self.sid.to_le_bytes());
@@ -203,16 +270,20 @@ impl Backend for VStream {
         r[21] = vfmt as u8;
         r[22] = vrate as u8;
         dev().ctl(&r, 4)?;
-        *self.setup.lock() = Some(*s);
-        self.frame_bytes.store(s.frame_bytes.max(1), Ordering::Relaxed);
+        self.frame_bytes.store(s.frame_bytes, Ordering::Relaxed);
+        *self.setup.lock() = Some(s.clone());
         Ok(())
     }
+    /// Messages still queued keep their own reference to the ring.
     fn hw_free(&self) -> KResult<()> {
-        if self.inflight.load(Ordering::Acquire) == 0 { *self.setup.lock() = None; }
+        *self.setup.lock() = None;
         Ok(())
     }
     fn prepare(&self) -> KResult<()> {
-        if self.inflight.load(Ordering::Acquire) != 0 { return Err(EBADFD) }
+        if self.inflight.load(Ordering::Acquire) != 0 {
+            crate::println!("virtio-snd: SID {}: invalid I/O queue state", self.sid);
+            return Err(EBADFD);
+        }
         self.pos.store(0, Ordering::Relaxed);
         self.tail.store(0, Ordering::Relaxed);
         self.paused.store(false, Ordering::Relaxed);
@@ -221,17 +292,17 @@ impl Backend for VStream {
     fn trigger(&self, t: Trigger) -> KResult<()> {
         match t {
             Trigger::Start | Trigger::PauseRelease => {
-                self.xfer.store(true, Ordering::Release);
                 self.paused.store(false, Ordering::Relaxed);
-                self.top_up();
+                self.set_xfer(true);
                 let r = dev().pcm_cmd(R_PCM_START, self.sid);
-                if r.is_err() { self.xfer.store(false, Ordering::Release); }
+                if r.is_err() { self.set_xfer(false); }
                 r
             }
             Trigger::Stop | Trigger::PausePush => {
-                self.xfer.store(false, Ordering::Release);
+                // after this no message is queued again until the next start
+                self.set_xfer(false);
                 let was_paused = self.paused.swap(t == Trigger::PausePush, Ordering::Relaxed);
-                if t == Trigger::Stop { self.stopped.store(true, Ordering::Relaxed); }
+                if t == Trigger::Stop { self.stopped.store(true, Ordering::Release); }
                 // a paused stream is already stopped on the device
                 if was_paused { return Ok(()) }
                 let mut r = [0u8; 8];
@@ -241,13 +312,22 @@ impl Backend for VStream {
             }
         }
     }
-    /// virtsnd_pcm_sync_stop: RELEASE makes the device hand back every queued message.
+    /// virtsnd_pcm_sync_stop: RELEASE makes the device hand back every queued
+    /// message. `stopped` stays set until that has happened, so a failed
+    /// flush is retried by the next prepare, hw_params or close.
     fn sync_stop(&self) {
-        if !self.stopped.swap(false, Ordering::AcqRel) { return }
-        if dev().pcm_cmd(R_PCM_RELEASE, self.sid).is_err() { return }
+        if !self.stopped.load(Ordering::Acquire) { return }
+        if let Err(e) = dev().pcm_cmd(R_PCM_RELEASE, self.sid) {
+            crate::println!("virtio-snd: SID {}: RELEASE failed: {:?}", self.sid, e);
+            return;
+        }
         let deadline = crate::time::now() + 1_000_000_000;
         let r = wait_until(&[&self.msg_empty], Some(deadline), || if self.inflight.load(Ordering::Acquire) == 0 { Some(()) } else { None });
-        if r.is_err() { crate::println!("virtio-snd: SID {}: failed to flush I/O queue", self.sid); }
+        if r.is_err() {
+            crate::println!("virtio-snd: SID {}: failed to flush I/O queue", self.sid);
+            return;
+        }
+        self.stopped.store(false, Ordering::Release);
     }
     fn pointer(&self) -> usize { self.pos.load(Ordering::Acquire) / self.frame_bytes.load(Ordering::Relaxed).max(1) }
 }
@@ -257,14 +337,26 @@ fn irq() {
     let Some(streams) = d.streams.try_get() else { return };
     for q in [&d.tx, &d.rx] {
         loop {
-            let item = { let mut g = q.lock(); g.q.pop().map(|(id, _)| g.tok[id as usize]) };
-            let Some((si, _period)) = item else { break };
-            if let Some(s) = streams.get(si as usize) { s.complete(); }
+            let (id, written, tok) = {
+                let mut g = q.lock();
+                let Some((id, written)) = g.q.pop() else { break };
+                // the device names the descriptor: never trust it as an index
+                (id, written, g.tok.get_mut(id as usize).and_then(Option::take))
+            };
+            let Some(tok) = tok else {
+                if !BAD_COMPLETION.swap(true, Ordering::Relaxed) { crate::println!("virtio-snd: completion for unknown descriptor {}", id); }
+                continue;
+            };
+            match streams.get(tok.stream as usize) {
+                Some(s) => s.complete(tok, written),
+                None => drop(tok),
+            }
         }
     }
 }
 
-/// virtsnd_pcm_build_hw
+/// virtsnd_pcm_build_hw. Formats with frames smaller than a byte (IMA ADPCM)
+/// are left out: the byte-addressed ring cannot hold them.
 fn build_hw(info: &[u8]) -> Option<Hw> {
     let formats = u64::from_le_bytes(info[8..16].try_into().unwrap());
     let rates = u64::from_le_bytes(info[16..24].try_into().unwrap());
@@ -278,7 +370,9 @@ fn build_hw(info: &[u8]) -> Option<Hw> {
     let (mut smin, mut smax) = (0u32, 0u32);
     for (i, &f) in V2A_FORMAT.iter().enumerate() {
         if formats & (1 << i) == 0 { continue }
-        let bytes = params::phys_width(f).unwrap_or(0) / 8;
+        let bits = params::phys_width(f).unwrap_or(0);
+        if bits == 0 || bits % 8 != 0 { continue }
+        let bytes = bits / 8;
         if smin == 0 || smin > bytes { smin = bytes; }
         if smax < bytes { smax = bytes; }
         hw.formats |= 1 << f;
@@ -313,8 +407,10 @@ pub fn probe() {
     let Some(cpfn) = frame::alloc_zeroed() else { return };
     let (txn, rxn) = (tx.size() as usize, rx.size() as usize);
     t.ready();
-    let d = Arc::new(Dev { _t: t, ctrl: SpinLock::new(ctrl), ctrl_pa: (cpfn as u64) << 12,
-        tx: SpinLock::new(IoQueue { q: tx, tok: vec![(0, 0); txn] }), rx: SpinLock::new(IoQueue { q: rx, tok: vec![(0, 0); rxn] }), streams: Once::new() });
+    let none = |n: usize| (0..n).map(|_| None).collect::<Vec<Option<Tok>>>();
+    let d = Arc::new(Dev { _t: t, ctrl: SpinLock::new(Ctrl { q: ctrl, sync: None, sync_done: false }), ctl_mutex: Mutex::new(),
+        ctrl_pa: (cpfn as u64) << 12, tx: SpinLock::new(IoQueue { q: tx, tok: none(txn) }), rx: SpinLock::new(IoQueue { q: rx, tok: none(rxn) }),
+        streams: Once::new() });
     DEV.set(d.clone());
 
     // R_PCM_INFO for all streams (32 bytes each; the response page holds 63)
@@ -331,6 +427,7 @@ pub fn probe() {
         let inf = &info[4 + 32 * i..4 + 32 * (i + 1)];
         let Some(hw) = build_hw(inf) else { crate::println!("virtio-snd: SID {}: unusable stream", i); continue };
         let nid = u32::from_le_bytes(inf[0..4].try_into().unwrap());
+        if nid >= MAX_PCM_DEVICES { crate::println!("virtio-snd: SID {}: PCM device {} has no minor number", i, nid); continue }
         let dir = if inf[24] == 0 { PLAYBACK } else { CAPTURE };
         let Some(hpfn) = frame::alloc_zeroed() else { return };
         let vs = Arc::new(VStream { idx: streams.len(), sid: i as u32, dir, hw, sub: Once::new(), setup: SpinLock::new(None),

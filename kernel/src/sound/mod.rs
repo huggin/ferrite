@@ -112,6 +112,8 @@ pub fn register_card(card: Card) {
     let mk = |name: String, minor: u64| { let _ = crate::fs::dev::mknod(name.as_bytes(), S_IFCHR | 0o600, crate::fs::dev::mkdev(MAJOR, minor)); };
     mk(format!("snd/controlC{}", n), n * 32 + MINOR_CONTROL);
     for p in &card.pcms {
+        // static minors give each direction 8 devices; more would collide
+        if p.device >= 8 { crate::println!("snd: card {} PCM device {} has no minor number", n, p.device); continue }
         if p.streams[PLAYBACK].is_some() { mk(format!("snd/pcmC{}D{}p", n, p.device), n * 32 + MINOR_PCM_PLAYBACK + p.device as u64); }
         if p.streams[CAPTURE].is_some() { mk(format!("snd/pcmC{}D{}c", n, p.device), n * 32 + MINOR_PCM_CAPTURE + p.device as u64); }
     }

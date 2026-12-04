@@ -14,17 +14,26 @@
 //! position may have moved by a period. That fits both devices that report
 //! position by completing period-sized transfers (virtio-sound) and devices
 //! that expose a DMA position register (Intel HDA's LPIB).
+//!
+//! Locking: `st` (a spinlock, taken in interrupt context too) guards the
+//! runtime; `op` (a sleeping mutex) serialises process-context operations
+//! that call the driver. Waiters are woken only after `st` is released
+//! (`RtGuard`). Blocking waits (transfers, drain) release `op`, as Linux
+//! releases its stream lock, so DROP, STATUS or PAUSE from another thread
+//! are never held up by them.
 use alloc::string::String;
 use alloc::sync::Arc;
 use core::any::Any;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::mem::ManuallyDrop;
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use crate::errno::*;
 use crate::fs::{alloc_ino, File, Inode, Stat, S_IFCHR, POLLERR, POLLIN, POLLOUT, POLLRDNORM, POLLWRNORM};
 use crate::mm::{frame, p2v, uaccess};
-use crate::sync::SpinLock;
+use crate::sync::{SpinGuard, SpinLock};
 use crate::task::wait::{wait_until, WaitQueue};
 use super::params::{self, Constraints, Hw, HwParams, HW_PARAMS_SIZE};
-use super::{Mutex, PLAYBACK, CAPTURE};
+use super::{Mutex, PLAYBACK};
 
 pub const PCM_VERSION: u32 = 0x00020012;
 
@@ -78,16 +87,24 @@ const SYNC_PTR_APPL: u32 = 2;
 const SYNC_PTR_AVAIL_MIN: u32 = 4;
 const TSTAMP_ENABLE: i32 = 1;
 const TSTAMP_TYPE_GETTIMEOFDAY: u32 = 0;
+const ESTRPIPE: Errno = Errno(86);
+const O_NONBLOCK: u32 = 0o4000;
+const PROT_READ: u32 = 1;
+const PROT_WRITE: u32 = 2;
 /// mmap offsets of the status and control records: refused (ENXIO), so
 /// alsa-lib falls back to SYNC_PTR for every pointer update.
 pub const MMAP_OFFSET_STATUS: u64 = 0x8000_0000;
+pub const MMAP_OFFSET_CONTROL: u64 = 0x8100_0000;
+
+/// User address `arg + off`, or EFAULT when it would wrap.
+fn uaddr(arg: u64, off: u64) -> KResult<u64> { arg.checked_add(off).ok_or(EFAULT) }
 
 /// A driver's trigger commands.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Trigger { Start, Stop, PausePush, PauseRelease }
 
 /// What hw_params settled on, plus the ring buffer the device works on.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone)]
 pub struct Setup {
     pub format: u32,
     pub channels: u32,
@@ -96,8 +113,10 @@ pub struct Setup {
     pub period_bytes: usize,
     pub buffer_bytes: usize,
     pub frame_bytes: usize,
-    /// physical address of the (physically contiguous) ring buffer
-    pub buf_pa: u64,
+    /// The ring buffer (physically contiguous). A driver keeps a reference
+    /// for every transfer the device may still be working on, so the memory
+    /// outlives anything the device holds, whatever user space does.
+    pub ring: Arc<Ring>,
 }
 
 /// The interface between the PCM core and a sound driver, one per stream
@@ -148,8 +167,10 @@ pub struct Meta {
 }
 
 /// The ring buffer: physically contiguous pages, each with its own
-/// reference so user mappings keep pages alive after hw_free.
-struct Ring { pfn: usize, npages: usize, bytes: usize }
+/// reference. The runtime, every in-flight device transfer and every user
+/// mapping hold an `Arc` to the ring they use, so a ring is freed only when
+/// none of them can reach it, and a mapping only ever sees its own ring.
+pub struct Ring { pfn: usize, npages: usize, bytes: usize }
 impl Ring {
     fn alloc(bytes: usize) -> Option<Ring> {
         let npages = bytes.div_ceil(4096).max(1);
@@ -161,10 +182,19 @@ impl Ring {
         Some(Ring { pfn, npages, bytes })
     }
     fn va(&self) -> u64 { p2v((self.pfn as u64) << 12) }
-    fn pa(&self) -> u64 { (self.pfn as u64) << 12 }
-    fn bytes_mut(&self, off: usize, len: usize) -> &mut [u8] {
-        debug_assert!(off + len <= self.npages * 4096);
-        unsafe { core::slice::from_raw_parts_mut((self.va() + off as u64) as *mut u8, len) }
+    pub fn pa(&self) -> u64 { (self.pfn as u64) << 12 }
+    pub fn bytes(&self) -> usize { self.bytes }
+    /// `len` bytes at `off`, or None if that is not inside the ring.
+    fn slice(&self, off: usize, len: usize) -> Option<&mut [u8]> {
+        if off.checked_add(len)? > self.bytes { return None }
+        Some(unsafe { core::slice::from_raw_parts_mut((self.va() + off as u64) as *mut u8, len) })
+    }
+    /// Page `idx` with a reference taken, for a user mapping.
+    fn page(&self, idx: u64) -> KResult<usize> {
+        if idx >= self.npages as u64 { return Err(EFAULT) }
+        let pfn = self.pfn + idx as usize;
+        frame::get(pfn);
+        Ok(pfn)
     }
 }
 impl Drop for Ring {
@@ -190,7 +220,9 @@ struct Rt {
     trigger_ns: u64, tstamp_ns: u64, audio_tstamp_ns: u64,
     /// a stop was decided (xrun, drain end, drop) that the driver has not been told about yet
     stop_pending: bool,
-    ring: Option<Ring>,
+    /// waiters to wake once the lock is released (see `RtGuard`)
+    wake: bool,
+    ring: Option<Arc<Ring>>,
     user_pversion: u32,
     owner_pid: i32,
 }
@@ -201,9 +233,30 @@ impl Rt {
             tstamp_mode: 0, tstamp_type: 0, period_step: 1, avail_min: 1, start_threshold: 1, stop_threshold: 0, silence_threshold: 0,
             silence_size: 0, boundary: 0, hw_ptr: 0, appl_ptr: 0, hw_ptr_base: 0, hw_ptr_interrupt: 0, hw_ptr_wrap: 0, hw_ptr_ns: 0,
             hw_ptr_buffer_ns: 0, silence_start: 0, silence_filled: 0, avail_max: 0, overrange: 0, twake: 0, delay: 0, trigger_ns: 0,
-            tstamp_ns: 0, audio_tstamp_ns: 0, stop_pending: false, ring: None, user_pversion: 0, owner_pid: 0 }
+            tstamp_ns: 0, audio_tstamp_ns: 0, stop_pending: false, wake: false, ring: None, user_pversion: 0, owner_pid: 0 }
     }
     fn frame_bytes(&self) -> usize { (self.frame_bits / 8) as usize }
+    /// How long one wait for the device may take before it counts as
+    /// stuck (Linux: max(100 ms, 1.1 buffers)); None without period wakeups.
+    fn wait_ns(&self) -> Option<u64> {
+        if self.no_period_wakeup { return None }
+        Some((self.buffer_size * 1100 / self.rate.max(1) as u64).max(100) * 1_000_000)
+    }
+}
+
+/// The runtime lock. Wakeups requested while it is held (`rt.wake`) happen
+/// after it is released: waking may take other locks (an epoll instance's,
+/// whose readiness scan calls `poll` and so takes this one), so waking with
+/// it held could deadlock.
+struct RtGuard<'a> { g: ManuallyDrop<SpinGuard<'a, Rt>>, wq: &'a WaitQueue }
+impl Deref for RtGuard<'_> { type Target = Rt; fn deref(&self) -> &Rt { &self.g } }
+impl DerefMut for RtGuard<'_> { fn deref_mut(&mut self) -> &mut Rt { &mut self.g } }
+impl Drop for RtGuard<'_> {
+    fn drop(&mut self) {
+        let wake = core::mem::replace(&mut self.g.wake, false);
+        unsafe { ManuallyDrop::drop(&mut self.g) };
+        if wake { self.wq.wake_all(); }
+    }
 }
 
 pub struct Substream {
@@ -215,10 +268,19 @@ pub struct Substream {
     op: Mutex,
     /// woken on every pointer update and state change (Linux's sleep and tsleep)
     wq: WaitQueue,
-    opened: AtomicBool,
+    /// The open file plus live data mappings. As on Linux, where a mapping
+    /// holds the file open, the substream stays busy until both are gone.
+    users: AtomicUsize,
+    /// live data mappings (Linux's mmap_count): HW_PARAMS and HW_FREE refuse while any exist
+    maps: AtomicUsize,
+    /// blocking opens wait here for the substream to become free
+    open_wq: WaitQueue,
 }
 
 fn playback(s: usize) -> bool { s == PLAYBACK }
+
+/// What ended a wait for the device.
+enum Woke { Ready, Again, State(u32) }
 
 impl Substream {
     pub fn new(meta: Meta, backend: Arc<dyn Backend>) -> Arc<Substream> {
@@ -226,9 +288,16 @@ impl Substream {
         let mut constrs = Constraints::init();
         backend.constrain(&mut constrs);
         constrs.complete(&hw, backend.buffer_bytes_max());
-        Arc::new(Substream { meta, backend, hw, constrs, st: SpinLock::new(Rt::new()), op: Mutex::new(), wq: WaitQueue::new(), opened: AtomicBool::new(false) })
+        Arc::new(Substream { meta, backend, hw, constrs, st: SpinLock::new(Rt::new()), op: Mutex::new(), wq: WaitQueue::new(),
+            users: AtomicUsize::new(0), maps: AtomicUsize::new(0), open_wq: WaitQueue::new() })
     }
     fn is_playback(&self) -> bool { playback(self.meta.stream) }
+    fn lock(&self) -> RtGuard<'_> { RtGuard { g: ManuallyDrop::new(self.st.lock()), wq: &self.wq } }
+    fn opened(&self) -> bool { self.users.load(Ordering::Acquire) > 0 }
+    /// Drop one user (the file or a mapping); the last one frees the substream.
+    fn put_user(&self) {
+        if self.users.fetch_sub(1, Ordering::AcqRel) == 1 { self.open_wq.wake_all(); }
+    }
 
     // ---------------- pointer arithmetic (pcm_local.h) ----------------
 
@@ -284,7 +353,7 @@ impl Substream {
             self.xrun(rt);
             return Err(EPIPE);
         }
-        if (rt.twake != 0 && avail >= rt.twake) || (rt.twake == 0 && avail >= rt.avail_min) { self.wq.wake_all(); }
+        if (rt.twake != 0 && avail >= rt.twake) || (rt.twake == 0 && avail >= rt.avail_min) { rt.wake = true; }
         Ok(())
     }
 
@@ -354,7 +423,7 @@ impl Substream {
             rt.trigger_ns = self.now_ts(rt);
             rt.state = state;
         }
-        self.wq.wake_all();
+        rt.wake = true;
     }
     /// __snd_pcm_xrun
     fn xrun(&self, rt: &mut Rt) {
@@ -363,7 +432,7 @@ impl Substream {
     }
     /// Tell the driver about a stop decided earlier.
     fn flush_stop(&self) {
-        let pending = core::mem::replace(&mut self.st.lock().stop_pending, false);
+        let pending = core::mem::replace(&mut self.lock().stop_pending, false);
         if pending { let _ = self.backend.trigger(Trigger::Stop); }
     }
 
@@ -371,24 +440,22 @@ impl Substream {
     /// whether the stream is still running afterwards.
     pub fn period_elapsed(&self) -> bool {
         let (running, flush) = {
-            let mut rt = self.st.lock();
+            let mut rt = self.lock();
             if self.running(&rt) { let _ = self.update_hw_ptr0(&mut rt, true); }
             (self.running(&rt), rt.stop_pending && !self.backend.nonatomic())
         };
         if flush { self.flush_stop(); }
-        self.wq.wake_all();
         running
     }
-    /// Is the stream running (for drivers deciding whether to keep feeding the device)?
-    pub fn is_running(&self) -> bool { self.running(&self.st.lock()) }
 
     // ---------------- actions ----------------
 
     /// snd_pcm_start (pre/do/post): `rt` is consumed because the driver is
     /// called without the spinlock.
-    fn start(&self, mut rt: crate::sync::SpinGuard<'_, Rt>, state: u32) -> KResult<()> {
+    fn start(&self, mut rt: RtGuard<'_>, state: u32) -> KResult<()> {
         if rt.state != PREPARED { return Err(EBADFD) }
-        if self.is_playback() && self.hw_avail(&rt) == 0 { return Err(EPIPE) }
+        // snd_pcm_playback_data: an empty ring may start only when it can never xrun
+        if self.is_playback() && rt.stop_threshold < rt.boundary && self.hw_avail(&rt) == 0 { return Err(EPIPE) }
         rt.state = state;
         rt.trigger_ns = self.now_ts(&rt);
         rt.hw_ptr_ns = crate::time::now();
@@ -396,17 +463,16 @@ impl Substream {
         if self.is_playback() && rt.silence_size > 0 { self.playback_silence(&mut rt, None); }
         drop(rt);
         if let Err(e) = self.backend.trigger(Trigger::Start) {
-            self.st.lock().state = if e == EPIPE { XRUN } else { PREPARED };
+            self.lock().state = if e == EPIPE { XRUN } else { PREPARED };
             let _ = self.backend.trigger(Trigger::Stop);
             return Err(e);
         }
         Ok(())
     }
 
-    fn prepare(&self, f: &File) -> KResult<i64> {
-        let _ = f;
+    fn prepare(&self) -> KResult<i64> {
         {
-            let mut rt = self.st.lock();
+            let mut rt = self.lock();
             if rt.state == PAUSED || rt.state == SUSPENDED { self.stop(&mut rt, SETUP); }
             if rt.state == OPEN || rt.state == DISCONNECTED { return Err(EBADFD) }
             if self.running(&rt) { return Err(EBUSY) }
@@ -414,11 +480,10 @@ impl Substream {
         self.flush_stop();
         self.backend.sync_stop();
         self.backend.prepare()?;
-        let mut rt = self.st.lock();
+        let mut rt = self.lock();
         self.do_reset(&mut rt);
         rt.appl_ptr = rt.hw_ptr;
-        rt.state = PREPARED;
-        self.wq.wake_all();
+        rt.state = PREPARED; // like Linux's post_prepare: no wakeup
         Ok(0)
     }
     /// snd_pcm_do_reset (+ snd_pcm_lib_ioctl_reset)
@@ -433,7 +498,7 @@ impl Substream {
 
     fn drop_(&self) -> KResult<i64> {
         {
-            let mut rt = self.st.lock();
+            let mut rt = self.lock();
             if rt.state == OPEN || rt.state == DISCONNECTED { return Err(EBADFD) }
             self.stop(&mut rt, SETUP);
         }
@@ -441,10 +506,13 @@ impl Substream {
         Ok(0)
     }
 
-    /// snd_pcm_drain
+    /// snd_pcm_drain. The state change happens under the op mutex; the wait
+    /// does not hold it, so DROP from another thread ends the drain at once.
     fn drain(&self, f: &File) -> KResult<i64> {
         {
-            let mut rt = self.st.lock();
+            let _op = self.op.lock();
+            self.flush_stop();
+            let mut rt = self.lock();
             match rt.state {
                 OPEN | DISCONNECTED | SUSPENDED => return Err(EBADFD),
                 _ => {}
@@ -454,7 +522,7 @@ impl Substream {
                 rt.state = RUNNING;
                 drop(rt);
                 self.backend.trigger(Trigger::PauseRelease)?;
-                rt = self.st.lock();
+                rt = self.lock();
             }
             if self.is_playback() {
                 match rt.state {
@@ -462,22 +530,28 @@ impl Substream {
                         if self.hw_avail(&rt) > 0 {
                             self.silence_after_appl(&mut rt);
                             self.start(rt, DRAINING)?;
-                            return self.drain_wait(f);
+                            rt = self.lock();
+                        } else {
+                            rt.state = SETUP;
                         }
-                        rt.state = SETUP;
                     }
-                    RUNNING => rt.state = DRAINING,
+                    RUNNING => { rt.state = DRAINING; self.silence_after_appl(&mut rt); }
                     XRUN => rt.state = SETUP,
                     _ => {}
                 }
-                if rt.state == DRAINING { self.silence_after_appl(&mut rt); }
             } else if rt.state == RUNNING {
                 let ns = if capture_avail(&rt) > 0 { DRAINING } else { SETUP };
                 self.stop(&mut rt, ns);
             }
+            drop(rt);
+            self.flush_stop();
         }
+        // non-blocking: the caller polls for the end of the drain
+        if f.nonblock() { return Err(EAGAIN) }
+        let result = self.drain_wait();
+        let _op = self.op.lock();
         self.flush_stop();
-        self.drain_wait(f)
+        result
     }
     /// Silence everything after the application pointer so the periods the
     /// device still has queued play silence, not what was in the ring before.
@@ -492,54 +566,52 @@ impl Substream {
             ofs = 0;
         }
     }
-    fn drain_wait(&self, f: &File) -> KResult<i64> {
-        if f.nonblock() {
-            let rt = self.st.lock();
-            return if self.is_playback() && rt.state == DRAINING { Err(EAGAIN) } else { Ok(0) };
-        }
-        let mut result = Ok(0);
+    /// Wait until a playback drain ends. As on Linux, each wakeup starts a
+    /// new timeout; only a full timeout without one stops the stream (EIO).
+    fn drain_wait(&self) -> KResult<i64> {
+        if !self.is_playback() { return Ok(0) }
         loop {
-            let (state, tout) = {
-                let rt = self.st.lock();
-                (rt.state, (rt.buffer_size * 1100 / rt.rate.max(1) as u64).max(100) * 1_000_000)
+            let (tout, g) = {
+                let rt = self.lock();
+                if rt.state != DRAINING { return Ok(0) }
+                (rt.wait_ns(), self.wq.generation())
             };
-            if !(self.is_playback() && state == DRAINING) { break }
-            let start = crate::time::now();
-            let r = wait_until(&[&self.wq], Some(start + tout), || {
-                let rt = self.st.lock();
-                if rt.state != DRAINING { Some(()) } else { None }
+            let r = wait_until(&[&self.wq], tout.map(|t| crate::time::now() + t), || {
+                if self.st.lock().state != DRAINING { Some(()) } else if self.wq.generation() != g { Some(()) } else { None }
             });
             match r {
                 Ok(()) => {}
                 Err(ETIMEDOUT) => {
-                    let still = { let mut rt = self.st.lock(); let d = rt.state == DRAINING; if d { self.stop(&mut rt, SETUP); } d };
-                    if still { crate::println!("snd: playback drain timeout (DMA or IRQ trouble?)"); result = Err(EIO); }
-                    break;
+                    let mut rt = self.lock();
+                    if rt.state == SUSPENDED { return Err(ESTRPIPE) }
+                    if rt.state != DRAINING { return Ok(0) }
+                    self.stop(&mut rt, SETUP);
+                    drop(rt);
+                    crate::println!("snd: playback drain timeout (DMA or IRQ trouble?)");
+                    return Err(EIO);
                 }
-                Err(e) => { result = Err(e); break }
+                Err(e) => return Err(e),
             }
         }
-        self.flush_stop();
-        result
     }
 
     fn pause(&self, push: bool) -> KResult<i64> {
-        let mut rt = self.st.lock();
+        let mut rt = self.lock();
         if rt.info & params::INFO_PAUSE == 0 { return Err(ENOSYS) }
         if push {
             if rt.state != RUNNING { return Err(EBADFD) }
             rt.state = PAUSED;
             rt.trigger_ns = self.now_ts(&rt);
+            rt.wake = true;
             drop(rt);
-            if let Err(e) = self.backend.trigger(Trigger::PausePush) { self.st.lock().state = RUNNING; return Err(e) }
-            self.wq.wake_all();
+            if let Err(e) = self.backend.trigger(Trigger::PausePush) { self.lock().state = RUNNING; return Err(e) }
         } else {
             if rt.state != PAUSED { return Err(EBADFD) }
             rt.state = RUNNING;
             rt.trigger_ns = self.now_ts(&rt);
             rt.hw_ptr_ns = crate::time::now();
             drop(rt);
-            if let Err(e) = self.backend.trigger(Trigger::PauseRelease) { self.st.lock().state = PAUSED; return Err(e) }
+            if let Err(e) = self.backend.trigger(Trigger::PauseRelease) { self.lock().state = PAUSED; return Err(e) }
         }
         Ok(0)
     }
@@ -550,7 +622,7 @@ impl Substream {
             DRAINING if !self.is_playback() => Err(EBADFD),
             DRAINING | RUNNING => self.update_hw_ptr(rt),
             PREPARED | PAUSED => Ok(()),
-            SUSPENDED => Err(Errno(86)), // ESTRPIPE
+            SUSPENDED => Err(ESTRPIPE),
             XRUN => Err(EPIPE),
             _ => Err(EBADFD),
         }
@@ -587,8 +659,9 @@ impl Substream {
         uaccess::copy_from_user(&mut b, arg)?;
         let mut p = HwParams::from_bytes(&b);
         {
-            let rt = self.st.lock();
+            let rt = self.lock();
             if !matches!(rt.state, OPEN | SETUP | PREPARED) { return Err(EBADFD) }
+            if self.maps.load(Ordering::Acquire) != 0 { return Err(EBADFD) }
         }
         self.backend.sync_stop();
         p.rmask = !0;
@@ -599,19 +672,21 @@ impl Substream {
             let format = p.value(params::FORMAT);
             let channels = p.value(params::CHANNELS);
             let buffer_bytes = p.value(params::BUFFER_BYTES) as usize;
-            // drop the old ring before taking a new one
-            self.st.lock().ring = None;
-            let ring = Ring::alloc(buffer_bytes).ok_or(ENOMEM)?;
-            let frame_bytes = (params::phys_width(format).unwrap_or(8) * channels / 8) as usize;
+            let frame_bytes = (params::phys_width(format).unwrap_or(0) * channels / 8) as usize;
+            if frame_bytes == 0 || params::phys_width(format).unwrap_or(0) % 8 != 0 { return Err(EINVAL) }
+            // The runtime lets go of the old ring; a device transfer or a
+            // mapping still using it keeps it alive on its own reference.
+            self.lock().ring = None;
+            let ring = Arc::new(Ring::alloc(buffer_bytes).ok_or(ENOMEM)?);
             let setup = Setup { format, channels, rate: p.value(params::RATE), periods: p.value(params::PERIODS),
-                period_bytes: p.value(params::PERIOD_BYTES) as usize, buffer_bytes, frame_bytes, buf_pa: ring.pa() };
+                period_bytes: p.value(params::PERIOD_BYTES) as usize, buffer_bytes, frame_bytes, ring: ring.clone() };
             self.backend.hw_params(&setup)?;
             Ok(ring)
         })();
         let ring = match r {
             Ok(r) => r,
             Err(e) => {
-                let mut rt = self.st.lock();
+                let mut rt = self.lock();
                 rt.state = OPEN;
                 rt.ring = None;
                 drop(rt);
@@ -620,7 +695,7 @@ impl Substream {
             }
         };
         {
-            let mut rt = self.st.lock();
+            let mut rt = self.lock();
             rt.access = p.value(params::ACCESS);
             rt.format = p.value(params::FORMAT);
             rt.subformat = p.value(params::SUBFORMAT);
@@ -657,12 +732,13 @@ impl Substream {
 
     fn hw_free(&self) -> KResult<i64> {
         {
-            let rt = self.st.lock();
+            let rt = self.lock();
             if !matches!(rt.state, SETUP | PREPARED) { return Err(EBADFD) }
+            if self.maps.load(Ordering::Acquire) != 0 { return Err(EBADFD) }
         }
         self.backend.sync_stop();
         let r = self.backend.hw_free();
-        let mut rt = self.st.lock();
+        let mut rt = self.lock();
         rt.ring = None;
         rt.state = OPEN;
         r.map(|_| 0)
@@ -675,7 +751,7 @@ impl Substream {
         let r64 = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
         let (tstamp_mode, period_step, avail_min, start_threshold, stop_threshold, silence_threshold, silence_size, proto, tstamp_type) =
             (r32(0) as i32, r32(4), r64(16), r64(32), r64(40), r64(48), r64(56), r32(72), r32(76));
-        let mut rt = self.st.lock();
+        let mut rt = self.lock();
         if rt.state == OPEN { return Err(EBADFD) }
         let res = (|| {
             if !(0..=1).contains(&tstamp_mode) { return Err(EINVAL) }
@@ -714,11 +790,17 @@ impl Substream {
 
     // ---------------- status ----------------
 
+    /// snd_pcm_status64. As on Linux, the delay is non-zero only while the
+    /// stream runs (RUNNING, or DRAINING for playback); a draining capture
+    /// stream reports 0.
     fn status(&self, arg: u64, ext: bool) -> KResult<i64> {
         let mut b = [0u8; 152];
-        if ext { b[92..96].copy_from_slice(&uaccess::read::<u32>(arg + 92)?.to_le_bytes()); }
+        if ext {
+            let tsd: u32 = uaccess::read(uaddr(arg, 92)?)?;
+            b[92..96].copy_from_slice(&tsd.to_le_bytes());
+        }
         {
-            let mut rt = self.st.lock();
+            let mut rt = self.lock();
             b[0..4].copy_from_slice(&rt.state.to_le_bytes());
             b[88..92].copy_from_slice(&rt.suspended_state.to_le_bytes());
             if rt.state != OPEN {
@@ -747,6 +829,7 @@ impl Substream {
         uaccess::copy_to_user(arg, &b)?;
         Ok(0)
     }
+    /// snd_pcm_calc_delay
     fn calc_delay(&self, rt: &Rt) -> i64 {
         let d = if self.is_playback() { self.hw_avail(rt) } else { capture_avail(rt) };
         (d + rt.delay) as i64
@@ -754,10 +837,11 @@ impl Substream {
 
     /// snd_pcm_sync_ptr
     fn sync_ptr(&self, arg: u64) -> KResult<i64> {
+        let (a_status, a_appl, a_avail_min) = (uaddr(arg, 8)?, uaddr(arg, 72)?, uaddr(arg, 80)?);
         let flags: u32 = uaccess::read(arg)?;
-        let mut appl: u64 = uaccess::read(arg + 72)?;
-        let mut avail_min: u64 = uaccess::read(arg + 80)?;
-        let mut rt = self.st.lock();
+        let mut appl: u64 = uaccess::read(a_appl)?;
+        let mut avail_min: u64 = uaccess::read(a_avail_min)?;
+        let mut rt = self.lock();
         if flags & SYNC_PTR_HWSYNC != 0 {
             let r = self.hwsync(&mut rt);
             if let Err(e) = r { drop(rt); self.flush_stop(); return Err(e) }
@@ -772,15 +856,56 @@ impl Substream {
         put_ts(&mut s[40..56], rt.audio_tstamp_ns);
         drop(rt);
         self.flush_stop();
-        uaccess::copy_to_user(arg + 8, &s)?;
-        uaccess::write(arg + 72, &appl)?;
-        uaccess::write(arg + 80, &avail_min)?;
+        uaccess::copy_to_user(a_status, &s)?;
+        uaccess::write(a_appl, &appl)?;
+        uaccess::write(a_avail_min, &avail_min)?;
         Ok(0)
     }
 
     // ---------------- read / write ----------------
 
-    /// __snd_pcm_lib_xfer for interleaved transfers.
+    /// wait_for_avail: sleep until `twake` frames are available. The op
+    /// mutex is not held. Each wakeup starts a new timeout; a PAUSED stream
+    /// waits without one, as on Linux.
+    fn wait_for_avail(&self, twake: u64) -> KResult<Option<u32>> {
+        let is_pb = self.is_playback();
+        loop {
+            let (tout, g) = {
+                let rt = self.lock();
+                if self.avail(&rt) >= twake { return Ok(None) }
+                (rt.wait_ns(), self.wq.generation())
+            };
+            let r = wait_until(&[&self.wq], tout.map(|t| crate::time::now() + t), || {
+                let rt = self.st.lock();
+                if self.avail(&rt) >= twake { return Some(Woke::Ready) }
+                if matches!(rt.state, XRUN | SUSPENDED | DRAINING | OPEN | SETUP | DISCONNECTED) { return Some(Woke::State(rt.state)) }
+                if self.wq.generation() != g { Some(Woke::Again) } else { None }
+            });
+            let state = self.lock().state;
+            let timed_out = match r {
+                Ok(Woke::Ready) => return Ok(None),
+                Ok(Woke::Again) | Ok(Woke::State(_)) => false,
+                Err(ETIMEDOUT) => true,
+                Err(e) => return Err(e),
+            };
+            match state {
+                SUSPENDED => return Err(ESTRPIPE),
+                XRUN => return Err(EPIPE),
+                DRAINING => return if is_pb { Err(EPIPE) } else { Ok(Some(DRAINING)) },
+                OPEN | SETUP | DISCONNECTED => return Err(EBADFD),
+                PAUSED => continue,
+                _ => {}
+            }
+            if timed_out {
+                crate::println!("snd: {} timeout (DMA or IRQ trouble?)", if is_pb { "playback write" } else { "capture read" });
+                return Err(EIO);
+            }
+        }
+    }
+
+    /// __snd_pcm_lib_xfer for interleaved transfers. Everything that depends
+    /// on hw_params (frame size, ring, buffer size) is read again after every
+    /// wait, because another thread may change the setup meanwhile.
     fn xfer(&self, f: &File, ubuf: u64, mut size: u64) -> KResult<u64> {
         let is_pb = self.is_playback();
         let nonblock = f.nonblock();
@@ -788,7 +913,7 @@ impl Substream {
         self.flush_stop();
         let mut xfer = 0u64;
         let mut err: KResult<()> = Ok(());
-        let mut rt = self.st.lock();
+        let mut rt = self.lock();
         if rt.state == OPEN { return Err(EBADFD) }
         if rt.access != params::ACCESS_RW_INTERLEAVED && rt.channels > 1 { return Err(EINVAL) }
         if size == 0 { return Ok(0) }
@@ -797,58 +922,42 @@ impl Substream {
         if rt.state == RUNNING { let _ = self.update_hw_ptr(&mut rt); }
         if !is_pb && rt.state == PREPARED && size >= rt.start_threshold {
             if let Err(e) = self.start(rt, RUNNING) { return Err(e) }
-            rt = self.st.lock();
+            rt = self.lock();
         }
-        let mut avail = self.avail(&rt);
-        let fb = rt.frame_bytes() as u64;
         while size > 0 {
+            let mut avail = self.avail(&rt);
             if avail == 0 {
                 if !is_pb && rt.state == DRAINING { self.stop(&mut rt, SETUP); break }
                 if nonblock { err = Err(EAGAIN); break }
                 rt.twake = size.min(rt.avail_min.max(1));
                 let twake = rt.twake;
-                let tout = if rt.no_period_wakeup { None } else {
-                    Some(crate::time::now() + (rt.buffer_size * 1100 / rt.rate.max(1) as u64).max(100) * 1_000_000)
-                };
                 drop(rt);
                 drop(op.take());
-                let r = wait_until(&[&self.wq], tout, || {
-                    let rt = self.st.lock();
-                    let a = self.avail(&rt);
-                    if a >= twake && matches!(rt.state, RUNNING | PREPARED) { return Some(Ok(a)) }
-                    match rt.state {
-                        XRUN => Some(Err(EPIPE)),
-                        SUSPENDED => Some(Err(Errno(86))),
-                        DRAINING => if is_pb { Some(Err(EPIPE)) } else { Some(Ok(0)) },
-                        OPEN | SETUP | DISCONNECTED => Some(Err(EBADFD)),
-                        _ => None,
-                    }
-                });
+                let r = self.wait_for_avail(twake);
                 op = Some(self.op.lock());
                 self.flush_stop();
-                rt = self.st.lock();
+                rt = self.lock();
                 match r {
-                    Ok(Ok(a)) => { avail = a; if a == 0 { continue } }
-                    Ok(Err(e)) => { err = Err(e); break }
-                    Err(ETIMEDOUT) => {
-                        crate::println!("snd: {} timeout (DMA or IRQ trouble?)", if is_pb { "playback write" } else { "capture read" });
-                        err = Err(EIO);
-                        break;
-                    }
+                    Ok(None) => {}
+                    Ok(Some(_)) => { self.stop(&mut rt, SETUP); break } // capture drained
                     Err(e) => { err = Err(e); break }
                 }
+                if let Err(e) = accessible(&rt) { err = Err(e); break }
+                avail = self.avail(&rt);
+                if avail == 0 { continue }
             }
+            let fb = rt.frame_bytes() as u64;
             let appl = rt.appl_ptr;
             let ofs = appl % rt.buffer_size;
             let frames = size.min(avail).min(rt.buffer_size - ofs);
-            let Some(ring) = rt.ring.as_ref() else { err = Err(EBADFD); break };
-            let va = ring.va() + ofs * fb;
+            let Some(ring) = rt.ring.clone() else { err = Err(EBADFD); break };
             drop(rt);
-            // the ring stays allocated: hw_params/hw_free wait for the op lock we hold
-            let dst = unsafe { core::slice::from_raw_parts_mut(va as *mut u8, (frames * fb) as usize) };
-            let src = ubuf + xfer * fb;
-            let r = if is_pb { uaccess::copy_from_user(dst, src) } else { uaccess::copy_to_user(src, dst) };
-            rt = self.st.lock();
+            let r = match (ring.slice((ofs * fb) as usize, (frames * fb) as usize), ubuf.checked_add(xfer * fb)) {
+                (Some(dst), Some(src)) => if is_pb { uaccess::copy_from_user(dst, src) } else { uaccess::copy_to_user(src, dst) },
+                (None, _) => Err(EINVAL),
+                (_, None) => Err(EFAULT),
+            };
+            rt = self.lock();
             if let Err(e) = r { err = Err(e); break }
             if let Err(e) = accessible(&rt) { err = Err(e); break }
             let mut na = appl + frames;
@@ -856,14 +965,13 @@ impl Substream {
             if let Err(e) = self.apply_appl_ptr(&mut rt, na) { err = Err(e); break }
             size -= frames;
             xfer += frames;
-            avail -= frames;
             if is_pb && rt.state == PREPARED && self.hw_avail(&rt) >= rt.start_threshold {
-                if let Err(e) = self.start(rt, RUNNING) { err = Err(e); rt = self.st.lock(); break }
-                rt = self.st.lock();
+                if let Err(e) = self.start(rt, RUNNING) { err = Err(e); rt = self.lock(); break }
+                rt = self.lock();
             }
         }
         rt.twake = 0;
-        if xfer > 0 && err.is_ok() { let _ = self.update_state(&mut rt); }
+        if xfer > 0 && err.is_ok() && self.running(&rt) { let _ = self.update_state(&mut rt); }
         drop(rt);
         self.flush_stop();
         drop(op);
@@ -871,10 +979,11 @@ impl Substream {
     }
 
     fn xferi(&self, f: &File, arg: u64) -> KResult<i64> {
-        if self.st.lock().state == OPEN { return Err(EBADFD) }
+        if self.lock().state == OPEN { return Err(EBADFD) }
+        let (a_buf, a_frames) = (uaddr(arg, 8)?, uaddr(arg, 16)?);
         uaccess::write(arg, &0i64)?;
-        let buf: u64 = uaccess::read(arg + 8)?;
-        let frames: u64 = uaccess::read(arg + 16)?;
+        let buf: u64 = uaccess::read(a_buf)?;
+        let frames: u64 = uaccess::read(a_frames)?;
         let r = self.xfer(f, buf, frames);
         let v: i64 = match r { Ok(n) => n as i64, Err(e) => -(e.0 as i64) };
         uaccess::write(arg, &v)?;
@@ -896,7 +1005,7 @@ impl Substream {
         b[192..196].copy_from_slice(&m.dev_class.to_le_bytes());
         b[196..200].copy_from_slice(&m.dev_subclass.to_le_bytes());
         b[200..204].copy_from_slice(&1u32.to_le_bytes());
-        let avail = !self.opened.load(Ordering::Relaxed) as u32;
+        let avail = !self.opened() as u32;
         b[204..208].copy_from_slice(&avail.to_le_bytes());
         b
     }
@@ -905,27 +1014,27 @@ impl Substream {
         let m = &self.meta;
         alloc::format!("card: {}\ndevice: {}\nsubdevice: 0\nstream: {}\nid: {}\nname: {}\nsubname: {}\nclass: {}\nsubclass: {}\nsubdevices_count: 1\nsubdevices_avail: {}\n",
             m.card, m.device, if m.stream == PLAYBACK { "PLAYBACK" } else { "CAPTURE" }, m.id, m.name, m.subname, m.dev_class, m.dev_subclass,
-            !self.opened.load(Ordering::Relaxed) as u32)
+            !self.opened() as u32)
     }
     pub fn hw_params_text(&self) -> String {
-        if !self.opened.load(Ordering::Relaxed) { return "closed\n".into() }
-        let rt = self.st.lock();
+        if !self.opened() { return "closed\n".into() }
+        let rt = self.lock();
         if rt.state == OPEN { return "no setup\n".into() }
         alloc::format!("access: {}\nformat: {}\nsubformat: {}\nchannels: {}\nrate: {} ({}/{})\nperiod_size: {}\nbuffer_size: {}\n",
             ACCESS_NAMES.get(rt.access as usize).unwrap_or(&"?"), format_name(rt.format), if rt.subformat == 0 { "STD" } else { "MSBITS_MAX" },
             rt.channels, rt.rate, rt.rate_num, rt.rate_den, rt.period_size, rt.buffer_size)
     }
     pub fn sw_params_text(&self) -> String {
-        if !self.opened.load(Ordering::Relaxed) { return "closed\n".into() }
-        let rt = self.st.lock();
+        if !self.opened() { return "closed\n".into() }
+        let rt = self.lock();
         if rt.state == OPEN { return "no setup\n".into() }
         alloc::format!("tstamp_mode: {}\nperiod_step: {}\navail_min: {}\nstart_threshold: {}\nstop_threshold: {}\nsilence_threshold: {}\nsilence_size: {}\nboundary: {}\n",
             if rt.tstamp_mode == TSTAMP_ENABLE { "ENABLE" } else { "NONE" }, rt.period_step, rt.avail_min, rt.start_threshold,
             rt.stop_threshold, rt.silence_threshold, rt.silence_size, rt.boundary)
     }
     pub fn status_text(&self) -> String {
-        if !self.opened.load(Ordering::Relaxed) { return "closed\n".into() }
-        let rt = self.st.lock();
+        if !self.opened() { return "closed\n".into() }
+        let rt = self.lock();
         let t = rt.trigger_ns;
         alloc::format!("state: {}\nowner_pid   : {}\ntrigger_time: {}.{:09}\ntstamp      : {}.{:09}\ndelay       : {}\navail       : {}\navail_max   : {}\n-----\nhw_ptr      : {}\nappl_ptr    : {}\n",
             STATE_NAMES[rt.state as usize], rt.owner_pid, t / 1_000_000_000, t % 1_000_000_000, rt.tstamp_ns / 1_000_000_000, rt.tstamp_ns % 1_000_000_000,
@@ -934,23 +1043,35 @@ impl Substream {
 
     // ---------------- open / release ----------------
 
-    fn open(&self) -> KResult<()> {
-        if self.opened.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_err() { return Err(EBUSY) }
-        *self.st.lock() = Rt::new();
-        self.st.lock().owner_pid = crate::task::current().pid();
+    /// snd_pcm_open: one opener at a time; a blocking open waits for the
+    /// substream to become free (its file closed and its mappings gone).
+    fn open(&self, flags: u32) -> KResult<()> {
+        loop {
+            if self.users.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() { break }
+            if flags & O_NONBLOCK != 0 { return Err(EBUSY) }
+            wait_until(&[&self.open_wq], None, || if self.opened() { None } else { Some(()) })?;
+        }
+        {
+            let mut rt = self.lock();
+            *rt = Rt::new();
+            rt.owner_pid = crate::task::current().pid();
+        }
         self.backend.sync_stop();
-        if let Err(e) = self.backend.open() { self.opened.store(false, Ordering::Release); return Err(e) }
+        if let Err(e) = self.backend.open() { self.put_user(); return Err(e) }
         Ok(())
     }
-    /// snd_pcm_release_substream: drop, hw_free, close.
+    /// snd_pcm_release_substream: drop, hw_free, close. Mappings that are
+    /// still live keep their ring and keep the substream busy.
     fn release(&self) {
-        let _op = self.op.lock();
-        let _ = self.drop_();
-        self.backend.sync_stop();
-        let had = self.st.lock().state != OPEN;
-        if had { let _ = self.backend.hw_free(); }
-        *self.st.lock() = Rt::new();
-        self.opened.store(false, Ordering::Release);
+        {
+            let _op = self.op.lock();
+            let _ = self.drop_();
+            self.backend.sync_stop();
+            let had = self.lock().state != OPEN;
+            if had { let _ = self.backend.hw_free(); }
+            *self.lock() = Rt::new();
+        }
+        self.put_user();
     }
 
     fn ioctl(&self, f: &File, cmd: u32, arg: u64) -> KResult<i64> {
@@ -962,17 +1083,15 @@ impl Substream {
             IOCTL_TTSTAMP => {
                 let v: i32 = uaccess::read(arg)?;
                 if !(0..=2).contains(&v) { return Err(EINVAL) }
-                self.st.lock().tstamp_type = v as u32;
+                self.lock().tstamp_type = v as u32;
                 return Ok(0);
             }
-            IOCTL_USER_PVERSION => { let v: u32 = uaccess::read(arg)?; self.st.lock().user_pversion = v; return Ok(0) }
+            IOCTL_USER_PVERSION => { let v: u32 = uaccess::read(arg)?; self.lock().user_pversion = v; return Ok(0) }
             IOCTL_WRITEI_FRAMES if self.is_playback() => return self.xferi(f, arg),
             IOCTL_READI_FRAMES if !self.is_playback() => return self.xferi(f, arg),
             IOCTL_WRITEI_FRAMES | IOCTL_READI_FRAMES => return Err(ENOTTY),
             IOCTL_DRAIN => {
-                let _op = self.op.lock();
-                if self.st.lock().state == OPEN { return Err(EBADFD) }
-                self.flush_stop();
+                if self.lock().state == OPEN { return Err(EBADFD) }
                 return self.drain(f);
             }
             _ => {}
@@ -988,7 +1107,7 @@ impl Substream {
             IOCTL_STATUS_EXT => self.status(arg, true),
             IOCTL_CHANNEL_INFO => {
                 let ch: u32 = uaccess::read(arg)?;
-                let rt = self.st.lock();
+                let rt = self.lock();
                 if rt.state == OPEN { return Err(EBADFD) }
                 if ch >= rt.channels { return Err(EINVAL) }
                 let w = params::phys_width(rt.format).ok_or(EINVAL)?;
@@ -1003,26 +1122,26 @@ impl Substream {
                 uaccess::copy_to_user(arg, &b)?;
                 Ok(0)
             }
-            IOCTL_PREPARE => self.prepare(f),
+            IOCTL_PREPARE => self.prepare(),
             IOCTL_RESET => {
-                let mut rt = self.st.lock();
+                let mut rt = self.lock();
                 if !matches!(rt.state, RUNNING | PREPARED | PAUSED | SUSPENDED) { return Err(EBADFD) }
                 self.do_reset(&mut rt);
                 rt.appl_ptr = rt.hw_ptr;
                 if self.is_playback() && rt.silence_size > 0 { self.playback_silence(&mut rt, None); }
                 Ok(0)
             }
-            IOCTL_START => { let rt = self.st.lock(); self.start(rt, RUNNING).map(|_| 0) }
+            IOCTL_START => { let rt = self.lock(); self.start(rt, RUNNING).map(|_| 0) }
             IOCTL_DROP => self.drop_(),
             IOCTL_PAUSE => self.pause(arg != 0),
             IOCTL_RESUME => Err(ENOSYS),
             IOCTL_XRUN => {
-                let mut rt = self.st.lock();
+                let mut rt = self.lock();
                 match rt.state { XRUN => Ok(0), RUNNING => { self.xrun(&mut rt); Ok(0) } _ => Err(EBADFD) }
             }
-            IOCTL_HWSYNC => { let mut rt = self.st.lock(); self.hwsync(&mut rt).map(|_| 0) }
+            IOCTL_HWSYNC => { let mut rt = self.lock(); self.hwsync(&mut rt).map(|_| 0) }
             IOCTL_DELAY => {
-                let d = { let mut rt = self.st.lock(); self.hwsync(&mut rt)?; self.calc_delay(&rt) };
+                let d = { let mut rt = self.lock(); self.hwsync(&mut rt)?; self.calc_delay(&rt) };
                 uaccess::write(arg, &d)?;
                 Ok(0)
             }
@@ -1031,7 +1150,7 @@ impl Substream {
                 let frames: u64 = uaccess::read(arg)?;
                 uaccess::write(arg, &0u64)?;
                 let res: KResult<i64> = if frames == 0 { Ok(0) } else {
-                    let mut rt = self.st.lock();
+                    let mut rt = self.lock();
                     match self.hwsync(&mut rt) {
                         Err(e) => Err(e),
                         Ok(()) if cmd == IOCTL_REWIND => {
@@ -1077,17 +1196,23 @@ impl Substream {
         }
     }
 
-    /// Ring page `idx` for the data mmap (offset 0), with a reference.
-    fn page(&self, idx: u64) -> KResult<usize> {
-        if idx >= MMAP_OFFSET_STATUS >> 12 { return Err(ENXIO) }
-        let rt = self.st.lock();
+    /// snd_pcm_mmap_data: map part of the ring (offset `off`, `len` bytes).
+    /// The mapping holds its ring and counts as a user of the substream.
+    fn mmap(self: &Arc<Self>, ino: u64, rdev: u64, off: u64, len: u64, prot: u32) -> KResult<Arc<dyn Inode>> {
+        if off == MMAP_OFFSET_STATUS || off == MMAP_OFFSET_CONTROL { return Err(ENXIO) }
+        if prot & (PROT_READ | PROT_WRITE) == 0 { return Err(EINVAL) }
+        let rt = self.lock();
         if rt.state == OPEN { return Err(EBADFD) }
         if rt.info & params::INFO_MMAP == 0 { return Err(ENXIO) }
-        let ring = rt.ring.as_ref().ok_or(EINVAL)?;
-        if idx as usize >= ring.npages { return Err(EINVAL) }
-        let pfn = ring.pfn + idx as usize;
-        frame::get(pfn);
-        Ok(pfn)
+        if rt.access == params::ACCESS_RW_INTERLEAVED || rt.access == params::ACCESS_RW_INTERLEAVED + 1 { return Err(EINVAL) }
+        let ring = rt.ring.clone().ok_or(EBADFD)?;
+        drop(rt);
+        let size = len.checked_add(4095).ok_or(EINVAL)? & !4095;
+        let dma = (ring.bytes() as u64).next_multiple_of(4096);
+        if size > dma || off > dma - size { return Err(EINVAL) }
+        self.users.fetch_add(1, Ordering::AcqRel);
+        self.maps.fetch_add(1, Ordering::AcqRel);
+        Ok(Arc::new(PcmMap { sub: self.clone(), ring, ino, rdev }))
     }
 }
 
@@ -1110,16 +1235,15 @@ fn update_silence_vars(rt: &mut Rt, ptr: u64, new_ptr: u64) {
 }
 fn fill_silence_frames(rt: &Rt, ofs: u64, frames: u64) {
     let fb = rt.frame_bytes() as u64;
-    if let Some(r) = rt.ring.as_ref() {
-        let (o, n) = ((ofs * fb) as usize, (frames * fb) as usize);
-        if o + n <= r.bytes { params::fill_silence(rt.format, r.bytes_mut(o, n)); }
+    if let Some(dst) = rt.ring.as_ref().and_then(|r| r.slice((ofs * fb) as usize, (frames * fb) as usize)) {
+        params::fill_silence(rt.format, dst);
     }
 }
 fn accessible(rt: &Rt) -> KResult<()> {
     match rt.state {
         PREPARED | RUNNING | PAUSED => Ok(()),
         XRUN => Err(EPIPE),
-        SUSPENDED => Err(Errno(86)),
+        SUSPENDED => Err(ESTRPIPE),
         _ => Err(EBADFD),
     }
 }
@@ -1144,14 +1268,34 @@ impl Inode for PcmFile {
     fn stat(&self) -> Stat { Stat { dev: 5, ino: self.ino, mode: S_IFCHR | 0o660, nlink: 1, rdev: self.rdev, blksize: 4096, ..Default::default() } }
     fn kind(&self) -> u32 { S_IFCHR }
     fn seekable(&self) -> bool { false }
-    fn on_open(&self, _flags: u32) -> KResult<()> { self.sub.open() }
+    fn on_open(&self, flags: u32) -> KResult<()> { self.sub.open(flags) }
     fn on_close(&self, _flags: u32) { self.sub.release() }
     fn ioctl(&self, f: &File, cmd: u32, arg: u64) -> KResult<i64> { self.sub.ioctl(f, cmd, arg) }
     fn poll(&self, _f: &File) -> u32 { self.sub.poll() }
     fn wait_queue(&self) -> Option<&WaitQueue> { Some(&self.sub.wq) }
-    fn get_page(&self, idx: u64) -> KResult<usize> { self.sub.page(idx) }
+    fn mmap_object(&self, off: u64, len: u64, prot: u32) -> Option<KResult<Arc<dyn Inode>>> {
+        Some(self.sub.mmap(self.ino, self.rdev, off, len, prot))
+    }
+    fn get_page(&self, _idx: u64) -> KResult<usize> { Err(ENXIO) }
     fn as_any(&self) -> &dyn Any { self }
 }
 
-#[allow(unused)]
-const _: () = { let _ = CAPTURE; };
+/// One data mapping of a PCM ring (what the VMA holds). It serves the
+/// pages of the ring that was current at mmap time and no other, and while
+/// it lives the substream counts it in `maps` and `users`.
+struct PcmMap { sub: Arc<Substream>, ring: Arc<Ring>, ino: u64, rdev: u64 }
+impl Inode for PcmMap {
+    fn stat(&self) -> Stat { Stat { dev: 5, ino: self.ino, mode: S_IFCHR | 0o660, nlink: 1, rdev: self.rdev, blksize: 4096, ..Default::default() } }
+    fn kind(&self) -> u32 { S_IFCHR }
+    fn seekable(&self) -> bool { false }
+    fn get_page(&self, idx: u64) -> KResult<usize> { self.ring.page(idx) }
+    fn as_any(&self) -> &dyn Any { self }
+}
+impl Drop for PcmMap {
+    // runs when the last VMA piece goes (munmap, exit), possibly under the
+    // address-space lock: only counters and a wakeup, nothing that sleeps
+    fn drop(&mut self) {
+        self.sub.maps.fetch_sub(1, Ordering::AcqRel);
+        self.sub.put_user();
+    }
+}
