@@ -145,7 +145,7 @@ pub unsafe fn format(out: &mut dyn FnMut(u8), fmt: *const u8, a: &mut dyn Args) 
             let mut buf = [0u8; 72];
             let mut len = 0;
             let mut prefix: &[u8] = b"";
-            let mut push_num = |mut v: u64, base: u64, upper: bool, buf: &mut [u8; 72], len: &mut usize| {
+            let push_num = |mut v: u64, base: u64, upper: bool, buf: &mut [u8; 72], len: &mut usize| {
                 let digits: &[u8] = if upper { b"0123456789ABCDEF" } else { b"0123456789abcdef" };
                 let mut tmp = [0u8; 64]; let mut k = 0;
                 if v == 0 { tmp[0] = b'0'; k = 1; }

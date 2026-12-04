@@ -1,7 +1,5 @@
 //! nv_* functions: what kernel-open/nvidia/nv*.c provide on Linux.
 #![allow(non_upper_case_globals)]
-use core::ffi::c_void;
-use super::os::*;
 
 /// SMBIOS chassis type is laptop/notebook: this is a desktop.
 #[unsafe(no_mangle)] pub extern "C" fn nv_is_chassis_notebook() -> u8 { 0 }
