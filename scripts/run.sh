@@ -4,6 +4,12 @@
 set -e
 K=${1:-ferrite}; RD=${2:-build/initramfs.cpio}; shift 2 || true
 TIMEOUT=${TIMEOUT:-60}
+# OVMF=1: boot under UEFI firmware instead (ferrite through loader/, Linux
+# through its EFI stub); see scripts/ovmf-boot.sh.
+if [ -n "${OVMF:-}" ]; then
+  L=""; [ "$K" = linux ] && L=--linux
+  exec "$(dirname "$0")/ovmf-boot.sh" $L --timeout "$TIMEOUT" --smp "${SMP:-1}" -m "${MEM:-1G}" -- "$RD" "$@"
+fi
 if [ "$K" = linux ]; then
   KERNEL=/boot/vmlinuz-linux; APPEND="console=ttyS0 quiet panic=-1 $*"
 else
