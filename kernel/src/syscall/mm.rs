@@ -22,9 +22,11 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -
     } else {
         let f = super::fs::file(fd)?;
         let m = f.inode.mode() & S_IFMT;
-        if m == S_IFCHR && f.inode.get_page(0).is_err() {
+        let chr = if m == S_IFCHR { f.inode.get_page(0).map(crate::mm::frame::put) } else { Ok(()) };
+        if chr == Err(ENODEV) {
             None // /dev/zero and friends: anonymous
         } else {
+            chr?; // a driver refusing this mapping (nvidia without an mmap context)
             if m != S_IFREG && m != S_IFCHR { return Err(ENODEV) }
             if !f.readable() { return Err(EACCES) }
             if fl & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && !f.writable() { return Err(EACCES) }
