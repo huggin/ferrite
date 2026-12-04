@@ -10,6 +10,7 @@ mod arch;
 mod bootinfo;
 mod errno;
 mod fb;
+mod fb_font;
 mod fs;
 mod irq;
 mod mm;
@@ -72,7 +73,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     fs::set_root(root.clone());
     let devdir = fs::tmpfs::TmpDir::new_root();
     fs::dev::init(&devdir);
-    fb::init();
+    fb::init(bi.cmdline);
     syscall::fs::set_devtmpfs(devdir.clone());
     sysfs::init();
     pci::sysfs(&sysfs::root());
