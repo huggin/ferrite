@@ -1,72 +1,81 @@
-# Ferrite architecture
+# Ferrite Architecture
 
-Ferrite is a Rust kernel for one machine: an Intel i7-13700 (Raptor Lake, 8 P-cores + 8 E-cores, 24 threads) with an RTX 5090, two NVMe drives and two I225-V NICs. It runs unmodified Linux x86_64 programs, including NVIDIA's closed CUDA userspace, and aims to be faster than Linux on this hardware by supporting nothing else.
+Ferrite is a standalone, `no_std` Ring-0 x86_64 operating system kernel written in Rust (~25k lines including the UEFI loader). It is not a syscall proxy or wrapper around Linux: firmware or QEMU boots Ferrite directly at Ring 0, where it implements the core hardware-to-userspace stack of the Linux x86_64 ABI for modern `x86-64-v3` hardware.
 
-## Why binary compatibility with Linux
+Because it targets unmodified Linux x86_64 binaries (`glibc` and `musl`) while dropping decades of legacy hardware and kernel-internal compatibility layers, Ferrite runs stock Arch Linux userspace (`zsh`, `curl`, `rustc`/`cargo`, `Sway`, `kitty`, `btop`, `fastfetch`, `Mesa llvmpipe`, `aplay`, `lsusb`, `evtest`) while staying lean enough to beat tuned mainline Linux on core microbenchmarks.
 
-CUDA's userspace driver (`libcuda.so`) is a closed binary linked against glibc. It talks to the kernel through Linux syscalls, `ioctl`s on `/dev/nvidia*`, `mmap` of device files, and a handful of `/proc` and `/sys` files. Running CUDA therefore requires the Linux x86_64 syscall ABI, so ferrite implements that ABI rather than a new one. A side effect is that no custom toolchain is needed: anything built for `x86_64-unknown-linux-gnu` or `-musl` (rustc, clang, gcc) runs as is.
+---
 
-The ABI is the modern 64-bit one only. There is no i386 compat layer, no vm86, no `uselib`, no `_sysctl`, no a.out. Old calls that musl and glibc still issue on x86_64 (`open`, `stat`, `pipe`, `fork`, `select`, `poll`) are cheap aliases of their modern forms.
+## Implemented Subsystems (Ring 0 vs. Linux)
 
-## Layers
+### 1. Boot, CPU Bring-Up, and Traps (`arch/`, `loader/`, `vdso/`)
+*Linux counterparts: `arch/x86/boot`, `entry_64.S`, `smpboot.c`, `arch/x86/entry/vdso`*
 
-| Layer | What it is | Language |
-|---|---|---|
-| Boot loader | A UEFI application that loads the kernel ELF and initramfs, fetches the memory map, ACPI RSDP and the GOP framebuffer, exits boot services and jumps to the kernel. Started by systemd-boot (already on this machine) or firmware directly. Under QEMU the kernel also boots through PVH (`-kernel`) for fast iteration. | Rust (`x86_64-unknown-uefi`) |
-| Kernel | One monolithic kernel in one address space. | Rust, a little assembly |
-| NVIDIA RM core and UVM | NVIDIA's open `nv-kernel.o` (OS-agnostic, about 2M lines) and `nvidia-uvm`, version-pinned to 620.73.04, linked into the kernel. Ferrite supplies the OS layer they call. | C from NVIDIA; OS layer in Rust |
-| init | PID 1: mounts, devices, starts services. | Rust |
-| Userspace | Stock Linux binaries: busybox, coreutils, glibc and musl programs, CUDA. | anything |
+- **Unified PVH entry:** Under QEMU, Ferrite boots directly through Xen PVH (`-kernel`). On UEFI/OVMF, the standalone Rust bootloader ([loader/](../loader/src/main.rs), `uefi-rs` + `ruzstd`) reads the kernel ELF and optionally `.zst`-compressed initramfs from `\EFI\ferrite\`, captures the UEFI memory map, ACPI RSDP, and GOP framebuffer (`efifb=...`), calls `ExitBootServices`, and enters the exact same PVH entry point via a low-memory trampoline. The kernel itself contains zero UEFI runtime code.
+- **CPU & SMP:** Brings up long mode, GDT/IDT, x2APIC (with two-step xAPIC→x2APIC transition), tickless TSC-deadline timers, ACPI MADT/MCFG parsing, and secondary CPUs via INIT-SIPI-SIPI (tested to 24 CPUs), identifying hybrid P-cores vs. E-cores via `CPUID 0x1A`.
+- **Entry & vDSO:** Syscalls, exceptions, and interrupts all save a unified `TrapFrame`. Fast syscalls return via `SYSRET` and check a single per-thread pending-work flags word; `execve` and signal delivery fall back to `IRET`. A real userspace vDSO ([vdso/](../vdso/vdso.rs)) backed by a shared TSC scale page serves `clock_gettime`, `gettimeofday`, `time`, `getcpu`, and `getrandom` entirely in Ring 3.
 
-## Hardware assumptions (and what they remove)
+### 2. Memory Management (`mm/`)
+*Linux counterparts: `mm/page_alloc.c`, `mm/mmap.c`, `mm/memory.c`, `mm/vmalloc.c`*
 
-The kernel targets `x86-64-v3` and assumes the features this CPU has, with no fallbacks:
+- **Physical & kernel memory:** All RAM (tested up to 128 GiB layouts) is direct-mapped at `0xffff_8000_0000_0000` using 1 GiB/2 MiB pages (skipping `<4 GiB` MMIO holes). A buddy frame allocator with per-page refcounts and per-CPU order-0 caches backs kernel slabs, `vmalloc`, and `ioremap` (Uncached for MMIO registers, PAT Write-Combining for linear framebuffers).
+- **Virtual memory:** Each process owns a 4-level page table (with `PCID`/`INVPCID` to retain TLB entries across context switches) and a B-tree of VMAs supporting demand paging, a shared zero page, copy-on-write `fork`, `mmap`/`munmap`/`mprotect`/`mremap`, and fault-table-protected `rep movsb` (FSRM) user copies.
 
-- x2APIC with the TSC-deadline timer: no 8259 PIC, no PIT tick, no xAPIC MMIO, tickless from the start.
-- Invariant TSC as the only clocksource, frequency from CPUID 0x15 (or the KVM leaf under QEMU).
-- SYSCALL/SYSRET entry, FSGSBASE, PCID/INVPCID, SMEP/SMAP, 1 GiB pages for the direct map, XSAVES for FPU state.
-- No KPTI and no speculative-execution mitigations (the host already boots with `mitigations=off`).
-- Hybrid cores: the scheduler knows P-cores (CPUs 0–15) from E-cores (16–23) via CPUID 0x1A.
+### 3. Processes, Scheduling, and IPC (`task/`, `syscall/`)
+*Linux counterparts: `kernel/sched/`, `kernel/fork.c`, `kernel/futex/`, `fs/exec.c`, `fs/eventpoll.c`*
 
-Devices supported natively, in order: serial console (development), UEFI GOP framebuffer console on the iGPU, NVMe, Intel I225-V (igc), xHCI. Nothing else.
+- **SMP scheduling:** Preemptive per-CPU run queues with work stealing, tickless TSC-deadline preemption, hybrid P-core/E-core wake placement (Intel ITMT order: idle whole P-core → E-core → P-core HT sibling), `MWAIT` idle polling (`TIF_POLLING`-style) to skip wake IPIs, and lock-free remote wake queues.
+- **Execution & synchronization:** `clone`/`fork`, dynamic ELF loading (`ld-linux-x86-64.so.2`, `glibc`/`musl` TLS via `FSGSBASE`), POSIX signal delivery and `sigreturn`, per-process private `futex` hash tables, callback-driven `epoll`, `eventfd`, `timerfd`, `signalfd`, `memfd`, pipes, UNIX domain sockets (with `SCM_RIGHTS` fd passing for Wayland), and UNIX98 PTYs (`/dev/ptmx`, `/dev/pts/N`).
+- **FPU state:** `XSAVES`/`XRSTORS` with lazy restore on return to userspace (`TIF_NEED_FPU_LOAD`).
 
-## Kernel design
+### 4. VFS and Synthetic Filesystems (`fs/`, `sysfs.rs`)
+*Linux counterparts: `fs/namei.c`, `mm/shmem.c`, `fs/proc/`, `fs/sysfs/`*
 
-**Entry.** Syscalls, exceptions and interrupts all build the same `TrapFrame` on the task's kernel stack. Syscalls return with SYSRET when RCX/R11 still equal RIP/RFLAGS and fall back to IRET otherwise (signal delivery, sigreturn, execve). The exit path checks one per-thread flags word for pending work; there is no seccomp, audit, tracepoint or context-tracking work on the hot path.
+- **Root filesystem:** Unpacks a CPIO initramfs into an in-memory `tmpfs` backed directly by page frames (so `mmap` and `execve` map file pages directly, copying on first private write), fronted by a dentry/path-lookup cache.
+- **Pseudo-filesystems:** `devtmpfs` (`/dev/*`), `procfs` (`/proc/self/*`, `/proc/stat`, `/proc/meminfo`, `/proc/asound/*`), and `sysfs` (`/sys/bus/pci/*`, `/sys/bus/usb/*` matching the symlink and attribute layout read by `lsusb`, `btop`, `fastfetch`, and `libcuda`).
 
-**Memory.** A buddy allocator with per-page refcounts backs everything. All RAM is direct-mapped at `0xffff_8000_0000_0000` with 1 GiB pages. User address spaces are VMAs in a B-tree, demand-paged, with copy-on-write fork and a shared zero page. tmpfs file data lives in page frames, so `mmap` and `execve` map file pages directly (private mappings copy on first write). User copies are one `rep movsb` (FSRM) with a fault fixup; there are no per-access permission walks.
+### 5. Hardware Drivers & Subsystems
+*Linux counterparts: `drivers/pci/`, `drivers/video/fbdev/`, `drivers/net/`, `sound/core/`, `drivers/usb/`, `drivers/input/`*
 
-**Scheduling.** Per-CPU run queues, tickless: the TSC-deadline timer is armed only for the next timer or the end of the current slice when another task is waiting. PCID keeps TLB entries across context switches.
+- **PCIe & interrupts (`pci.rs`, `irq.rs`):** ECAM config space enumeration, BAR sizing, MSI (cap `0x05`) and MSI-X (cap `0x11`) routing across a 72-vector pool (`56..=127`), and a hard safety blocklist for bare-metal protection.
+- **Graphics & console (`fb.rs`, `console.rs`):** Bochs VBE (QEMU) and UEFI GOP (`efifb=`) linear framebuffer at `/dev/fb0` with PAT Write-Combining `mmap`, plus an in-kernel VT102/`TERM=linux` framebuffer console (`fbcon`) with auto 2× HiDPI scaling and a warm-reset RAM panic log ring.
+- **Networking (`virtio_net.rs`, `igc.rs`, `inet.rs`):** `virtio-net` (MSI-X, zero-copy RX buffer loans) and Intel I225-V 2.5GbE (`igc`, PCIe VFIO tested), feeding a thin `smoltcp` fork (IPv4/TCP/UDP) with a 64 KiB-MTU loopback fast path.
+- **Audio (`sound/`):** Native ALSA character major 116 (`/dev/snd/controlC0`, `/dev/snd/pcmC0D0p`, `/proc/asound/*`), Linux's 20-rule `hw_params` refinement engine, `MMAP_INTERLEAVED` & `RW_INTERLEAVED` rings, xrun recovery, and `virtio-sound-pci` backend behind a hardware-agnostic `pcm::Backend` trait (shaped for Intel HDA next).
+- **USB, Input & Storage (`usb/`, `input.rs`, `blk.rs`):** Native xHCI 1.1 host controller (Control, auto-rearming Interrupt IN, 64 KiB scatter-gather chained Bulk TRBs, Isochronous, and USB Hub class `0x09`), USB Core + `sysfs` (`lsusb`), USB HID wired to Linux `evdev` (`/dev/input/eventN`, `evtest`) and the interactive console TTY (`Ctrl-C`/`SIGINT`), and USB Mass Storage (BOT + SCSI) exposing `/dev/sda`.
 
-**Files.** A VFS with a path-lookup cache (Asterinas lost to Linux on `open` and `stat` for lack of one), tmpfs as root populated from a cpio initramfs, devfs, procfs, sysfs (only what CUDA and common tools read), pipes, Unix sockets, epoll, eventfd, timerfd, signalfd. Block storage on NVMe comes later with an ext4 reader.
+---
 
-**Time.** A vDSO with `clock_gettime`, `gettimeofday`, `time`, `getcpu` and `getrandom`, reading a vvar page with TSC scale factors, so time calls never enter the kernel.
+## Key Design Decisions & Rationale
 
-## The NVIDIA path
+Major subsystems go through a research pass across existing OSes and literature, a written design doc, an adversarial critique pass, and differential testing against mainline Linux (see [docs/research/](research/)):
 
-Research (sources in `docs/research/`) found:
+| Decision | Rationale |
+|---|---|
+| **Linux x86_64 binary ABI (modern 64-bit only)** | Unmodified `glibc`/`musl` toolchains, Wayland compositors, audio tools, and closed libraries (`libcuda.so`) run with zero porting. Legacy surfaces (`i386`, `vm86`, `a.out`, 8259 PIC, PIT ticks) are omitted; old x86_64 wrappers (`open`, `stat`, `fork`, `poll`) are cheap aliases of modern forms. |
+| **Target `x86-64-v3` with no legacy fallbacks** | Relying unconditionally on x2APIC, TSC-deadline, invariant TSC, `PCID`/`INVPCID`, `FSGSBASE`, `XSAVES`, and 1 GiB direct maps removes runtime abstraction layers from every trap, fault, and context switch. |
+| **UEFI loader → PVH trampoline** | Chosen over `kexec` (Blackwell GPUs fail FLR on warm handoff and lose GOP), Limine, GRUB, and EFI stub ([bare-metal-boot.md](research/bare-metal-boot.md)). Keeps QEMU and bare metal on one identical kernel entry path with zero UEFI code inside the kernel. |
+| **No `io_uring` (`ENOSYS`)** | `libuv`, `tokio`, and standard Linux userspace fall back cleanly to callback-driven `epoll`, avoiding `io_uring`'s large complexity and historical exploit surface ([2026-12-design-research.md](research/2026-12-design-research.md)). |
+| **Path-lookup dcache + callback `epoll` + per-process `futex`** | Prevents well-known scaling bottlenecks documented in other clean-slate kernels (e.g., Asterinas's 20–25% `open`/`stat` penalty without a dcache, O(N) `epoll` rescans, and global futex lock contention). |
+| **`smoltcp` + zero-copy RX loans** | Reuses a tested TCP state machine rather than spending years re-implementing congestion control, while zero-copy RX loans ([zero-copy-rx.md](research/zero-copy-rx.md)) keep large in-order segments in NIC DMA buffers until `recv()` copies straight to userspace. |
+| **ALSA major 116 as the sole audio ABI** | Even modern Linux audio daemons (PipeWire, PulseAudio, JACK) all talk to the kernel through ALSA `/dev/snd/*`. Implementing ALSA's exact ioctl and `hw_params` contract ([sound.md](research/sound.md)) supports both direct `alsa-lib` tools and higher-level audio servers without adding a second sound ABI. |
+| **Linear `/dev/fb0` + `llvmpipe` before DRM/KMS** | Gets stock Wayland (`Sway`), GPU-accelerated terminal emulators (`kitty`), and OpenGL ES (`Mesa llvmpipe`) running in days via PAT-WC `/dev/fb0` `mmap` and a thin userspace blit bridge, deferring full DRM/KMS/GEM complexity. |
+| **Direct Rust OS layer for NVIDIA RM (`--features nvidia`)** | Instead of building an unstable Linux kernel-module shim to load `nvidia.ko`, Ferrite links NVIDIA's OS-agnostic `nv-kernel.o` core against a small Rust OS layer ([nvidia/PLAN.md](research/nvidia/PLAN.md)), keeping the internal API surface minimal. |
 
-- NVIDIA's open driver splits into an OS-agnostic core (`nv-kernel.o`) and Linux glue. The core imports 437 symbols (`docs/research/nv-kernel-imports-620.73.04.txt`); about 150 are Tegra, ACPI, I2C, NVSwitch and SPDM functions that can be stubbed. The Haiku port replaced the Linux glue with about 5.6k lines of C++ and got Vulkan working; CUDA was never tried there.
-- CUDA needs `nvidia-uvm` even for plain `cudaMalloc`: the GPU virtual address space is built through UVM ioctls. UVM is 156k lines and imports 328 Linux symbols; HMM, ATS, peer-to-peer and test code can be compiled out.
-- nova (the Rust NVIDIA driver in mainline Linux) has no CUDA path, and the firmware it boots does not match the RM core's version. It is reference reading for the Blackwell boot sequence only.
+---
 
-Plan: build `nv-kernel.o` from the 620.73.04 tag, write its OS layer in Rust (roughly 4–8k lines), compile `nvidia-uvm` against a small Linux-shaped header set with its mm hooks patched to call ferrite directly, and expose `/dev/nvidiactl`, `/dev/nvidia0`, `/dev/nvidia-uvm` plus the `/proc/driver/nvidia` and `/sys/bus/pci` files libcuda reads. Display stays on the iGPU, so `nvidia-modeset` and `nvidia-drm` are not needed. A Linux kernel-API shim large enough to load `nvidia.ko` unmodified was rejected: it would drag in a large, unstable kernel-internal API, which is exactly the archaic surface we are avoiding.
+## Known Tradeoffs & Architectural Debt
 
-Testing CUDA needs the real GPU. The 5090 drives the desktop, so this needs either a bare-metal boot of ferrite or a second GPU for VFIO passthrough.
+Ferrite optimizes for fast iteration on modern hardware; several areas are deliberately simpler than mainline Linux today and will need deeper infrastructure as bare-metal usage grows:
+
+1. **Allocator & VMA locking concurrency:** The research doc ([2026-12-design-research.md](research/2026-12-design-research.md)) identifies long-term targets — per-VMA locks / CortenMM page-table locking, Bonwick per-CPU slab sheaves, and LLFree lock-free 2 MiB-block frame allocation. Today's buddy + per-CPU order-0 cache + per-process `Mm` lock scales cleanly through 8–24 cores on current workloads, but will contend under high-core-count concurrent `mmap`/fault storms.
+2. **No kernel thread / workqueue subsystem:** Deferred work currently runs on IRQ exit, inline in syscalls, or in the idle loop. As seen in `virtio-sound` xrun handling ([sound.md](research/sound.md)), a real `kworker` pool will be needed as NVMe, Intel HDA, USB hotplug, and NVIDIA GSP come online.
+3. **Synchronous polling on slow control paths:** High-rate data paths (`virtio-net`, `igc`, `virtio-sound` PCM, xHCI Bulk/Interrupt) are interrupt-driven with waitqueues, while several low-frequency control/probe paths still spin-poll with bounded timeouts.
+4. **No persistent on-disk filesystem or hotplug lifecycle:** Everything currently runs from `tmpfs` (with `/dev/sda` exposed as a raw block device), and USB enumeration is boot-time static without full disconnect/reconnect teardown. Native NVMe + an on-disk filesystem (`ext4`/FAT32) and USB hotplug are future milestones.
+5. **No DRM/KMS GPU acceleration yet:** Desktop graphics currently rely on `/dev/fb0` + CPU rasterization (`Mesa llvmpipe`) rather than hardware KMS/DRM or `virtio-gpu`.
+6. **Intentional absence of security isolation:** No UID/GID permission enforcement, `seccomp`, namespaces, cgroups, KASLR, KPTI, or CPU speculative-execution mitigations (`VERW` for E-core RFDS / `BHI_DIS_S`). Performance comparisons therefore always report against both stock and `mitigations=off nokaslr` tuned Linux.
+
+---
 
 ## Validation
 
-Every test runs twice from the same initramfs in the same QEMU/KVM configuration (`-cpu host,+invtsc`, vCPUs pinned to P-cores): once on ferrite, once on the mainline kernel (`/boot/vmlinuz-linux`). Outputs are diffed. Suites, in order: ferrite's own syscall tests (C and Rust, deterministic output), busybox scripts, LTP `syscalls` run by a shell loop, then the gVisor syscall tests once dynamic glibc works. Performance is compared the same way with lmbench-style microbenchmarks (null syscall, context switch, page fault, fork, exec, open/stat, pipe latency).
-
-Real-hardware driver tests go through VFIO. Safe candidates: the unused I225-V port at 04:00.0. Never touched: the root NVMe at 72:00.0 and the host's network port at 05:00.0.
-
-## Milestones
-
-1. Boot under QEMU (PVH), serial console, memory, traps, syscalls, run a static binary.
-2. Processes: fork/clone/execve/wait, signals, pipes, tty → interactive busybox shell.
-3. Test harness diffing ferrite against mainline; fill syscall gaps until busybox and LTP basics match.
-4. Fast paths: vDSO, PCID, XSAVES, path cache; microbenchmarks against Linux.
-5. Threads and futexes, dynamic linking (musl, then glibc), epoll, sockets.
-6. SMP with per-CPU run queues, P/E-core aware.
-7. UEFI boot loader; framebuffer console; NVMe; igc over VFIO.
-8. NVIDIA RM core + UVM; CUDA on bare metal.
+Every test suite runs twice from the exact same initramfs under identical QEMU/KVM flags (`-cpu host,+invtsc`, pinned CPUs) via [scripts/compare.sh](../scripts/compare.sh): once on Ferrite and once on host mainline Linux, diffing outputs line by line. Additional continuous checks cover syscall/SMP fuzzing (`fuzz.sh`, `fuzz-smp.sh`), ALSA tone/FFT & concurrency regression tests (`sound-smoke.sh`), xHCI/HID/USB-storage tests (`usb-io-smoke.sh`), OVMF UEFI boot (`ovmf-boot.sh`), bare-metal 24-CPU/16 GiB smoke tests (`bare-metal-smoke.sh`), and Stage-2 kernel self-hosting (`selfhost.sh`).
