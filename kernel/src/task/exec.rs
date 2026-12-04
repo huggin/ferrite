@@ -132,7 +132,7 @@ fn exec_depth(f: &mut TrapFrame, path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<
         Err(e) => { if let Some(tf) = inode.as_any().downcast_ref::<fs::tmpfs::TmpFile>() { tf.allow_write(); } return Err(e) }
     };
     {
-        let mut inner = mm.inner.lock();
+        let mut inner = mm.inner.write();
         inner.exe = Some(inode.clone());
         inner.exe_path = canon.clone();
     }
@@ -147,7 +147,7 @@ fn exec_depth(f: &mut TrapFrame, path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<
     }
     // heap right after the image
     {
-        let mut inner = mm.inner.lock();
+        let mut inner = mm.inner.write();
         let brk = (main.end + 4095) & !4095;
         inner.brk_start = brk;
         inner.brk = brk;
@@ -196,7 +196,7 @@ fn exec_depth(f: &mut TrapFrame, path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<
     sp -= v.len() as u64 * 8;
     mm.write_bytes(sp, unsafe { core::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 8) })?;
     {
-        let mut inner = mm.inner.lock();
+        let mut inner = mm.inner.write();
         inner.arg = (arg_start, arg_end);
         inner.env = (arg_end, env_end);
     }

@@ -167,10 +167,10 @@ impl Inode for ProcDir {
                         let vs = vs.max(rss);
                         Ok(format!("{} {} 0 0 0 0 0\n", vs, rss).into_bytes())
                     })),
-                    "cmdline" => ProcFile::new(0o444, Box::new(move || { let t = proc_task(pid).ok_or(ESRCH)?; let mm = t.mm(); let (a, b) = mm.inner.lock().arg; Ok(mm.read_bytes(a, (b - a) as usize)) })),
-                    "environ" => ProcFile::new(0o400, Box::new(move || { let t = proc_task(pid).ok_or(ESRCH)?; let mm = t.mm(); let (a, b) = mm.inner.lock().env; Ok(mm.read_bytes(a, (b - a) as usize)) })),
+                    "cmdline" => ProcFile::new(0o444, Box::new(move || { let t = proc_task(pid).ok_or(ESRCH)?; let mm = t.mm(); let (a, b) = mm.inner.read().arg; Ok(mm.read_bytes(a, (b - a) as usize)) })),
+                    "environ" => ProcFile::new(0o400, Box::new(move || { let t = proc_task(pid).ok_or(ESRCH)?; let mm = t.mm(); let (a, b) = mm.inner.read().env; Ok(mm.read_bytes(a, (b - a) as usize)) })),
                     "comm" => Arc::new(ProcComm { ino: alloc_ino(), pid }),
-                    "exe" => link(Box::new(move || { let t = proc_task(pid).ok_or(ESRCH)?; let p = t.mm().inner.lock().exe_path.clone(); Ok(p) })),
+                    "exe" => link(Box::new(move || { let t = proc_task(pid).ok_or(ESRCH)?; let p = t.mm().inner.read().exe_path.clone(); Ok(p) })),
                     "cwd" => link(Box::new(move || { let t = proc_task(pid).ok_or(ESRCH)?; Ok(t.cwd().1) })),
                     "root" => link(Box::new(|| Ok(b"/".to_vec()))),
                     "fd" => dir(DirKind::Fd(pid), me),
@@ -339,7 +339,7 @@ fn pid_status(pid: i32) -> KResult<Vec<u8>> {
 fn maps(pid: i32) -> KResult<Vec<u8>> {
     let t = proc_task(pid).ok_or(ESRCH)?;
     let mm = t.mm();
-    let inner = mm.inner.lock();
+    let inner = mm.inner.read();
     let mut s = String::new();
     for v in inner.vmas.values() {
         let r = if v.prot & 1 != 0 { 'r' } else { '-' };

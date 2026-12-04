@@ -7,7 +7,7 @@ use crate::arch::{cpu, gdt, smp};
 use crate::arch::trap::TrapFrame;
 use crate::errno::*;
 use crate::fs::Inode;
-use crate::sync::RawSpinLock;
+use crate::sync::{RawRwLock, RawSpinLock};
 use super::paging::{self, table, A, ADDR_MASK, D, NX, P, PS, U, W};
 use super::{frame, page_ptr, PAGE_SIZE, USER_END};
 
@@ -63,7 +63,7 @@ pub struct Mm {
     /// Monotonic TLB invalidation generation (unique base per `Mm`, incremented on
     /// every flush so stale PCIDs on remote CPUs flush automatically on CR3 load).
     pub tlb_gen: AtomicU64,
-    pub inner: RawSpinLock<MmInner>,
+    pub inner: RawRwLock<MmInner>,
 }
 
 static NEXT_MM_GEN: AtomicU64 = AtomicU64::new(1);
@@ -202,7 +202,7 @@ impl Mm {
             pcid: paging::alloc_pcid(),
             active_cpus: AtomicU64::new(0),
             tlb_gen: AtomicU64::new(base_gen),
-            inner: RawSpinLock::new(MmInner {
+            inner: RawRwLock::new(MmInner {
                 vmas: BTreeMap::new(), brk_start: 0, brk: 0, mmap_base: 0x7f00_0000_0000,
                 free_hint: 0x7f00_0000_0000,
                 exe: None, exe_path: Vec::new(), arg: (0, 0), env: (0, 0),
@@ -267,9 +267,9 @@ impl Mm {
     /// Copy-on-write duplicate for fork.
     pub fn fork(&self) -> KResult<Arc<Mm>> {
         let child = Mm::new()?;
-        let inner = self.inner.lock();
+        let inner = self.inner.write();
         {
-            let mut ci = child.inner.lock();
+            let mut ci = child.inner.write();
             ci.vmas = inner.vmas.clone();
             ci.brk_start = inner.brk_start;
             ci.brk = inner.brk;
@@ -340,7 +340,7 @@ impl Mm {
     pub fn mmap(&self, addr: u64, len: u64, prot: u32, flags: u32, file: Option<Arc<dyn Inode>>, off: u64, name: VmaName) -> KResult<u64> {
         if len == 0 { return Err(EINVAL) }
         let len = (len + 4095) & !4095;
-        let mut inner = self.inner.lock();
+        let mut inner = self.inner.write();
         let start = if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 {
             if addr & 4095 != 0 || addr + len > USER_END { return Err(EINVAL) }
             if flags & MAP_FIXED_NOREPLACE != 0 && !is_free(&inner.vmas, addr, addr + len) { return Err(EEXIST) }
@@ -363,7 +363,7 @@ impl Mm {
         if addr & 4095 != 0 || len == 0 || addr >= USER_END { return Err(EINVAL) }
         let len = len.checked_add(4095).ok_or(EINVAL)? & !4095;
         if len > USER_END - addr { return Err(EINVAL) }
-        let mut inner = self.inner.lock();
+        let mut inner = self.inner.write();
         self.unmap_locked(&mut inner, addr, len);
         Ok(())
     }
@@ -406,7 +406,7 @@ impl Mm {
         let len = len.checked_add(4095).ok_or(ENOMEM)? & !4095;
         if len > USER_END - start { return Err(ENOMEM) }
         let end = start + len;
-        let mut inner = self.inner.lock();
+        let mut inner = self.inner.write();
         // must be fully mapped
         let mut a = start;
         while a < end {
@@ -449,7 +449,7 @@ impl Mm {
     }
 
     pub fn brk(&self, new: u64) -> u64 {
-        let mut inner = self.inner.lock();
+        let mut inner = self.inner.write();
         let cur = inner.brk;
         if new == 0 || new < inner.brk_start { return cur }
         let old_end = (cur + 4095) & !4095;
@@ -470,9 +470,147 @@ impl Mm {
     }
 
     /// Handle a fault at `addr`. Returns Err(EFAULT) if it is a real SIGSEGV.
+    /// On SMP, allocates & zeroes 2 MiB THP / 4 KiB anon pages and copies COW
+    /// pages OUTSIDE `Mm::inner` so multiple threads in the same address space
+    /// zero/copy memory in parallel instead of serializing behind `Mm::inner`.
     pub fn fault(&self, addr: u64, write: bool, exec: bool) -> KResult<()> {
-        let mut inner = self.inner.lock();
+        if smp::online_cpus() > 1 {
+            if let Some(res) = self.fault_smp_prepare(addr, write, exec) {
+                return res;
+            }
+        }
+        let mut inner = self.inner.write();
         self.fault_locked(&mut inner, addr, write, exec)
+    }
+
+    /// Speculatively prepare (allocate + zero/copy) a page OUTSIDE `Mm::inner`
+    /// on SMP, then re-verify under `Mm::inner.write()` and install.
+    /// Returns `Some(KResult)` if handled, or `None` to fall back to `fault_locked`.
+    #[inline(never)]
+    fn fault_smp_prepare(&self, addr: u64, write: bool, exec: bool) -> Option<KResult<()>> {
+        let page = addr & !4095;
+        enum Prep { Huge(u64), Anon4k, Cow(u64, usize) }
+        let prep = {
+            let r = self.inner.read();
+            let vma = find_vma(&r.vmas, addr)?;
+            if write && vma.prot & PROT_WRITE == 0 { return Some(Err(EACCES)) }
+            if exec && vma.prot & PROT_EXEC == 0 { return Some(Err(EACCES)) }
+            if vma.prot == 0 { return Some(Err(EACCES)) }
+            if write && vma.file.is_none() && !vma.shared() && vma.flags & MAP_GROWSDOWN == 0 {
+                let h = page & !(HUGE - 1);
+                if h >= vma.start && h + HUGE <= vma.end {
+                    let pde_empty = paging::pde(self.pml4, h, false).map(|p| *p == 0).unwrap_or(true);
+                    if pde_empty {
+                        Some(Prep::Huge(h))
+                    } else { None }
+                } else { None }
+            } else { None }
+            .or_else(|| {
+                // Read-only PTE probe: never call `paging::walk` under `.read()`
+                // because `walk()` splits huge PDEs!
+                let pte_val = match paging::pde(self.pml4, page, false) {
+                    Some(pde) => {
+                        let d = *pde;
+                        if d & P == 0 {
+                            0
+                        } else if d & PS != 0 {
+                            return None; // huge page present -> handle under `.write()`
+                        } else {
+                            table(d & ADDR_MASK)[((page >> 12) & 511) as usize]
+                        }
+                    }
+                    None => 0,
+                };
+                if pte_val & P != 0 {
+                    if write && pte_val & W == 0 && !vma.shared() {
+                        let old_pfn = ((pte_val & ADDR_MASK) >> 12) as usize;
+                        if old_pfn == zero_pfn() || frame::refcount(old_pfn) > 1 {
+                            frame::get(old_pfn);
+                            return Some(Prep::Cow(pte_val, old_pfn));
+                        }
+                    }
+                    None
+                } else if vma.file.is_none() && (write || vma.shared()) {
+                    Some(Prep::Anon4k)
+                } else {
+                    None
+                }
+            })
+        }?;
+
+        match prep {
+            Prep::Huge(h) => {
+                let pfn = frame::alloc_huge()?;
+                let w = self.inner.write();
+                if let Some(vma) = find_vma(&w.vmas, addr) {
+                    if write && vma.prot & PROT_WRITE != 0 && vma.file.is_none() && !vma.shared()
+                        && vma.flags & MAP_GROWSDOWN == 0 && h >= vma.start && h + HUGE <= vma.end
+                    {
+                        if let Some(pde) = paging::pde(self.pml4, h, true) {
+                            if *pde == 0 {
+                                *pde = ((pfn as u64) << 12) | pte_flags(vma.prot, true) | PS;
+                                return Some(Ok(()));
+                            }
+                        }
+                    }
+                }
+                drop(w);
+                frame::put_huge(pfn);
+                None
+            }
+            Prep::Anon4k => {
+                let np = frame::alloc_zeroed()?;
+                let w = self.inner.write();
+                if let Some(vma) = find_vma(&w.vmas, addr) {
+                    if vma.file.is_none() && (write || vma.shared())
+                        && (!write || vma.prot & PROT_WRITE != 0) && vma.prot != 0
+                    {
+                        if let Some(pte) = paging::walk(self.pml4, page, true) {
+                            if *pte & P == 0 {
+                                *pte = ((np as u64) << 12) | pte_flags(vma.prot, true);
+                                return Some(Ok(()));
+                            }
+                        }
+                    }
+                }
+                drop(w);
+                frame::put(np);
+                None
+            }
+            Prep::Cow(expected_e, old_pfn) => {
+                let np = if old_pfn == zero_pfn() {
+                    match frame::alloc_zeroed() { Some(p) => p, None => { frame::put(old_pfn); return Some(Err(ENOMEM)) } }
+                } else {
+                    match frame::alloc_page() {
+                        Some(p) => {
+                            unsafe { core::ptr::copy_nonoverlapping(page_ptr(old_pfn), page_ptr(p), PAGE_SIZE) };
+                            p
+                        }
+                        None => { frame::put(old_pfn); return Some(Err(ENOMEM)) }
+                    }
+                };
+                let w = self.inner.write();
+                if let Some(vma) = find_vma(&w.vmas, addr) {
+                    if write && vma.prot & PROT_WRITE != 0 && !vma.shared() {
+                        if let Some(pte) = paging::walk(self.pml4, page, false) {
+                            if *pte == expected_e {
+                                *pte = ((np as u64) << 12) | pte_flags(vma.prot, true);
+                                unsafe { cpu::invlpg(page) };
+                                self.shootdown_others(page, page + 4096);
+                                drop(w);
+                                frame::put(old_pfn); // PTE's old ref
+                                frame::put(old_pfn); // our speculative ref
+                                return Some(Ok(()));
+                            }
+                        }
+                    }
+                }
+                drop(w);
+                frame::put(np);
+                frame::put(old_pfn);
+                None
+            }
+        }
     }
 
     fn fault_locked(&self, inner: &mut MmInner, addr: u64, write: bool, exec: bool) -> KResult<()> {
@@ -558,7 +696,7 @@ impl Mm {
 
     /// Write bytes into this (not necessarily active) address space, faulting pages in.
     pub fn write_bytes(&self, mut addr: u64, mut data: &[u8]) -> KResult<()> {
-        let mut inner = self.inner.lock();
+        let mut inner = self.inner.write();
         while !data.is_empty() {
             let page = addr & !4095;
             let off = (addr & 4095) as usize;
@@ -581,9 +719,40 @@ impl Mm {
         Ok(())
     }
 
+    /// Drop private anonymous pages in `[start, start + len)` (for `MADV_DONTNEED`)
+    /// with SMP gather-then-free + remote TLB shootdown.
+    pub fn dontneed(&self, start: u64, len: u64) {
+        let end = start.saturating_add((len + 4095) & !4095).min(USER_END);
+        let inner = self.inner.write();
+        let mut a = start;
+        let mut flushed = 0usize;
+        let mut gather = GatherFree::new();
+        while a < end {
+            if let Some(v) = find_vma(&inner.vmas, a) {
+                if v.file.is_none() && v.flags & MAP_SHARED == 0 {
+                    if let Some(pte) = paging::walk(self.pml4, a, false) {
+                        let e = *pte;
+                        if e & P != 0 {
+                            *pte = 0;
+                            gather.push(((e & ADDR_MASK) >> 12) as usize);
+                            if flushed < 4 { unsafe { cpu::invlpg(a) }; }
+                            flushed += 1;
+                        }
+                    }
+                }
+            }
+            a += 4096;
+        }
+        if flushed >= 4 { flush_all(); }
+        if flushed > 0 {
+            self.shootdown_others(start, end);
+            gather.free_all();
+        }
+    }
+
     /// Return `(vsize_pages, rss_pages)` for `/proc/pid/status`, `statm`, and `getrusage`.
     pub fn mem_stats(&self) -> (usize, usize) {
-        let inner = self.inner.lock();
+        let inner = self.inner.read();
         let vsize: usize = inner.vmas.values().map(|v| ((v.end - v.start) / 4096) as usize).sum();
         let mut rss = 0usize;
         let l4 = table(self.pml4);
@@ -610,7 +779,7 @@ impl Mm {
     /// Read bytes from this address space (for /proc/pid/cmdline etc).
     pub fn read_bytes(&self, mut addr: u64, len: usize) -> Vec<u8> {
         let mut out = Vec::new();
-        let _inner = self.inner.lock();
+        let _inner = self.inner.read();
         while out.len() < len {
             let page = addr & !4095;
             let off = (addr & 4095) as usize;

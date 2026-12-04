@@ -54,21 +54,7 @@ pub fn sys_madvise(addr: u64, len: u64, advice: u32) -> R {
     if !matches!(advice, 0..=25 | 100..=103) { return Err(EINVAL) }
     // MADV_DONTNEED on private anonymous memory: drop pages so they read back as zero
     if advice == 4 {
-        let mm = current().mm();
-        let end = addr + ((len + 4095) & !4095);
-        let inner = mm.inner.lock();
-        let mut a = addr;
-        while a < end {
-            if let Some(v) = mm.find(&inner, a) {
-                if v.file.is_none() && v.flags & MAP_SHARED == 0 {
-                    if let Some(pte) = paging::walk(mm.pml4, a, false) {
-                        let e = *pte;
-                        if e & paging::P != 0 { *pte = 0; crate::mm::frame::put(((e & paging::ADDR_MASK) >> 12) as usize); unsafe { crate::arch::cpu::invlpg(a) }; }
-                    }
-                }
-            }
-            a += 4096;
-        }
+        current().mm_ref().dontneed(addr, len);
     }
     Ok(0)
 }
@@ -79,7 +65,7 @@ pub fn sys_mincore(addr: u64, len: u64, vec: u64) -> R {
     let mm = current().mm();
     let mut out = alloc::vec![0u8; n as usize];
     {
-        let inner = mm.inner.lock();
+        let inner = mm.inner.write();
         for i in 0..n {
             let a = addr + i * 4096;
             if mm.find(&inner, a).is_none() { return Err(ENOMEM) }
@@ -104,11 +90,11 @@ pub fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_addr: u6
         if new_len < old_len { mm.munmap(old + new_len, old_len - new_len)?; }
         return Ok(old as i64);
     }
-    let vma = { let inner = mm.inner.lock(); mm.find(&inner, old).ok_or(EFAULT)? };
+    let vma = { let inner = mm.inner.read(); mm.find(&inner, old).ok_or(EFAULT)? };
     if old + old_len > vma.end { return Err(EFAULT) }
     // grow in place?
     {
-        let mut inner = mm.inner.lock();
+        let mut inner = mm.inner.write();
         let free = inner.vmas.range(old + old_len..old + new_len).next().is_none() && old + new_len <= crate::mm::USER_END;
         if free && vma.end == old + old_len {
             inner.vmas.get_mut(&vma.start).unwrap().end = old + new_len;
@@ -120,7 +106,7 @@ pub fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_addr: u6
     let pgoff_bytes = (vma.pgoff + (old - vma.start) / 4096) * 4096;
     let na = mm.mmap(0, new_len, vma.prot, vma.flags | MAP_PRIVATE * 0, vma.file.clone(), pgoff_bytes, vma.name)?;
     {
-        let _inner = mm.inner.lock();
+        let _inner = mm.inner.write();
         for i in 0..old_len / 4096 {
             let src = old + i * 4096;
             if let Some(pte) = paging::walk(mm.pml4, src, false) {

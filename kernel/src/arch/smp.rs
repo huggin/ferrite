@@ -132,6 +132,9 @@ unsafe extern "C" {
 static CPUS: [AtomicPtr<gdt::PerCpu>; MAX_CPUS] = [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_CPUS];
 static APIC_IDS: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
 static ONLINE_CPUS: AtomicU32 = AtomicU32::new(1);
+static P_CORE_MASK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static E_CORE_MASK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static HAS_MWAIT: AtomicBool = AtomicBool::new(false);
 static AP_ACK: AtomicU32 = AtomicU32::new(0);
 static SMP_SCHED_READY: AtomicBool = AtomicBool::new(false);
 static PANICKING: AtomicBool = AtomicBool::new(false);
@@ -143,6 +146,15 @@ pub fn is_panicking() -> bool { PANICKING.load(Ordering::Relaxed) }
 
 #[inline(always)]
 pub fn online_cpus() -> u32 { ONLINE_CPUS.load(Ordering::Acquire) }
+
+#[inline(always)]
+pub fn p_core_mask() -> u64 { P_CORE_MASK.load(Ordering::Relaxed) }
+
+#[inline(always)]
+pub fn e_core_mask() -> u64 { E_CORE_MASK.load(Ordering::Relaxed) }
+
+#[inline(always)]
+pub fn has_mwait() -> bool { HAS_MWAIT.load(Ordering::Relaxed) }
 
 #[inline(always)]
 pub fn online_mask() -> u64 {
@@ -221,6 +233,9 @@ pub fn init_cpu_local(cpu_id: u32) {
     syscall::init();
     gdt::percpu().core_type = detect_core_type();
     if cpu_id == 0 {
+        if c1 & (1 << 3) != 0 {
+            HAS_MWAIT.store(true, Ordering::Relaxed);
+        }
         if b7 & (1 << 1) != 0 {
             HAS_TSC_ADJUST.store(true, Ordering::Relaxed);
             BSP_TSC_ADJUST.store(unsafe { cpu::rdmsr(cpu::MSR_TSC_ADJUST) as i64 }, Ordering::Relaxed);
@@ -353,18 +368,21 @@ pub fn init(madt_apic_ids: &[u32]) {
     let online = online_cpus();
     let total = (nap + 1) as u32;
     let (mut p_cores, mut e_cores, mut uniform) = (0u32, 0u32, 0u32);
+    let (mut p_mask, mut e_mask) = (0u64, 0u64);
     for i in 0..total as usize {
         let p = CPUS[i].load(Ordering::Acquire);
         if !p.is_null() {
             match unsafe { (*p).core_type } {
-                0x40 => p_cores += 1,
-                0x20 => e_cores += 1,
+                0x40 => { p_cores += 1; p_mask |= 1u64 << i; }
+                0x20 => { e_cores += 1; e_mask |= 1u64 << i; }
                 _ => uniform += 1,
             }
         }
     }
+    P_CORE_MASK.store(p_mask, Ordering::Release);
+    E_CORE_MASK.store(e_mask, Ordering::Release);
     crate::println!(
-        "ferrite: smp: {}/{} CPUs online ({} P-core, {} E-core, {} uniform)",
-        online, total, p_cores, e_cores, uniform
+        "ferrite: smp: {}/{} CPUs online ({} P-core, {} E-core, {} uniform, mwait={})",
+        online, total, p_cores, e_cores, uniform, has_mwait()
     );
 }

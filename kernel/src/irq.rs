@@ -92,7 +92,8 @@ pub fn set_deadline(tsc: u64) { unsafe { wrmsr(MSR_TSC_DEADLINE, tsc) } }
 
 /// MSI/MSI-X vectors: 56..=63 (32..=55 belong to the IOAPIC's 24 GSIs).
 pub const MSI_FIRST: u8 = 56;
-static MSI: [core::sync::atomic::AtomicUsize; 8] = [const { core::sync::atomic::AtomicUsize::new(0) }; 8];
+pub const MSI_COUNT: usize = 8;
+static MSI: [core::sync::atomic::AtomicUsize; MSI_COUNT] = [const { core::sync::atomic::AtomicUsize::new(0) }; MSI_COUNT];
 
 /// Claim a free MSI vector that calls `handler` (in interrupt context, before EOI).
 pub fn alloc_msi(handler: fn()) -> Option<u8> {
@@ -103,8 +104,22 @@ pub fn alloc_msi(handler: fn()) -> Option<u8> {
     None
 }
 
+/// Release a previously allocated MSI vector.
+pub fn free_msi(vec: u8) {
+    if vec >= MSI_FIRST && ((vec - MSI_FIRST) as usize) < MSI_COUNT {
+        MSI[(vec - MSI_FIRST) as usize].store(0, core::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Address/data pair that delivers `vec` to this CPU (edge, fixed delivery).
 pub fn msi_message(vec: u8) -> (u64, u32) { (0xFEE0_0000 | ((apic_id() as u64 & 0xff) << 12), vec as u32) }
+
+/// Address/data pair that delivers `vec` to a specific logical `cpu_id`
+/// (for SMP Stage 6 MSI-X interrupt affinity: GPU RM / multi-queue NIC).
+pub fn msi_message_cpu(vec: u8, cpu_id: usize) -> (u64, u32) {
+    let dest = crate::arch::smp::apic_id_of(cpu_id) as u64;
+    (0xFEE0_0000 | ((dest & 0xff) << 12), vec as u32)
+}
 
 pub fn dispatch(vec: u8) {
     match vec {

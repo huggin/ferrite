@@ -40,7 +40,7 @@ fn key(addr: u64, private: bool) -> KResult<(u64, u64)> {
     // shared: physical address so different mappings meet (walk under mm.inner lock for SMP safety)
     let _ = uaccess::read::<u32>(addr)?; // fault it in
     let mm = cur.mm_ref();
-    let _g = mm.inner.lock();
+    let _g = mm.inner.read();
     let pte = paging::walk(mm.pml4, addr & !4095, false).ok_or(EFAULT)?;
     if *pte & paging::P == 0 { return Err(EFAULT) }
     Ok((0, (*pte & paging::ADDR_MASK) | (addr & 4095)))

@@ -1,6 +1,6 @@
-//! SMP scheduler with per-CPU run queues, work-stealing, cache-warm idle
-//! placement, lock-free `cas_state` + `on_cpu` wakeup handoff, EEVDF-style
-//! `RUN_TO_PARITY` (`MIN_RUN_NS`), and tickless per-CPU preemption slices.
+//! SMP scheduler with per-CPU run queues, work-stealing, hybrid P/E-core ITMT
+//! placement, `TIF_POLLING_NRFLAG` / `MWAIT` IPI-less idle wakeups, zero-atomic
+//! UP fast path, EEVDF `RUN_TO_PARITY`, and tickless per-CPU preemption slices.
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use core::arch::global_asm;
@@ -17,6 +17,10 @@ pub const WAKEUP_GRAN_NS: u64 = 1_000_000;
 /// Minimum runtime after a task is picked before wakeup preemption fires
 /// (Linux EEVDF `RUN_TO_PARITY`); ping-pong wakers still switch immediately on block.
 pub const MIN_RUN_NS: u64 = 750_000;
+/// Adaptive idle poll duration (Linux `cpuidle` poll / `TIF_POLLING_NRFLAG`)
+/// before entering `hlt` on SMP: avoids KVM `HLT` + APIC ICR IPI VM-exits on
+/// rapid cross-CPU ping-pong wakeups (~4 us).
+const IDLE_POLL_NS: u64 = 4_000;
 
 struct RunQueue { q: VecDeque<Arc<Task>> }
 static RQS: [CachePadded<SpinLock<RunQueue>>; smp::MAX_CPUS] =
@@ -24,8 +28,11 @@ static RQS: [CachePadded<SpinLock<RunQueue>>; smp::MAX_CPUS] =
 /// Bitmask of CPUs whose local run queue currently has >= 1 runnable task.
 static RQ_NONEMPTY: AtomicU64 = AtomicU64::new(0);
 static MIN_VRUNTIME: AtomicU64 = AtomicU64::new(0);
-/// Bitmask of CPUs currently halted (or about to halt) in `idle_loop()`.
+/// Bitmask of CPUs currently idle (polling or halted) in `idle_loop()`.
 static IDLE_CPUS: AtomicU64 = AtomicU64::new(0);
+/// Bitmask of idle CPUs actively polling `PerCpu::need_resched` (or in `MWAIT`):
+/// wakers write `need_resched = true` and skip the expensive APIC ICR IPI!
+static POLLING_CPUS: AtomicU64 = AtomicU64::new(0);
 
 #[inline(always)]
 pub fn is_fpu_owner(t: &Task) -> bool {
@@ -139,27 +146,40 @@ fn switch_bases_noirq(next: &Task) {
 #[inline(always)] pub fn need_resched() -> bool { gdt::need_resched() }
 #[inline(always)] pub fn min_vruntime() -> u64 { MIN_VRUNTIME.load(Ordering::Relaxed) }
 
-/// Choose target CPU for a waking or migrated task:
-/// 1) cache-warm `last_cpu` if idle and allowed;
-/// 2) any other idle allowed CPU;
-/// 3) `my_cpu` if allowed (zero remote RQ lock bounce);
-/// 4) `last_cpu` if allowed, else lowest allowed online CPU.
-/// Returns `(target_cpu, was_idle)`.
+/// Wake remote CPU `target`: sets `target`'s `PerCpu::need_resched` first (wakes
+/// `POLLING_CPUS` / `MWAIT` CPUs in ~20 ns with ZERO IPI), falling back to an
+/// x2APIC `RESCHED_VEC` IPI only if `target` is not actively polling (Dekker).
+#[inline]
+fn kick_cpu(target: usize) {
+    let tbit = 1u64 << target;
+    unsafe { (*smp::percpu_of(target)).need_resched.store(true, Ordering::SeqCst); }
+    if (POLLING_CPUS.load(Ordering::SeqCst) & tbit) == 0 {
+        crate::irq::send_ipi(smp::apic_id_of(target), crate::irq::RESCHED_VEC);
+    }
+}
+
+/// Choose target CPU for a waking or migrated task in Intel ITMT order:
+/// 1) cache-warm `last_cpu` if idle and P-core (or uniform);
+/// 2) any idle P-core (on hybrid P/E CPUs);
+/// 3) any idle allowed CPU (E-core or uniform);
+/// 4) `my_cpu` if allowed (zero remote RQ lock bounce), else `last_cpu` / first allowed.
 #[inline]
 fn pick_target_cpu(t: &Task, my_cpu: usize) -> (usize, bool) {
-    if smp::online_cpus() <= 1 { return (0, false) }
     let online = smp::online_mask();
     let aff = t.cpu_affinity.load(Ordering::Relaxed) & online;
     let aff = if aff == 0 { online } else { aff };
     let last = t.last_cpu.load(Ordering::Relaxed) as usize;
     let idle = IDLE_CPUS.load(Ordering::Acquire) & aff;
     if idle != 0 {
-        let target = if last < smp::MAX_CPUS && (idle & (1u64 << last)) != 0 {
+        let p_mask = smp::p_core_mask();
+        let idle_p = idle & p_mask;
+        let pool = if idle_p != 0 { idle_p } else { idle };
+        let target = if last < smp::MAX_CPUS && (pool & (1u64 << last)) != 0 {
             last
-        } else if (idle & (1u64 << my_cpu)) != 0 {
+        } else if (pool & (1u64 << my_cpu)) != 0 {
             my_cpu
         } else {
-            idle.trailing_zeros() as usize
+            pool.trailing_zeros() as usize
         };
         IDLE_CPUS.fetch_and(!(1u64 << target), Ordering::AcqRel);
         return (target, true);
@@ -217,7 +237,6 @@ fn try_steal(my_cpu: usize) -> Option<Arc<Task>> {
     let my_bit = 1u64 << my_cpu;
     let mask = RQ_NONEMPTY.load(Ordering::Acquire) & !my_bit;
     if mask == 0 { return None }
-    // Round-robin start offset so idle CPUs don't all probe CPU 0 first.
     for step in 1..ncpus {
         let v = (my_cpu + step) % ncpus;
         if (mask & (1u64 << v)) == 0 { continue }
@@ -305,22 +324,59 @@ pub fn start_aps(
     smp::release_aps();
 }
 
-/// Make a sleeping or new task runnable using a lock-free `on_cpu` + `cas_state`
-/// claim before acquiring only the target CPU's run queue lock.
+/// Make a sleeping or new task runnable. Uses a zero-extra-atomic UP fast path
+/// when `online_cpus() == 1`, and lock-free `cas_state` + `on_cpu` + per-CPU RQ
+/// placement on SMP.
 pub fn wake(t: &Arc<Task>) {
     let _s = crate::prof::span(crate::prof::P::Wake);
-    // Atomically claim the Sleeping/New -> Runnable transition before touching
-    // any per-CPU RQ so two concurrent wakers can never double-enqueue `t`.
+    if smp::online_cpus() <= 1 {
+        let mut rq = RQS[0].0.lock();
+        let s = t.state();
+        if s != State::Sleeping && s != State::New { return }
+        let cur = super::current();
+        if core::ptr::eq(&**t, cur) {
+            t.set_state(State::Running);
+            return;
+        }
+        let pc = gdt::percpu();
+        let cur_is_idle = core::ptr::eq(cur, pc.idle as *const Task);
+        let now = crate::time::now();
+        let cur_vr = if cur_is_idle {
+            MIN_VRUNTIME.load(Ordering::Relaxed)
+        } else {
+            cur.vruntime.load(Ordering::Relaxed)
+                .saturating_add(now.saturating_sub(cur.last_sched_in.load(Ordering::Relaxed)))
+        };
+        let vr = if s == State::New {
+            cur_vr
+        } else {
+            let floor = MIN_VRUNTIME.load(Ordering::Relaxed).saturating_sub(SLICE_NS);
+            t.vruntime.load(Ordering::Relaxed).max(floor)
+        };
+        t.vruntime.store(vr, Ordering::Relaxed);
+        t.set_state(State::Runnable);
+        rq.q.push_back(t.clone());
+        let qlen = rq.q.len();
+        let ran = now.saturating_sub(cur.last_sched_in.load(Ordering::Relaxed));
+        let wants = s == State::Sleeping && vr.saturating_add(WAKEUP_GRAN_NS) < cur_vr;
+        if cur_is_idle || (wants && ran >= MIN_RUN_NS) {
+            set_need_resched();
+        } else if wants {
+            crate::time::set_slice_end(now + (MIN_RUN_NS - ran));
+        } else if qlen == 1 {
+            crate::time::set_slice_end(now + SLICE_NS);
+        }
+        return;
+    }
+
+    // SMP path: atomically claim Sleeping/New -> Runnable before touching any RQ.
     let s = loop {
         let st = t.state();
         if st != State::Sleeping && st != State::New { return }
         let oc = t.on_cpu.load(Ordering::Acquire);
         if oc == ON_CPU_WAKE_PENDING { return }
         if oc == ON_CPU_ON {
-            // Task is still executing on a CPU (in wait_until before schedule(),
-            // or mid-switch before finish_switch). Hand off via WAKE_PENDING.
             if t.on_cpu.compare_exchange(ON_CPU_ON, ON_CPU_WAKE_PENDING, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                let _ = t.cas_state(State::Sleeping, State::Running);
                 return;
             }
             continue;
@@ -353,10 +409,8 @@ pub fn wake(t: &Arc<Task>) {
     let (target, was_idle) = pick_target_cpu(t, my_cpu);
     let qlen = rq_push(target, t.clone());
     if target != my_cpu {
-        // Always IPI if target was idle or its queue just became non-empty;
-        // harmless if target is already switching.
         if was_idle || qlen == 1 {
-            crate::irq::send_ipi(smp::apic_id_of(target), crate::irq::RESCHED_VEC);
+            kick_cpu(target);
         }
     } else {
         let ran = now.saturating_sub(cur.last_sched_in.load(Ordering::Relaxed));
@@ -383,22 +437,60 @@ extern "C" fn finish_switch() {
         drop(prev);
         return;
     }
+    if smp::online_cpus() <= 1 {
+        if prev.state() == State::Runnable {
+            let mut rq = RQS[0].0.lock();
+            rq.q.push_back(prev);
+            drop(rq);
+            if core::ptr::eq(pc.current as *const Task, pc.idle as *const Task) {
+                set_need_resched();
+            } else {
+                crate::time::set_slice_end(crate::time::now() + SLICE_NS);
+            }
+        }
+        return;
+    }
+    // SMP: `prev` is NEVER enqueued onto any RQ until we are off `prev`'s stack
+    // and `prev.on_cpu` has transitioned to `ON_CPU_OFF`. This prevents ABBA
+    // deadlocks where two CPUs each hold `prev.on_cpu == ON_CPU_ON` while
+    // spinning for the other's `on_cpu == ON_CPU_OFF`.
     prev.running_cpu.store(-1, Ordering::Relaxed);
-    let old = prev.on_cpu.swap(ON_CPU_OFF, Ordering::AcqRel);
-    if old == ON_CPU_WAKE_PENDING && prev.state() != State::Dead {
-        // A waker raced with us after schedule() decided `prev` was sleeping.
-        // Re-enqueue `prev` now that its stack/FPU/bases are safely saved.
-        let floor = MIN_VRUNTIME.load(Ordering::Relaxed).saturating_sub(SLICE_NS);
-        let vr = prev.vruntime.load(Ordering::Relaxed).max(floor);
-        prev.vruntime.store(vr, Ordering::Relaxed);
-        prev.set_state(State::Runnable);
+    let st = prev.state();
+    let (requeue, from_wake) = if st == State::Runnable {
+        prev.on_cpu.store(ON_CPU_OFF, Ordering::Release);
+        (true, false)
+    } else if st == State::Dead {
+        prev.on_cpu.store(ON_CPU_OFF, Ordering::Release);
+        (false, false)
+    } else {
+        match prev.on_cpu.compare_exchange(ON_CPU_ON, ON_CPU_OFF, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => (false, false),
+            Err(_) => {
+                // ON_CPU_WAKE_PENDING raced after schedule() checked on_cpu.
+                // Mark Runnable BEFORE releasing on_cpu so no second wake() can
+                // observe Sleeping + ON_CPU_OFF and double-enqueue `prev`.
+                let alive = prev.state() != State::Dead;
+                if alive { prev.set_state(State::Runnable); }
+                prev.on_cpu.store(ON_CPU_OFF, Ordering::Release);
+                (alive, true)
+            }
+        }
+    };
+    if requeue {
+        if from_wake {
+            let floor = MIN_VRUNTIME.load(Ordering::Relaxed).saturating_sub(SLICE_NS);
+            let vr = prev.vruntime.load(Ordering::Relaxed).max(floor);
+            prev.vruntime.store(vr, Ordering::Relaxed);
+        }
         let my_cpu = pc.cpu_id as usize;
         let (target, _) = pick_target_cpu(&prev, my_cpu);
         rq_push(target, prev);
         if target != my_cpu {
-            crate::irq::send_ipi(smp::apic_id_of(target), crate::irq::RESCHED_VEC);
-        } else {
+            kick_cpu(target);
+        } else if core::ptr::eq(pc.current as *const Task, pc.idle as *const Task) {
             set_need_resched();
+        } else {
+            crate::time::set_slice_end(crate::time::now() + SLICE_NS);
         }
     }
 }
@@ -406,8 +498,6 @@ extern "C" fn finish_switch() {
 #[unsafe(no_mangle)]
 extern "C" fn finish_task_entry(f: &mut crate::arch::trap::TrapFrame) {
     finish_switch();
-    // Handle any signal queued before this new thread's first user return (e.g.
-    // de_thread/exit_group SIGKILL) as well as deferred FPU load.
     super::exit_to_user_fast(f, false, false);
 }
 
@@ -417,6 +507,7 @@ pub fn schedule() {
     let pc = gdt::percpu();
     pc.need_resched.store(false, Ordering::Relaxed);
     let now_ns = crate::time::now();
+    let is_smp = smp::online_cpus() > 1;
     let my_cpu = pc.cpu_id as usize;
     let my_bit = 1u64 << my_cpu;
     let prev_ptr = pc.current as *const Task;
@@ -424,62 +515,102 @@ pub fn schedule() {
     let idle = pc.idle as *const Task;
     let prev_is_idle = core::ptr::eq(prev_ptr, idle);
 
-    let mut migrate_prev: Option<(usize, Arc<Task>)> = None;
-    let mut rq = RQS[my_cpu].0.lock();
+    let mut prev_runnable = false;
+    let mut prev_allowed = true;
+    let mut prev_vr = u64::MAX;
     if !prev_is_idle {
         let last = prev.last_sched_in.load(Ordering::Relaxed);
         let dt = now_ns.saturating_sub(last);
         prev.utime_ns.fetch_add(dt, Ordering::Relaxed);
-        prev.vruntime.fetch_add(dt, Ordering::Relaxed);
+        prev_vr = prev.vruntime.fetch_add(dt, Ordering::Relaxed).saturating_add(dt);
         prev.last_sched_in.store(now_ns, Ordering::Relaxed);
-        let was_woken = prev.on_cpu.swap(ON_CPU_ON, Ordering::AcqRel) == ON_CPU_WAKE_PENDING;
+        let was_woken = is_smp && prev.on_cpu.swap(ON_CPU_ON, Ordering::AcqRel) == ON_CPU_WAKE_PENDING;
         let st = prev.state();
         if (was_woken || st == State::Running) && st != State::Dead {
-            prev.set_state(State::Runnable);
-            let aff = prev.cpu_affinity.load(Ordering::Relaxed);
-            unsafe { Arc::increment_strong_count(prev_ptr); }
-            let arc = unsafe { Arc::from_raw(prev_ptr) };
-            if (aff & my_bit) != 0 {
-                rq.q.push_back(arc);
-                if rq.q.len() == 1 {
-                    RQ_NONEMPTY.fetch_or(my_bit, Ordering::Release);
-                }
-            } else {
-                // Affinity moved `prev` off `my_cpu`: push onto an allowed CPU after dropping local RQ.
-                let (dst, _) = pick_target_cpu(prev, my_cpu);
-                migrate_prev = Some((dst, arc));
-            }
+            prev_runnable = true;
+            prev_allowed = !is_smp || (prev.cpu_affinity.load(Ordering::Relaxed) & my_bit) != 0;
         }
     }
 
-    let picked = rq_pop_best(&mut rq, my_bit);
+    let mut rq = RQS[my_cpu].0.lock();
+    let picked = if prev_runnable && prev_allowed {
+        // Keep `prev` unless an allowed task in our local RQ has vruntime <= prev_vr.
+        let mut best_idx: Option<usize> = None;
+        let mut best_vr = prev_vr;
+        for (i, t) in rq.q.iter().enumerate() {
+            if is_smp && (t.cpu_affinity.load(Ordering::Relaxed) & my_bit) == 0 { continue }
+            let vr = t.vruntime.load(Ordering::Relaxed);
+            if best_idx.is_none() {
+                if vr <= best_vr { best_vr = vr; best_idx = Some(i); }
+            } else if vr < best_vr {
+                best_vr = vr; best_idx = Some(i);
+            }
+        }
+        best_idx.map(|i| rq.q.remove(i).unwrap())
+    } else if !is_smp {
+        if rq.q.len() <= 1 {
+            rq.q.pop_front()
+        } else {
+            let mut best_idx = 0;
+            let mut best_vr = rq.q[0].vruntime.load(Ordering::Relaxed);
+            for i in 1..rq.q.len() {
+                let vr = rq.q[i].vruntime.load(Ordering::Relaxed);
+                if vr < best_vr { best_vr = vr; best_idx = i; }
+            }
+            rq.q.remove(best_idx)
+        }
+    } else {
+        rq_pop_best(&mut rq, my_bit)
+    };
     let more = !rq.q.is_empty();
-    if !more {
+    if is_smp && !more {
         RQ_NONEMPTY.fetch_and(!my_bit, Ordering::Release);
     }
     if let Some(ref n) = picked {
         let mut mv = n.vruntime.load(Ordering::Relaxed);
+        if prev_runnable { mv = mv.min(prev_vr); }
+        for t in rq.q.iter() { mv = mv.min(t.vruntime.load(Ordering::Relaxed)); }
+        let old_mv = MIN_VRUNTIME.load(Ordering::Relaxed);
+        if mv > old_mv { MIN_VRUNTIME.store(mv, Ordering::Relaxed); }
+    } else if prev_runnable && prev_allowed {
+        let mut mv = prev_vr;
         for t in rq.q.iter() { mv = mv.min(t.vruntime.load(Ordering::Relaxed)); }
         let old_mv = MIN_VRUNTIME.load(Ordering::Relaxed);
         if mv > old_mv { MIN_VRUNTIME.store(mv, Ordering::Relaxed); }
     }
     drop(rq);
 
-    if let Some((dst, arc)) = migrate_prev {
-        rq_push(dst, arc);
-        crate::irq::send_ipi(smp::apic_id_of(dst), crate::irq::RESCHED_VEC);
+    // Fast path: keep running `prev` without switching stacks or touching RQS.
+    if picked.is_none() && prev_runnable && prev_allowed {
+        prev.set_state(State::Running);
+        crate::time::set_slice_end(if more { now_ns + SLICE_NS } else { u64::MAX });
+        if more && is_smp {
+            let idle_peers = IDLE_CPUS.load(Ordering::Acquire) & !my_bit;
+            if idle_peers != 0 {
+                let p_peers = idle_peers & smp::p_core_mask();
+                let target = (if p_peers != 0 { p_peers } else { idle_peers }).trailing_zeros() as usize;
+                IDLE_CPUS.fetch_and(!(1u64 << target), Ordering::AcqRel);
+                kick_cpu(target);
+            }
+        }
+        cpu::irq_restore(irq);
+        return;
     }
 
     let next: Arc<Task> = match picked {
         Some(n) => n,
-        None => match try_steal(my_cpu) {
-            Some(n) => n,
-            None => unsafe { Arc::increment_strong_count(idle); Arc::from_raw(idle) },
+        None => if is_smp {
+            match try_steal(my_cpu) {
+                Some(n) => n,
+                None => unsafe { Arc::increment_strong_count(idle); Arc::from_raw(idle) },
+            }
+        } else {
+            unsafe { Arc::increment_strong_count(idle); Arc::from_raw(idle) }
         },
     };
 
     let next_is_idle = core::ptr::eq(Arc::as_ptr(&next), idle);
-    crate::time::set_slice_end(if more && !next_is_idle { now_ns + SLICE_NS } else { u64::MAX });
+    crate::time::set_slice_end(if (more || prev_runnable) && !next_is_idle { now_ns + SLICE_NS } else { u64::MAX });
 
     if core::ptr::eq(Arc::as_ptr(&next), prev_ptr) {
         if !next_is_idle { next.set_state(State::Running); }
@@ -488,20 +619,27 @@ pub fn schedule() {
         return;
     }
 
+    // Mark `prev` Runnable so `finish_switch()` requeues it AFTER we switch
+    // off `prev`'s stack and clear `prev.on_cpu`!
+    if prev_runnable {
+        prev.set_state(State::Runnable);
+    }
+
     // If our local queue still has another runnable task and there is an idle
     // peer CPU, nudge it to steal work immediately.
-    if more && smp::online_cpus() > 1 {
+    if more && is_smp {
         let idle_peers = IDLE_CPUS.load(Ordering::Acquire) & !my_bit;
         if idle_peers != 0 {
-            let target = idle_peers.trailing_zeros() as usize;
+            let p_peers = idle_peers & smp::p_core_mask();
+            let target = (if p_peers != 0 { p_peers } else { idle_peers }).trailing_zeros() as usize;
             IDLE_CPUS.fetch_and(!(1u64 << target), Ordering::AcqRel);
-            crate::irq::send_ipi(smp::apic_id_of(target), crate::irq::RESCHED_VEC);
+            kick_cpu(target);
         }
     }
 
     // On SMP, flush `prev`'s live FPU and FS/GS bases to RAM BEFORE releasing
     // `prev.on_cpu` in `finish_switch`, so another CPU can safely resume `prev`.
-    if smp::online_cpus() > 1 && !prev_is_idle && prev.state() != State::Dead {
+    if is_smp && !prev_is_idle && prev.state() != State::Dead {
         unsafe {
             if core::ptr::eq(pc.fpu_owner as *const Task, prev_ptr) {
                 core::arch::asm!("xsaveopt64 [{}]", in(reg) prev.fpu_ptr(), in("eax") super::XCR0 as u32, in("edx") 0u32, options(nostack));
@@ -520,13 +658,14 @@ pub fn schedule() {
     let next_ptr = Arc::into_raw(next);
     let n = unsafe { &*next_ptr };
     if !next_is_idle {
-        // Wait until the previous CPU finishes saving `n`'s stack/FPU/bases.
-        while n.on_cpu.load(Ordering::Acquire) != ON_CPU_OFF {
-            cpu::pause();
+        if is_smp {
+            while n.on_cpu.load(Ordering::Acquire) != ON_CPU_OFF {
+                cpu::pause();
+            }
+            n.on_cpu.store(ON_CPU_ON, Ordering::Release);
+            n.running_cpu.store(my_cpu as i32, Ordering::Release);
+            n.last_cpu.store(my_cpu as u32, Ordering::Relaxed);
         }
-        n.on_cpu.store(ON_CPU_ON, Ordering::Release);
-        n.running_cpu.store(my_cpu as i32, Ordering::Release);
-        n.last_cpu.store(my_cpu as u32, Ordering::Relaxed);
         n.set_state(State::Running);
         n.last_sched_in.store(now_ns, Ordering::Relaxed);
         crate::mm::vm::switch_mm_noirq(n.mm_ref());
@@ -553,6 +692,9 @@ pub fn schedule() {
 }
 
 /// Idle loop for BSP and every AP.
+/// On UP: direct `sti; hlt`. On SMP: adaptive 4 us `TIF_POLLING_NRFLAG` (or
+/// bare-metal `MONITOR`/`MWAIT`) window so rapid cross-CPU wakeups skip APIC IPI
+/// & KVM `HLT` VM-exits, cleanly falling back to `sti; hlt` when quiet.
 pub fn idle_loop() -> ! {
     let my_cpu = gdt::cpu_id() as usize;
     let my_bit = 1u64 << my_cpu;
@@ -560,21 +702,22 @@ pub fn idle_loop() -> ! {
         if my_cpu == 0 && crate::inet::pending() { cpu::irq_enable(); crate::inet::softirq(); }
         cpu::irq_disable();
         if my_cpu == 0 && crate::inet::pending() { cpu::irq_enable(); continue }
-        let has_local = {
-            let rq = RQS[my_cpu].0.lock();
-            if rq.q.is_empty() {
-                false
+        if smp::online_cpus() <= 1 {
+            if RQS[0].0.lock().q.is_empty() {
+                unsafe { core::arch::asm!("sti; hlt", options(nomem, nostack)) };
             } else {
-                true
+                cpu::irq_enable();
+                schedule();
             }
-        };
-        if has_local {
+            continue;
+        }
+
+        if !RQS[my_cpu].0.lock().q.is_empty() {
             IDLE_CPUS.fetch_and(!my_bit, Ordering::AcqRel);
             cpu::irq_enable();
             schedule();
             continue;
         }
-        // Try stealing from a busy peer before halting.
         if let Some(stolen) = try_steal(my_cpu) {
             IDLE_CPUS.fetch_and(!my_bit, Ordering::AcqRel);
             rq_push(my_cpu, stolen);
@@ -582,14 +725,49 @@ pub fn idle_loop() -> ! {
             schedule();
             continue;
         }
+
+        // Enter adaptive polling window (TIF_POLLING_NRFLAG) with IRQs enabled.
+        let pc = gdt::percpu();
+        IDLE_CPUS.fetch_or(my_bit, Ordering::SeqCst);
+        POLLING_CPUS.fetch_or(my_bit, Ordering::SeqCst);
+        cpu::irq_enable();
+
+        let mut woke = false;
+        if smp::has_mwait() {
+            // Bare-metal Intel C1 MWAIT on PerCpu::need_resched (hardware wakeup on write!)
+            let addr = &pc.need_resched as *const core::sync::atomic::AtomicBool as usize;
+            unsafe { core::arch::asm!("monitor", in("rax") addr, in("rcx") 0u64, in("rdx") 0u64, options(nostack)) };
+            if !pc.need_resched.load(Ordering::Acquire) && (RQ_NONEMPTY.load(Ordering::Acquire) & my_bit) == 0 {
+                unsafe { core::arch::asm!("mwait", in("rax") 0u64, in("rcx") 0u64, options(nostack)) };
+            }
+            woke = pc.need_resched.load(Ordering::Acquire) || (RQ_NONEMPTY.load(Ordering::Acquire) & my_bit) != 0;
+        } else {
+            let deadline = crate::time::now().saturating_add(IDLE_POLL_NS);
+            while crate::time::now() < deadline {
+                if pc.need_resched.load(Ordering::Acquire)
+                    || (RQ_NONEMPTY.load(Ordering::Acquire) & my_bit) != 0
+                    || (my_cpu == 0 && crate::inet::pending())
+                {
+                    woke = true;
+                    break;
+                }
+                cpu::pause();
+            }
+        }
+
+        cpu::irq_disable();
+        POLLING_CPUS.fetch_and(!my_bit, Ordering::SeqCst);
+        if woke || (my_cpu == 0 && crate::inet::pending()) {
+            IDLE_CPUS.fetch_and(!my_bit, Ordering::AcqRel);
+            cpu::irq_enable();
+            if my_cpu == 0 && crate::inet::pending() { crate::inet::softirq(); }
+            schedule();
+            continue;
+        }
+        // Dekker re-check after clearing POLLING_CPUS before halting.
         let empty = {
             let rq = RQS[my_cpu].0.lock();
-            if rq.q.is_empty() {
-                IDLE_CPUS.fetch_or(my_bit, Ordering::SeqCst);
-                true
-            } else {
-                false
-            }
+            rq.q.is_empty() && !pc.need_resched.load(Ordering::SeqCst)
         };
         if empty {
             unsafe { core::arch::asm!("sti; hlt", options(nomem, nostack)) };

@@ -62,7 +62,7 @@ pub fn map(mm: &Mm) -> KResult<u64> {
     let vdso = base + 4096;
     mm.mprotect(vdso, n * 4096, PROT_READ | PROT_EXEC)?;
     {
-        let mut inner = mm.inner.lock();
+        let mut inner = mm.inner.write();
         if let Some(v) = inner.vmas.get_mut(&vdso) { v.name = VmaName::Vdso; }
     }
     unsafe {
