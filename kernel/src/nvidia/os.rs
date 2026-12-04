@@ -17,10 +17,6 @@ use core::ffi::c_void;
 #[unsafe(no_mangle)] pub static mut os_imex_channel_is_supported: u8 = 0;
 #[unsafe(no_mangle)] pub static mut nvidia_caps_root: *mut c_void = core::ptr::null_mut();
 
-/// Registry parameters (NVreg_*): none set, the core uses its defaults.
-#[repr(C)] pub struct NvParm { name: *const u8, data: *mut u32 }
-unsafe impl Sync for NvParm {}
-#[unsafe(no_mangle)] pub static nv_parms: [NvParm; 1] = [NvParm { name: core::ptr::null(), data: core::ptr::null_mut() }];
 
 // ---- status codes ----
 pub type NvStatus = u32;
@@ -290,7 +286,6 @@ fn euid() -> u32 { if in_task() { crate::task::current().proc.creds().euid } els
 #[unsafe(no_mangle)] pub extern "C" fn os_is_init_ns() -> u8 { 1 }
 
 // ---- platform facts ----
-#[unsafe(no_mangle)] pub extern "C" fn os_registry_init() -> NvStatus { NV_OK }
 #[repr(C)] pub struct OsVersionInfo { major: u32, minor: u32, build: u32, version: *const u8, date: *const u8 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn os_get_version_info(v: *mut OsVersionInfo) -> NvStatus {
@@ -399,3 +394,18 @@ fn rw_wait(l: &RwLock, write: bool) {
 #[unsafe(no_mangle)] pub extern "C" fn os_cond_acquire_rwlock_write(p: *mut c_void) -> NvStatus { if rw_try(rw(p), true) { NV_OK } else { NV_ERR_TIMEOUT } }
 #[unsafe(no_mangle)] pub extern "C" fn os_release_rwlock_read(p: *mut c_void) { let l = rw(p); *l.st.lock() -= 1; l.wq.wake_all(); }
 #[unsafe(no_mangle)] pub extern "C" fn os_release_rwlock_write(p: *mut c_void) { let l = rw(p); *l.st.lock() = 0; l.wq.wake_all(); }
+
+// ---- process identity ----
+/// get_task_pid(current, PIDTYPE_TGID): a reference to the process's pid.
+/// ferrite has one pid namespace, so the reference is just the tgid on the
+/// heap; os_find_ns_pid reads it back, as pid_vnr does.
+#[unsafe(no_mangle)]
+pub extern "C" fn os_get_pid_info() -> *mut c_void { alloc::boxed::Box::into_raw(alloc::boxed::Box::new(os_get_current_process())) as *mut c_void }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn os_put_pid_info(p: *mut c_void) { if !p.is_null() { drop(unsafe { alloc::boxed::Box::from_raw(p as *mut u32) }) } }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn os_find_ns_pid(p: *mut c_void, ns_pid: *mut u32) -> NvStatus {
+    if p.is_null() || ns_pid.is_null() { return NV_ERR_INVALID_ARGUMENT }
+    unsafe { *ns_pid = *(p as *const u32) };
+    NV_OK
+}

@@ -28,4 +28,16 @@ fn nvidia(dir: &str, out: &str) {
         s += &format!(".section .rodata\n.Lnvname{i}: .asciz \"{sym}\"\n.text\n");
     }
     std::fs::write(format!("{out}/nv_stubs.s"), s).unwrap();
+
+    // Struct layouts from NVIDIA's own headers (see src/nvidia/layout.c).
+    let inc = format!("{dir}/../build/nvidia/src/kernel-open/common/inc");
+    let probe = format!("{out}/nv_layout_probe");
+    println!("cargo:rerun-if-changed={dir}/src/nvidia/layout.c");
+    let cc = std::env::var("HOST_CC").unwrap_or_else(|_| "cc".into());
+    let st = Command::new(&cc).args(["-DNVRM", "-DNV_DRM_FREEBSD_LKPI", "-DNVCPU_X86_64", "-I", &inc, "-o", &probe])
+        .arg(format!("{dir}/src/nvidia/layout.c")).env_remove("CFLAGS").status().expect("host cc for nvidia/layout.c");
+    assert!(st.success(), "nvidia/layout.c failed to compile");
+    let o = Command::new(&probe).output().expect("run nv_layout_probe");
+    assert!(o.status.success());
+    std::fs::write(format!("{out}/nv_layout.rs"), o.stdout).unwrap();
 }
