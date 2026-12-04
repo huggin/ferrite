@@ -1,0 +1,25 @@
+[package]
+name = "ferrite-loader"
+version = "0.1.0"
+edition = "2024"
+description = "UEFI loader that boots ferrite through its PVH entry point"
+
+# Standalone: not a member of the kernel workspace one directory up.
+[workspace]
+
+[[bin]]
+name = "ferrite-loader"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+uefi = { version = "0.41.0", features = ["alloc", "global_allocator", "panic_handler"] }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
