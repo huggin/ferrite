@@ -394,6 +394,19 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     ///
     /// # Panics
     /// Panics if the number of elements given exceeds the number of allocated elements.
+    /// ferrite: overwrite `data.len()` allocated elements starting `offset`
+    /// past the first allocated element.
+    pub fn write_allocated(&mut self, offset: usize, data: &[T])
+    where
+        T: Copy,
+    {
+        assert!(offset + data.len() <= self.length);
+        let start = self.get_idx(offset);
+        let first = cmp::min(data.len(), self.capacity() - start);
+        self.storage[start..start + first].copy_from_slice(&data[..first]);
+        self.storage[..data.len() - first].copy_from_slice(&data[first..]);
+    }
+
     pub fn dequeue_allocated(&mut self, count: usize) {
         assert!(count <= self.len());
         self.length -= count;

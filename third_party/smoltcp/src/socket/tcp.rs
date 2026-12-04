@@ -460,6 +460,37 @@ pub enum CongestionControl {
     Cubic,
 }
 
+/// ferrite: receive without a copy. `take` is offered the payload of a large
+/// in-order segment while it still sits in the NIC's receive buffer; if it
+/// returns a token, that buffer stays valid and unchanged until
+/// `release(token)`, and the socket reads the payload in place instead of
+/// copying it into `rx_buffer` (whose bytes for that range stay reserved and
+/// unread, so window and ACK accounting is unchanged).
+pub struct LoanHooks {
+    pub take: fn(&[u8]) -> Option<usize>,
+    pub release: fn(usize),
+}
+impl fmt::Debug for LoanHooks {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("LoanHooks") }
+}
+/// Segments shorter than this are copied: a loan pins a whole NIC buffer.
+const LOAN_MIN: usize = 16 * 1024;
+/// Per socket, so one slow reader cannot pin every spare NIC buffer.
+const LOAN_MAX: usize = 32;
+#[derive(Debug, Clone, Copy, Default)]
+struct Loan { start: u64, len: usize, ptr: usize, token: usize }
+/// Loans in stream order. Kept on the heap: the socket itself is moved
+/// around on kernel stacks, which must stay small.
+#[derive(Debug, Default)]
+struct Loans { q: alloc::collections::VecDeque<Loan> }
+impl Loans {
+    const fn new() -> Self { Loans { q: alloc::collections::VecDeque::new() } }
+    fn len(&self) -> usize { self.q.len() }
+    fn get(&self, i: usize) -> Option<Loan> { self.q.get(i).copied() }
+    fn push(&mut self, l: Loan) { self.q.push_back(l) }
+    fn pop(&mut self) -> Option<Loan> { self.q.pop_front() }
+}
+
 /// A Transmission Control Protocol socket.
 ///
 /// A TCP socket may passively listen for connections or actively connect to another endpoint.
@@ -525,6 +556,11 @@ pub struct Socket<'a> {
     /// ferrite: receive capacity the window scale is chosen for, when the
     /// socket will get bigger buffers after the handshake (`swap_buffers`).
     win_cap: usize,
+    /// ferrite: received segments still in NIC buffers (`LoanHooks`).
+    loans: Loans,
+    loan_hooks: Option<&'static LoanHooks>,
+    /// ferrite: stream position of rx_buffer's first byte (bytes read so far).
+    rx_read: u64,
     /// The timestamp of the last packet received.
     remote_last_ts: Option<Instant>,
     /// The sequence number of the last packet received, used for sACK
@@ -579,6 +615,11 @@ const DEFAULT_MSS: usize = 536;
 /// timestamps) so that every segment carries some payload.
 const MIN_REMOTE_MSS: usize = 48;
 
+/// ferrite: loaned NIC buffers go back to the driver with the socket.
+impl<'a> Drop for Socket<'a> {
+    fn drop(&mut self) { self.release_loans() }
+}
+
 impl<'a> Socket<'a> {
     #[allow(unused_comparisons)] // small usize platforms always pass rx_capacity check
     /// Create a socket using the given buffers.
@@ -627,6 +668,9 @@ impl<'a> Socket<'a> {
             last_data_rx: None,
             ack_pushed: false,
             win_cap: 0,
+            loans: Loans::new(),
+            loan_hooks: None,
+            rx_read: 0,
             remote_last_ts: None,
             local_rx_last_ack: None,
             local_rx_last_seq: None,
@@ -932,6 +976,8 @@ impl<'a> Socket<'a> {
         self.assembler = Assembler::new();
         self.tx_buffer.clear();
         self.rx_buffer.clear();
+        self.release_loans();
+        self.rx_read = 0;
         self.rx_fin_received = false;
         self.listen_endpoint = IpListenEndpoint::default();
         self.tuple = None;
@@ -1347,6 +1393,7 @@ impl<'a> Socket<'a> {
         let _old_length = self.rx_buffer.len();
         let (size, result) = f(&mut self.rx_buffer);
         self.remote_seq_no += size;
+        self.rx_read += size as u64;
         if size > 0 {
             #[cfg(any(test, feature = "verbose"))]
             tcp_trace!(
@@ -1372,7 +1419,94 @@ impl<'a> Socket<'a> {
     where
         F: FnOnce(&'b mut [u8]) -> (usize, R),
     {
-        self.recv_impl(|rx_buffer| rx_buffer.dequeue_many_with(f))
+        let Some(front) = self.loans.get(0) else {
+            return self.recv_impl(|rx_buffer| rx_buffer.dequeue_many_with(f));
+        };
+        let pos = self.rx_read;
+        if pos < front.start {
+            // ring bytes, up to where the first loan begins
+            let lim = (front.start - pos) as usize;
+            return self.recv_impl(|rx_buffer| rx_buffer.dequeue_many_with(|b| {
+                let n = b.len().min(lim);
+                f(b.split_at_mut(n).0)
+            }));
+        }
+        self.recv_error_check()?;
+        let o = (pos - front.start) as usize;
+        let avail = front.len - o;
+        // SAFETY: the driver keeps the buffer until release(token)
+        #[allow(unsafe_code)]
+        let buf = unsafe { core::slice::from_raw_parts_mut((front.ptr + o) as *mut u8, avail) };
+        let (size, result) = f(buf);
+        assert!(size <= avail);
+        // the ring holds reserved, unwritten bytes for this range: skip them
+        self.rx_buffer.dequeue_allocated(size);
+        self.remote_seq_no += size;
+        self.rx_read += size as u64;
+        if size == avail {
+            self.loans.pop();
+            if let Some(h) = self.loan_hooks { (h.release)(front.token) }
+        }
+        Ok(result)
+    }
+
+    /// ferrite: the largest contiguous run of received bytes starting `off`
+    /// bytes past the read position, up to `max`, from a loan or the ring.
+    fn rx_slice_at(&self, off: usize, max: usize) -> &[u8] {
+        if off >= self.rx_buffer.len() { return &[] }
+        let pos = self.rx_read + off as u64;
+        let mut lim = max;
+        for i in 0..self.loans.len() {
+            let l = self.loans.get(i).unwrap();
+            if pos >= l.start + l.len as u64 { continue }
+            if pos >= l.start {
+                let o = (pos - l.start) as usize;
+                // SAFETY: as in recv
+                #[allow(unsafe_code)]
+                return unsafe { core::slice::from_raw_parts((l.ptr + o) as *const u8, (l.len - o).min(max)) };
+            }
+            lim = lim.min((l.start - pos) as usize);
+            break;
+        }
+        self.rx_buffer.get_allocated(off, lim)
+    }
+
+    /// ferrite: copy every loan's bytes into the ring space reserved for them
+    /// and return the buffers to the driver; the data stays readable.
+    fn unloan_all(&mut self) {
+        while let Some(l) = self.loans.pop() {
+            let off = (l.start - self.rx_read) as usize;
+            #[allow(unsafe_code)]
+            let src = unsafe { core::slice::from_raw_parts(l.ptr as *const u8, l.len) };
+            self.rx_buffer.write_allocated(off, src);
+            if let Some(h) = self.loan_hooks { (h.release)(l.token) }
+        }
+    }
+
+    /// ferrite: return every loaned buffer to the driver (data discarded).
+    fn release_loans(&mut self) {
+        while let Some(l) = self.loans.pop() {
+            if let Some(h) = self.loan_hooks { (h.release)(l.token) }
+        }
+    }
+
+    /// ferrite: consume all received in-order data unread, as if the
+    /// application had read it, and return loaned buffers to the driver.
+    pub fn discard_rx(&mut self) {
+        let n = self.rx_buffer.len();
+        self.rx_buffer.dequeue_allocated(n);
+        self.remote_seq_no += n;
+        self.rx_read += n as u64;
+        self.release_loans();
+    }
+
+    /// ferrite: let large in-order segments stay in the NIC's buffers until
+    /// read (see `LoanHooks`).
+    /// Changing them first copies loaned data into the ring and returns the
+    /// buffers to the old driver.
+    pub fn set_loan_hooks(&mut self, hooks: Option<&'static LoanHooks>) {
+        self.unloan_all();
+        self.loan_hooks = hooks;
     }
 
     /// Dequeue a sequence of received octets, and fill a slice from it.
@@ -1382,6 +1516,24 @@ impl<'a> Socket<'a> {
     ///
     /// See also [recv](#method.recv).
     pub fn recv_slice(&mut self, data: &mut [u8]) -> Result<usize, RecvError> {
+        if self.loans.len() > 0 {
+            let mut done = 0;
+            while done < data.len() {
+                let n = match self.recv(|b| {
+                    let k = b.len().min(data.len() - done);
+                    data[done..done + k].copy_from_slice(&b[..k]);
+                    (k, k)
+                }) {
+                    Ok(n) => n,
+                    // bytes already taken off the buffer must reach the caller
+                    Err(_) if done > 0 => break,
+                    Err(e) => return Err(e),
+                };
+                if n == 0 { break }
+                done += n;
+            }
+            return Ok(done);
+        }
         self.recv_impl(|rx_buffer| {
             let size = rx_buffer.dequeue_slice(data);
             (size, size)
@@ -1395,7 +1547,7 @@ impl<'a> Socket<'a> {
     pub fn peek(&mut self, size: usize) -> Result<&[u8], RecvError> {
         self.recv_error_check()?;
 
-        let buffer = self.rx_buffer.get_allocated(0, size);
+        let buffer = self.rx_slice_at(0, size);
         if !buffer.is_empty() {
             #[cfg(any(test, feature = "verbose"))]
             tcp_trace!("rx buffer: peeking at {} octets", buffer.len());
@@ -1408,7 +1560,15 @@ impl<'a> Socket<'a> {
     ///
     /// This function otherwise behaves identically to [recv_slice](#method.recv_slice).
     pub fn peek_slice(&mut self, data: &mut [u8]) -> Result<usize, RecvError> {
-        Ok(self.rx_buffer.read_allocated(0, data))
+        if self.loans.len() == 0 { return Ok(self.rx_buffer.read_allocated(0, data)) }
+        let mut done = 0;
+        while done < data.len() {
+            let b = self.rx_slice_at(done, data.len() - done);
+            if b.is_empty() { break }
+            data[done..done + b.len()].copy_from_slice(b);
+            done += b.len();
+        }
+        Ok(done)
     }
 
     /// Return the amount of octets queued in the transmit buffer.
@@ -2269,7 +2429,22 @@ impl<'a> Socket<'a> {
             payload_len,
             payload_offset
         );
-        let len_written = self.rx_buffer.write_unallocated(payload_offset, payload);
+        // ferrite: a large segment that continues in-order data, with nothing
+        // out of order queued, may stay in the NIC buffer (LoanHooks)
+        let loan = match self.loan_hooks {
+            Some(h) if assembler_was_empty && payload_offset == 0 && contig_len == payload_len
+                && self.assembler.is_empty() && payload_len >= LOAN_MIN
+                && payload_len <= self.rx_buffer.window() && self.loans.len() < LOAN_MAX => (h.take)(payload),
+            _ => None,
+        };
+        let len_written = match loan {
+            Some(token) => {
+                let start = self.rx_read + self.rx_buffer.len() as u64;
+                self.loans.push(Loan { start, len: payload_len, ptr: payload.as_ptr() as usize, token });
+                payload_len
+            }
+            None => self.rx_buffer.write_unallocated(payload_offset, payload),
+        };
         debug_assert!(len_written == payload_len);
 
         if contig_len != 0 {
@@ -9977,5 +10152,74 @@ mod test {
         s.send_slice(b"def").unwrap();
         recv_nothing!(s);
         assert_eq!(s.state, State::Closed);
+    }
+
+    // ferrite: large in-order segments stay in (here: static) NIC buffers;
+    // reads interleave them with copied data in stream order, and every
+    // buffer is released exactly once, on read, discard or reset
+    #[test]
+    fn test_ferrite_loans() {
+        use core::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        static TAKEN: AtomicUsize = AtomicUsize::new(0);
+        static RELEASED: AtomicUsize = AtomicUsize::new(0);
+        fn take(_: &[u8]) -> Option<usize> { Some(TAKEN.fetch_add(1, SeqCst)) }
+        fn release(_: usize) { RELEASED.fetch_add(1, SeqCst); }
+        static HOOKS: LoanHooks = LoanHooks { take, release };
+        const N: usize = 20000;
+        static BIG: [u8; 2 * N] = {
+            let mut b = [0u8; 2 * N];
+            let mut i = 0;
+            while i < 2 * N { b[i] = (i % 251) as u8; i += 1; }
+            b
+        };
+        let mut s = socket_established_with_buffer_sizes(64, 60000);
+        s.set_loan_hooks(Some(&HOOKS));
+        // stream: BIG[0..N] (loaned), BIG[N..N+10] (copied), BIG[N+10..2N] (loaned)
+        let mut seq = REMOTE_SEQ + 1;
+        for r in [0..N, N..N + 10, N + 10..2 * N] {
+            let len = r.len();
+            let _ = send(&mut s, Instant::from_millis(0), &TcpRepr {
+                seq_number: seq,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &BIG[r],
+                ..SEND_TEMPL
+            });
+            seq += len;
+        }
+        assert_eq!(TAKEN.load(SeqCst), 2);
+        assert_eq!(s.recv_queue(), 2 * N);
+        // peek across all three pieces
+        let mut p = vec![0u8; 2 * N];
+        assert_eq!(s.peek_slice(&mut p), Ok(2 * N));
+        assert_eq!(&p[..], &BIG[..]);
+        // odd-sized reads through recv, then the rest through recv_slice
+        let mut got = Vec::new();
+        while got.len() < N + 5 {
+            let want = (N + 5 - got.len()).min(7777);
+            let n = s.recv(|b| { let k = b.len().min(want); got.extend_from_slice(&b[..k]); (k, k) }).unwrap();
+            assert!(n > 0);
+        }
+        assert_eq!(RELEASED.load(SeqCst), 1);
+        assert_eq!(s.peek(3).unwrap(), &BIG[N + 5..N + 8]);
+        let mut rest = vec![0u8; 2 * N];
+        let n = s.recv_slice(&mut rest).unwrap();
+        got.extend_from_slice(&rest[..n]);
+        assert_eq!(&got[..], &BIG[..]);
+        assert_eq!(RELEASED.load(SeqCst), 2);
+        assert_eq!(s.recv_queue(), 0);
+        // one more loaned segment
+        let _ = send(&mut s, Instant::from_millis(0), &TcpRepr {
+            seq_number: seq,
+            ack_number: Some(LOCAL_SEQ + 1),
+            payload: &BIG[..N],
+            ..SEND_TEMPL
+        });
+        assert_eq!(TAKEN.load(SeqCst), 3);
+        // changing hooks turns the loan into a copy and keeps the data
+        s.set_loan_hooks(None);
+        assert_eq!(RELEASED.load(SeqCst), 3);
+        let mut tail = vec![0u8; N];
+        assert_eq!(s.recv_slice(&mut tail), Ok(N));
+        assert_eq!(&tail[..], &BIG[..N]);
     }
 }
