@@ -157,7 +157,7 @@ fn exec_depth(f: &mut TrapFrame, path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<
 
     // ---- build the initial stack ----
     let mut sp = STACK_TOP;
-    let mut push_bytes = |sp: &mut u64, b: &[u8]| -> KResult<u64> { *sp -= b.len() as u64; mm.write_bytes(*sp, b)?; Ok(*sp) };
+    let push_bytes = |sp: &mut u64, b: &[u8]| -> KResult<u64> { *sp -= b.len() as u64; mm.write_bytes(*sp, b)?; Ok(*sp) };
     let mut execfn = canon.clone(); execfn.push(0);
     let mut execfn_user = path.to_vec(); execfn_user.push(0);
     let execfn_addr = push_bytes(&mut sp, &execfn_user)?;

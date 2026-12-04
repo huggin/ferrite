@@ -1,6 +1,5 @@
 #![no_std]
 #![no_main]
-#![feature(c_variadic)]
 #![allow(dead_code)]
 
 extern crate alloc;

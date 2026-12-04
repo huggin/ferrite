@@ -3,7 +3,7 @@ use core::sync::atomic::Ordering;
 use crate::arch::trap::TrapFrame;
 use crate::errno::*;
 use crate::mm::uaccess;
-use crate::task::{self, current, current_arc, futex, process::{self, *}, signal::{self, *}};
+use crate::task::{self, current, current_arc, futex, process::{self, *}, signal::*};
 use super::R;
 
 pub fn sys_clone(f: &mut TrapFrame, flags: u64, stack: u64, ptid: u64, ctid: u64, tls: u64) -> R {

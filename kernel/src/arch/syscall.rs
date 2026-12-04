@@ -68,7 +68,7 @@ unsafe extern "C" { fn syscall_entry(); }
 
 pub fn init() {
     unsafe {
-        wrmsr(MSR_LSTAR, syscall_entry as usize as u64);
+        wrmsr(MSR_LSTAR, syscall_entry as *const () as usize as u64);
         // STAR[47:32] = kernel CS, STAR[63:48] = user base (CS32): sysret CS = +16, SS = +8
         wrmsr(MSR_STAR, ((UCS32 as u64) << 48) | ((KCS as u64) << 32));
         // mask IF, TF, DF, AC, NT on entry

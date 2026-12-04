@@ -17,7 +17,7 @@ use crate::arch::trap::TrapFrame;
 use crate::fs::{FdTable, Inode};
 use crate::mm::{frame, p2v, vm::Mm};
 use crate::sync::{LazyBrRwLock, SpinLock};
-use signal::{SigAction, SigInfo};
+use signal::SigInfo;
 use wait::WaitQueue;
 
 pub const KSTACK_ORDER: usize = 2;
@@ -290,7 +290,7 @@ impl Task {
         unsafe {
             let s = sp as *mut u64;
             for i in 0..6 { *s.add(i) = 0; }
-            *s.add(6) = sched::task_entry as usize as u64;
+            *s.add(6) = sched::task_entry as *const () as usize as u64;
             *self.ctx_rsp.get() = sp;
         }
     }
