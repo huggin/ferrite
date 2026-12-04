@@ -23,8 +23,14 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -
         let f = super::fs::file(fd)?;
         let m = f.inode.mode() & S_IFMT;
         let is_mmio = m == S_IFCHR && f.inode.mmio_page(0).is_some();
-        let chr = if m == S_IFCHR && !is_mmio { f.inode.get_page(off >> 12).map(crate::mm::frame::put) } else { Ok(()) };
-        if chr == Err(ENODEV) {
+        let own = if m == S_IFCHR && !is_mmio { f.inode.mmap_object(off, len, prot) } else { None };
+        let chr = if own.is_some() { Ok(()) } else if m == S_IFCHR && !is_mmio { f.inode.get_page(0).map(crate::mm::frame::put) } else { Ok(()) };
+        if let Some(obj) = own {
+            // a driver's own mapping object (ALSA PCM data); dropped again on any error
+            if !f.readable() { return Err(EACCES) }
+            if fl & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && !f.writable() { return Err(EACCES) }
+            Some(obj?)
+        } else if chr == Err(ENODEV) {
             None // /dev/zero and friends: anonymous
         } else {
             chr?; // a driver refusing this mapping (nvidia without an mmap context)

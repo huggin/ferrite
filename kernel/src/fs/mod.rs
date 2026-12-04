@@ -134,6 +134,11 @@ pub trait Inode: Send + Sync + Any {
     /// Direct MMIO physical address + write-combining flag for device `mmap`
     /// (e.g. `/dev/fb0` or PCI BARs). Returns `None` for normal RAM-backed files.
     fn mmio_page(&self, _idx: u64) -> Option<(u64, bool)> { None }
+    /// Character devices that track their mappings (ALSA PCM): the object a
+    /// new mapping of `len` bytes at `off` should hold instead of this
+    /// inode; it serves `get_page` and is dropped with the last VMA piece.
+    /// `None` maps this inode itself.
+    fn mmap_object(&self, _off: u64, _len: u64, _prot: u32) -> Option<KResult<Arc<dyn Inode>>> { None }
 
     // directories
     fn lookup(&self, name: &[u8]) -> KResult<Arc<dyn Inode>> { Err(ENOTDIR) }
