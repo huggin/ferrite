@@ -270,6 +270,7 @@ fn tsval() -> u32 { (crate::time::now() / 1_000_000) as u32 }
 fn tcp_new(n: &mut Net, rb: usize, sb: usize) -> tcp::Socket<'static> {
     let mut s = tcp_alloc(n, rb, sb);
     s.set_tsval_generator(Some(tsval));
+    s.set_loan_hooks(crate::nic::first().and_then(|d| d.loan_hooks()));
     s
 }
 
@@ -289,6 +290,7 @@ fn tcp_alloc(n: &mut Net, rb: usize, sb: usize) -> tcp::Socket<'static> {
 fn retire(n: &mut Net, h: SocketHandle) {
     if let smoltcp::socket::Socket::Tcp(mut t) = n.set.remove(h) {
         t.abort(); // Closed; connect/listen reset the rest on reuse
+        t.discard_rx(); // loaned NIC buffers go back now, not on reuse
         let (r, w) = (t.recv_capacity(), t.send_capacity());
         let pool = if r == TCP_RCVBUF && w == TCP_BUF { &mut n.tcp_pool } else if r == LISTEN_BUF && w == LISTEN_BUF { &mut n.lis_pool } else { return };
         if pool.len() < POOL_MAX { pool.push(t); }
@@ -484,6 +486,11 @@ impl Drop for Sock {
         if let Some(h) = st.h.take() {
             if self.ty == SOCK_STREAM {
                 let s = n.set.get_mut::<tcp::Socket>(h);
+                // unread data will never be read: free its NIC buffers now,
+                // and keep data that still arrives out of NIC buffers (an
+                // orphan can linger in FIN-WAIT-2 for as long as the peer likes)
+                s.discard_rx();
+                s.set_loan_hooks(None);
                 s.close();
                 if s.state() == tcp::State::Closed { retire(n, h); } else { n.orphans.push(h); }
             } else { n.set.remove(h); }

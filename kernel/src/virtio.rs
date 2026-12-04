@@ -224,6 +224,10 @@ impl Queue {
         unsafe { core::ptr::read_volatile((self.used as *const u16).add(1)) != self.last_used }
     }
 
+    /// The avail ring's flags word, for masking interrupts without the
+    /// owner's lock (from an interrupt handler): see `set_interrupts`.
+    pub fn avail_flags(&self) -> *mut u16 { self.avail }
+
     /// Ask the device not to interrupt (polling) or to interrupt again.
     pub fn set_interrupts(&mut self, on: bool) {
         unsafe { core::ptr::write_volatile(self.avail, if on { 0 } else { 1 }) };

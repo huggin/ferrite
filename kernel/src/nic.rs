@@ -27,6 +27,9 @@ pub trait Nic: Sync + Send {
     fn ipv4_csum(&self) -> bool { false }
     /// `tso_frame` also applies to TCP over IPv6.
     fn tso_v6(&self) -> bool { false }
+    /// Hooks that let TCP keep large received segments in the card's
+    /// buffers until the application reads them (one copy instead of two).
+    fn loan_hooks(&self) -> Option<&'static smoltcp::socket::tcp::LoanHooks> { None }
 }
 
 static NICS: SpinLock<Vec<&'static dyn Nic>> = SpinLock::new(Vec::new());
