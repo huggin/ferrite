@@ -29,7 +29,8 @@
 # BARs OVMF assigned (SeaBIOS assigns different ones, which pci.sh prints).
 #
 # The FAT image is written with mtools (pacman -S mtools). Without mtools the
-# ESP directory is handed to QEMU as a read-only virtual FAT drive instead.
+# ESP directory (build/ovmf/esp, rebuilt every boot) is handed to QEMU as a
+# virtual FAT drive instead. It has to be rw: ide-hd refuses read-only drives.
 set -e
 cd "$(dirname "$0")/.."
 
@@ -47,7 +48,7 @@ while [ $# -gt 0 ]; do
     --esp-only) ESP_ONLY=1; shift ;;
     --linux) LINUX=1; shift ;;
     --) shift; break ;;
-    -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,33p' "$0"; exit 0 ;;
     *) break ;;
   esac
 done
@@ -94,9 +95,9 @@ make_esp() {
     MTOOLS_SKIP_CHECK=1 mcopy -s -i "$IMG" "$ESP/EFI" ::/
     DRIVE="file=$IMG,format=raw"
   else
-    echo "ovmf-boot: mtools not installed; using a read-only virtual FAT drive" >&2
+    echo "ovmf-boot: mtools not installed; using a QEMU virtual FAT drive" >&2
     IMG=""
-    DRIVE="file=fat:ro:$ESP,format=raw"
+    DRIVE="file=fat:rw:$ESP,format=raw"
   fi
 }
 
