@@ -10,6 +10,34 @@ fn main() {
         .env_remove("RUSTFLAGS").env_remove("CARGO_ENCODED_RUSTFLAGS").status().expect("vdso build");
     assert!(st.success(), "vdso build failed");
     if std::env::var("CARGO_FEATURE_NVIDIA").is_ok() { nvidia(&dir, &out); }
+    if std::env::var("CARGO_FEATURE_NVDRIVER").is_ok() { nvdriver(&dir, &out); }
+}
+
+/// Compile nvdriver's nv-rs-abi and nv-rs-core (#![no_std], no dependencies)
+/// into OUT_DIR as rlibs, with the rustc, target and codegen flags of the
+/// kernel itself; the kernel finds them through `extern crate`. A Cargo path
+/// dependency would make every build require build/nvdriver.
+fn nvdriver(dir: &str, out: &str) {
+    let src = format!("{dir}/../build/nvdriver/src");
+    assert!(std::path::Path::new(&src).exists(), "{src} missing: run scripts/fetch-nvdriver.sh");
+    println!("cargo:rerun-if-changed={src}/common/abi/src");
+    println!("cargo:rerun-if-changed={src}/nvidia/src");
+    let rustc = std::env::var("RUSTC").unwrap();
+    let target = std::env::var("TARGET").unwrap();
+    let flags = std::env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
+    for (name, root, ext) in [("nv_rs_abi", "common/abi/src/lib.rs", None), ("nv_rs_core", "nvidia/src/lib.rs", Some("nv_rs_abi"))] {
+        let mut c = Command::new(&rustc);
+        c.args(["--edition", "2024", "--crate-type", "rlib", "--crate-name", name, "--target", &target])
+            // nvdriver's release profile: opt-level 2, overflow checks on, panic=abort
+            .args(["-C", "opt-level=2", "-C", "overflow-checks=on", "-C", "panic=abort", "--cap-lints", "allow"])
+            .args(flags.split('\x1f').filter(|f| !f.is_empty()))
+            .args(["--out-dir", out, "-L", &format!("dependency={out}")])
+            .arg(format!("{src}/{root}"))
+            .env_remove("CARGO_ENCODED_RUSTFLAGS");
+        if let Some(e) = ext { c.args(["--extern", &format!("{e}={out}/lib{e}.rlib")]); }
+        assert!(c.status().expect("rustc for nvdriver").success(), "nvdriver: {name} failed to compile");
+    }
+    println!("cargo:rustc-link-search=crate={out}");
 }
 
 /// Link nv-kernel.o and generate a weak stub for every symbol it imports;

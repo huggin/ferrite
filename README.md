@@ -42,7 +42,7 @@ Ferrite runs unmodified Linux x86_64 userspace binaries — `zsh`, `curl`, `rust
   - Standalone `uefi-rs` loader (`loader/`) with `zstd` initramfs decompression, GOP framebuffer handoff, E820 conversion, and PVH trampoline (`scripts/ovmf-boot.sh`).
   - 128 GiB MMIO-hole-safe memory map, ACPI FADT `PM1a_CNT`/`_S5_` poweroff + `RESET_REG` reboot, Intel VT-d DMAR PMR teardown, xAPIC→x2APIC transition, CPUID-guarded `PCID`/`INVPCID`, warm-reset RAM panic log ring, port `0x80` POST codes, and a hard PCI safety blocklist.
 - **Pure-Rust NVIDIA / CUDA Bring-Up**
-  - Pure-Rust PCIe BAR0 `RegisterIo` adapter and non-destructive Blackwell/Ada/Ampere silicon & FSP telemetry probe (`kernel/src/nv_rs.rs`), targeting integration with the MIT-licensed clean-room `#![no_std]` Rust driver [nvdriver](https://github.com/nvdriver/nvdriver) (see [docs/research/nvidia/nvdriver-architecture.md](docs/research/nvidia/nvdriver-architecture.md)), alongside earlier `nv-kernel.o` scaffolding (`--features nvidia`).
+  - Ferrite OS adapter for the MIT-licensed clean-room `#![no_std]` Rust driver [nvdriver](https://github.com/nvdriver/nvdriver) (`kernel/src/nv_rs/`): an always-on read-only BAR0 probe, and with `--features nvdriver` the Blackwell GB20x FSP → GSP-FMC → GSP-RM bring-up plus `/dev/nvidiactl`, `/dev/nvidia0`, `/dev/nvidia-uvm` over nv-rs-core, checked in QEMU against a software GB202 (`scripts/nvdriver-smoke.sh`); untested on silicon. See [docs/research/nvidia/nvdriver-architecture.md](docs/research/nvidia/nvdriver-architecture.md). Earlier `nv-kernel.o` scaffolding remains under `--features nvidia`.
 
 ---
 

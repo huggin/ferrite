@@ -28,6 +28,13 @@ mod igc;
 mod inet;
 #[cfg(feature = "nvidia")]
 mod nvidia;
+// nvdriver's nv-rs-abi + nv-rs-core, compiled into OUT_DIR by build.rs (see nv_rs/mod.rs)
+#[cfg(feature = "nvdriver")]
+extern crate nv_rs_abi;
+#[cfg(feature = "nvdriver")]
+extern crate nv_rs_core;
+#[cfg(all(feature = "nvidia", feature = "nvdriver"))]
+compile_error!("features `nvidia` (NVIDIA's RM blob) and `nvdriver` (nv-rs-core) both own /dev/nvidia*: pick one");
 mod power;
 mod random;
 mod sound;
@@ -147,6 +154,8 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
 
     #[cfg(feature = "nvidia")]
     if bi.cmdline.split(' ').any(|a| a == "nvidia") { nvidia::init(); }
+    #[cfg(feature = "nvdriver")]
+    nv_rs::init();
     let init_path: &[u8] = if let Some(p) = bi.cmdline.split(' ').find_map(|a| a.strip_prefix("init=")) {
         p.as_bytes()
     } else if fs::resolve_inode(None, b"/init", true).is_ok() {

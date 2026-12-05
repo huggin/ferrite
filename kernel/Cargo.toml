@@ -12,6 +12,10 @@ bench = false
 [features]
 # Link NVIDIA's RM core (build/nvidia, see scripts/fetch-nvidia.sh) into the kernel.
 nvidia = []
+# Link nvdriver's clean-room Rust GPU core (nv-rs-abi + nv-rs-core, MIT; fetch
+# it into build/nvdriver with scripts/fetch-nvdriver.sh). build.rs compiles it
+# with the kernel's rustc and flags, so default builds never need it.
+nvdriver = []
 # Cycle counters for code spans (kernel/src/prof.rs), printed at poweroff.
 prof = []
 

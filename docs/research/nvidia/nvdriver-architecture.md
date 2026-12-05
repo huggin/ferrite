@@ -37,12 +37,56 @@ Ferrite's earlier NVIDIA plan ([PLAN.md](PLAN.md)) assumed we had to link NVIDIA
 4. **Live `cmdq`/`msgq` 64 KiB GSP RPC (`gpu/gsp_live.rs`, `gpu/gsp_rpc.rs`):**
    - Shared 4 KiB-element ring buffers in coherent DMA memory synchronized via `NV_PGSP_QUEUE_HEAD_0` (`0x0011_0c00`) and `NV_PGSP_QUEUE_TAIL_0` (`0x0011_0c04`), with circular `LIBOS` log rings (`LOGINIT`, `LOGINTR`, `LOGRM`) for bare-metal diagnostics.
 5. **Safe Userspace Transport & In-Tree UVM (`transport.rs`, `uvm/`):**
-   - Ferrite's OS adapter copies top-level and nested ioctl buffers from userspace via `mm::uaccess`, calls `nv_rs_core::transport` (`RmAlloc`, `RmControl`, `RmFree`) and `nv_rs_core::uvm::ioctl`, and copies results back — matching unmodified `libcuda.so`, `nvidia-smi`, PyTorch, and `llama.cpp` with zero `unsafe` inside the GPU core.
+   - Ferrite's OS adapter copies top-level and nested ioctl buffers from userspace via `mm::uaccess`, calls `nv_rs_core::transport` (`RmAlloc`, `RmControl`, `RmFree`) and `nv_rs_core::uvm::ioctl`, and copies results back, with zero `unsafe` inside the GPU core.
 
 ---
 
-## 3. Staged Integration Plan for Ferrite
+## 3. Integration in Ferrite (`kernel/src/nv_rs/`)
 
-1. **Stage 1 (In-Tree Now — `kernel/src/nv_rs.rs`):** Pure-Rust PCIe NVIDIA (`0x10de`) BAR0 `RegisterIo` adapter + non-destructive Blackwell/Ada/Ampere silicon telemetry probe (`PMC_BOOT_0/42`, VRAM size, FSP boot-complete register) — zero C code, zero impact on non-GPU QEMU boots.
-2. **Stage 2 (Bare-Metal Bring-Up — Optional `--features nvdriver`):** Shallow-fetch `nvdriver` (`nv-rs-abi` + `nv-rs-core`) via Cargo path dependency; feed `fmc-*.bin` + `gsp-*.bin` straight off our new NVMe `ext4` filesystem; run `fsp.rs` → `gsp_boot.rs` → `gsp_live.rs` on the RTX 5090 and decode `LIBOS` logs onto `fbcon` + RAM ring.
-3. **Stage 3 (CUDA & `nvidia-smi`):** Wire `/dev/nvidiactl`, `/dev/nvidia0`, and `/dev/nvidia-uvm` ioctls straight to `nv_rs_core::transport` + `nv_rs_core::uvm`, run unmodified `nvidia-smi` and `cudaMalloc` + GEMM on bare metal.
+| Stage | Status | Where |
+|-------|--------|-------|
+| 1. BAR0 probe | Always built. Read-only `PMC_BOOT_0/42`, VRAM, FSP boot status for every NVIDIA display controller. | `nv_rs/mod.rs` |
+| 2. GB20x GSP bring-up | `--features nvdriver`, cmdline `nv_rs.boot`. Verified against the mock only; untested on silicon. | `nv_rs/gsp.rs`, `nv_rs/dma.rs` |
+| 3. Device nodes | `--features nvdriver`. RM clients and UVM file state work; GPU classes return `NV_ERR_NOT_SUPPORTED`. | `nv_rs/dev.rs` |
+| Mock GB202 | `--features nvdriver`, cmdline `nv_rs.mock`; `scripts/nvdriver-smoke.sh`. | `nv_rs/mock.rs`, `user/nvrs/` |
+
+### Build
+
+`scripts/fetch-nvdriver.sh` clones nvdriver into `build/nvdriver` (last tested at `e0bcddc`, 2026-12-05). With `--features nvdriver`, `kernel/build.rs` compiles `nv-rs-abi` and `nv-rs-core` into rlibs with the kernel's own rustc, target and rustflags, and the kernel links them with `extern crate`. Cargo has no optional path dependency that may be absent, so the default build never looks at `build/nvdriver`. `nvidia` (NVIDIA's RM object) and `nvdriver` both own `/dev/nvidia*` and refuse to build together.
+
+### Stage 2: GB20x bring-up (`gsp.rs`)
+
+A port of the GB20x order in nvdriver's Linux glue (`src/nvidia/kernel/ga10x_gsp.rs`) onto nv-rs-core's public functions; no RPC or register sequence is Ferrite's own.
+
+1. `BootId` / `ChipProfile`, FB layout (`NV_USABLE_FB_SIZE_IN_MB`, VGA workspace), sysmem flush page.
+2. Bootloader (`nvfw_bin_hdr`) and GSP-RM ELF (`.fwimage` in 2 MiB contiguous runs under a radix-3 table, `.fwsignature_gb20x`).
+3. LibOS arguments: `LOGINIT`, `LOGINTR`, `LOGRM` rings and `RMARGS` with the shared command/status queues.
+4. `GSP_SET_SYSTEM_INFO` and `SET_REGISTRY` queued before boot.
+5. WPR2 placement and `GspFwWprMeta` (`init_wpr_meta_gh100`), then the FSP: `NVDM_TYPE_COT` with `GSP_FMC_BOOT_PARAMS`, response, GSP target-mask release, `poll_gh100_bcr_boot_done`, RISC-V active.
+6. Wait for `GSP_INIT_DONE` (15 s); afterwards `Gsp::rpc` makes synchronous RPCs and `drain_logs` feeds `/proc/driver/nvidia/libos`.
+
+DMA buffers are physically contiguous buddy allocations, never freed (GSP-RM keeps their addresses); Ferrite has no IOMMU, so bus address = physical address. GSP-RM's `RUN_CPU_SEQUENCER` event is logged and not executed: nv-rs-core has no public sequencer interpreter.
+
+Firmware is read from `/lib/firmware` on the root filesystem, under the names nv-rs-core asks for (not linux-firmware's):
+
+| File | Source |
+|------|--------|
+| `nvidia/580.178.04/gsp_ga10x.bin` | NVIDIA 580.178.04 driver package (`firmware/gsp_ga10x.bin`) |
+| `nvidia/gb202/gsp/fmc-580.bin` | nvdriver `tools/extract_gsp_boot_ucode.py --chip gb202` on the package's `kernel-open/nvidia/nv-kernel.o_binary` |
+| `nvidia/gb202/gsp/bootloader-580.bin` | same extractor |
+
+Booting a real GPU is opt-in (`nv_rs.boot`) because once GSP-RM owns the GPU the firmware's GOP framebuffer on it stops being valid.
+
+### Stage 3: device nodes (`dev.rs`)
+
+- `/dev/nvidiactl` (195:255), `/dev/nvidiaN` (195:N), `/dev/nvidia-uvm` and `/dev/nvidia-uvm-tools` (237:0/1).
+- `NV_ESC_IOCTL_XFER_CMD` unwrapping, `CHECK_VERSION_STR` (`rmapi::client`), `CARD_INFO`, `SYS_PARAMS`, `WAIT_OPEN_COMPLETE`, `ATTACH_GPUS_TO_FD`.
+- `RM_ALLOC` / `RM_CONTROL` / `RM_FREE` through `rmapi::escape::route` and `transport::dispatch` into a per-file `rm::PerFileRm` (freed on close).
+- UVM ioctls through `uvm::va_space::KernelFile`.
+- `/proc/driver/nvidia/{version,libos,gpus/<bdf>/information}`, `/sys/module/{nvidia,nvidia_uvm}/initstate`.
+
+The resource backend is nv-rs-core's `NoHardware`, and the UVM GPU backend refuses `REGISTER_GPU`. Forwarding GPU objects to a running GSP-RM needs the `GSP_RM_ALLOC` / `GSP_RM_CONTROL` routing in nvdriver's Linux glue (`kernel/gsp_route.rs`), which nv-rs-core does not export. Until it does (or it is ported under nvdriver's REA rules), `nvidia-smi` and CUDA stop at device allocation.
+
+### Mock smoke test
+
+`scripts/nvdriver-smoke.sh` builds `--features nvdriver`, makes test firmware containers (real ELF32/ELF64 layouts with marker payloads, nothing of NVIDIA's), and boots QEMU with `nv_rs.mock`. `mock.rs` plays the FSP, GSP-FMC and GSP-RM behind `RegisterIo` and checks the driver's half of every step: COT packet framing, FMC hash/key/signature, FRTS placement, `GSP_FMC_BOOT_PARAMS`, `GspFwWprMeta`, the radix-3 walk to the first and last `.fwimage` page, LibOS arguments and log PTEs, queue headers, element checksums and sequence numbers. It then answers `GSP_INIT_DONE` and one RPC. `user/nvrs/nvrs_smoke.c` then exercises the device nodes, `/proc` and `/sys`. It does not verify signatures or run RISC-V code, and it cannot show the real FSP accepts what the mock accepts.
