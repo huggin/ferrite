@@ -8,6 +8,7 @@ pub mod params;
 pub mod pcm;
 pub mod ctl;
 pub mod virtio_snd;
+pub mod hda;
 
 use alloc::format;
 use alloc::string::String;
@@ -97,6 +98,7 @@ fn open(rdev: u64) -> KResult<Arc<dyn Inode>> {
 /// Probe sound hardware. Called once at boot after PCI and /dev are up.
 pub fn init() {
     virtio_snd::probe();
+    hda::probe();
 }
 
 /// Make a card visible: /dev/snd nodes and /proc/asound entries.
