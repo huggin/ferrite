@@ -196,14 +196,20 @@ fn add_range(b: &mut Buddy, mut s: usize, e: usize) {
 #[inline]
 pub fn meta(pfn: usize) -> &'static PageMeta { unsafe { &*META.add(pfn) } }
 
-/// Per-CPU cache of single free pages (Linux "pcp" lists): order-0
-/// alloc/free hit only this CPU's cache-line-isolated list with zero buddy
-/// contention across cores.
+/// Per-CPU cache of free order-0 (4 KiB) and order-9 (2 MiB huge) pages:
+/// hot 4 KiB and 2 MiB THP alloc/free hit only this CPU's cache-line-isolated
+/// list with zero global buddy contention across cores.
 const PCP_HIGH: usize = 256;
 const PCP_BATCH: usize = 64;
-struct Pcp { n: usize, pfns: [usize; PCP_HIGH] }
+const PCP_HUGE_HIGH: usize = 4;
+struct Pcp {
+    n: usize,
+    pfns: [usize; PCP_HIGH],
+    nhuge: usize,
+    huge: [usize; PCP_HUGE_HIGH],
+}
 static PCPS: [crate::sync::CachePadded<SpinLock<Pcp>>; crate::arch::smp::MAX_CPUS] =
-    [const { crate::sync::CachePadded::new(SpinLock::new(Pcp { n: 0, pfns: [0; PCP_HIGH] })) }; crate::arch::smp::MAX_CPUS];
+    [const { crate::sync::CachePadded::new(SpinLock::new(Pcp { n: 0, pfns: [0; PCP_HIGH], nhuge: 0, huge: [0; PCP_HUGE_HIGH] })) }; crate::arch::smp::MAX_CPUS];
 
 #[inline(always)]
 fn my_pcp() -> &'static SpinLock<Pcp> {
@@ -271,17 +277,30 @@ pub fn zero_huge_nt(pfn: usize) {
 }
 /// A zeroed, naturally aligned 2 MiB block whose 512 pages are refcounted
 /// individually (each starts at 1), so a huge mapping can later be split or
-/// freed page by page.
+/// freed page by page. Uses the per-CPU order-9 cache first to avoid global
+/// buddy lock bouncing on multi-threaded THP workloads.
 pub fn alloc_huge() -> Option<usize> {
-    let pfn = BUDDY.lock().alloc(9)?;
+    let pfn = {
+        let mut p = my_pcp().lock();
+        if p.nhuge > 0 {
+            p.nhuge -= 1;
+            Some(p.huge[p.nhuge])
+        } else {
+            None
+        }
+    };
+    let pfn = match pfn {
+        Some(x) => x,
+        None => BUDDY.lock().alloc(9)?,
+    };
     for i in 0..512 { meta(pfn + i).refcount.store(1, Ordering::Relaxed); }
     zero_huge_nt(pfn);
     Some(pfn)
 }
 /// Drop one reference to a 2 MiB block of 512 contiguous pages. When this
 /// caller is the sole owner (all refcounts == 1), returns the order-9 block
-/// straight to the buddy allocator in O(1), bypassing PCP and avoiding
-/// order-9 fragmentation.
+/// straight to this CPU's huge-page cache (or buddy on overflow), bypassing
+/// order-0 PCP and avoiding order-9 fragmentation.
 pub fn put_huge(pfn: usize) {
     debug_assert!(pfn + 512 <= npages(), "frame::put_huge oob pfn={:#x}", pfn);
     let mut all_one = true;
@@ -293,7 +312,17 @@ pub fn put_huge(pfn: usize) {
     }
     if all_one {
         for k in 0..512 { meta(pfn + k).refcount.store(0, Ordering::Relaxed); }
-        BUDDY.lock().free(pfn, 9);
+        let mut p = my_pcp().lock();
+        if p.nhuge == PCP_HUGE_HIGH {
+            let mut b = BUDDY.lock();
+            for _ in 0..(PCP_HUGE_HIGH / 2) {
+                p.nhuge -= 1;
+                b.free(p.huge[p.nhuge], 9);
+            }
+        }
+        let idx = p.nhuge;
+        p.huge[idx] = pfn;
+        p.nhuge += 1;
         return;
     }
     for k in 0..512 { put(pfn + k); }
@@ -420,7 +449,8 @@ pub fn stats() -> (usize, usize) {
     let mut n = 0usize;
     let mut ks = 0usize;
     for i in 0..ncpus {
-        n += PCPS[i].0.lock().n;
+        let p = PCPS[i].0.lock();
+        n += p.n + p.nhuge * 512;
         ks += KSTACK_CACHES[i].0.lock().n * 4;
     }
     let b = BUDDY.lock();
