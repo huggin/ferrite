@@ -6,7 +6,9 @@
 //!   \EFI\ferrite\initramfs.cpio.zst  zstd initramfs, decompressed here
 //!   \EFI\ferrite\initramfs.cpio  plain initramfs, used when there is no .zst
 //!                                (optional: no module if neither exists)
-//!   \EFI\ferrite\cmdline.txt     kernel command line (optional: empty)
+//!   \EFI\ferrite\cmdline.txt     kernel command line (optional: empty), unless
+//!                                the boot manager passed options (a systemd-boot
+//!                                entry's `options` line), which win
 //!
 //! Then it loads the kernel's PT_LOAD segments at their physical addresses,
 //! puts the uncompressed initramfs below 4 GiB if it fits (above otherwise),
@@ -91,6 +93,15 @@ fn main() -> Status {
     }
 }
 
+/// The options the boot manager passed in LoadedImage, if they are printable
+/// text. Firmware boot entries can carry binary data there, which is ignored.
+fn load_options() -> Option<String> {
+    let li = boot::open_protocol_exclusive::<uefi::proto::loaded_image::LoadedImage>(boot::image_handle()).ok()?;
+    let s = String::from(li.load_options_as_cstr16().ok()?);
+    let s = String::from(s.trim());
+    (!s.is_empty() && s.bytes().all(|b| (0x20..0x7f).contains(&b))).then_some(s)
+}
+
 /// All the work that needs boot services. Every Vec and protocol handle is
 /// dropped before this returns, so nothing touches the firmware allocator or
 /// CloseProtocol after ExitBootServices.
@@ -153,9 +164,12 @@ fn prepare() -> Result<Prepared, String> {
         _ => (0, 0),
     };
 
-    // --- command line: cmdline.txt (whitespace-trimmed) + efifb=...
+    // --- command line: the boot manager's options, else cmdline.txt (whitespace-trimmed), + efifb=...
     let mut cmdline = String::new();
-    if let Some(c) = &cmdline_file {
+    if let Some(o) = load_options() {
+        println!("ferrite-loader: using the boot entry's options instead of {}", CMDLINE_PATH);
+        cmdline.push_str(o.trim());
+    } else if let Some(c) = &cmdline_file {
         cmdline.push_str(core::str::from_utf8(c).map_err(|_| "cmdline.txt is not UTF-8")?.trim());
     }
     match framebuffer() {

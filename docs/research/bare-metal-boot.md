@@ -60,7 +60,7 @@ Ferrite must never call `SetVariable` and never write the ESP.
 
 | Step | What the loader does |
 |---|---|
-| Files | Reads `ferrite` (kernel ELF), `initramfs.cpio.zst` or else `initramfs.cpio`, and `cmdline.txt`. Reads print their time and MB/s. |
+| Files | Reads `ferrite` (kernel ELF), `initramfs.cpio.zst` or else `initramfs.cpio`, and `cmdline.txt`. Reads print their time and MB/s. Options passed by the boot manager (a systemd-boot entry's `options` line) replace `cmdline.txt`. |
 | Kernel | Allocates the exact physical pages of the PT_LOAD segments (today 0x200000–0x3d1000) with AllocatePages(AllocateAddress). If the firmware holds any of them, it prints the firmware's map for that range and returns to systemd-boot after 15 s. The entry point comes from the Xen ELF note of type 18. |
 | Initramfs | A `.zst` file is decompressed before ExitBootServices, straight into allocated pages. The plain cpio goes below 4 GiB if it fits there, else into the lowest free range above 4 GiB. |
 | start_info | PVH `hvm_start_info` (magic 0x336ec578, version 1) with the cmdline, one module, the ACPI 2.0 RSDP and an E820 map converted from the UEFI map. Free, boot-services and loader memory become RAM (1); ACPI reclaim becomes 3, ACPI NVS 4, unusable 5, and everything else 2. The pages holding start_info and the cmdline are marked reserved, because the kernel keeps a pointer into the cmdline for its whole life. |
@@ -117,6 +117,15 @@ Under OVMF the kernel prints the same lines as under PVH, with three differences
 The Samsung 990 PRO (Windows) was shrunk from Linux to make a 1 TiB GPT partition named `ferrite` (p5, between the Windows volume and its recovery partition). Windows' own `chkdsk /f` ran first, from the drive's WinRE image booted in a QEMU VM, because `ntfsresize` found free-space bitmap errors; it needed 0 data relocations. p5 is ext4 made with `mkfs.ext4 -L ferrite -b 4096 -m 0 -O ^has_journal,^metadata_csum -E lazy_itable_init=0`, the features ferrite writes.
 
 Ferrite sees the drive as `/dev/nvme0n1` (the SN850X is blocked) and the partition as `/dev/nvme0n1p5`. It may write only there, and only with `nvme.rw=PARTUUID=<p5's PARTUUID>` in `cmdline.txt` (`blkid -s PARTUUID -o value /dev/<p5>` under Linux). Without it, or if the two GPT copies disagree, the drive is read-only. Tested without risk by booting ferrite in QEMU on the whole real drive with `-drive ...,snapshot=on`: the grant covered exactly p5's sectors, raw writes to the MBR, the Windows and recovery partitions and the sector before p5 were refused, and ext4 on p5 mounted read-write.
+
+p5 is also ferrite's root filesystem: `scripts/mkrootfs.sh <mounted p5>` (run from Linux as a normal user; only the final copy uses sudo) writes busybox, glibc, CPython, zsh, curl, wget, git, nvim, tmux, btop, htop, fastfetch, jq, rsync, lspci, lsusb, aplay and the test binaries, plus `user/rootfs/init`, which mounts /proc, /sys and tmpfs /tmp and /run and keeps a zsh on the console (serial and USB keyboard in, serial and screen out). Two systemd-boot entries share the loader:
+
+| Entry | Command line | Userland |
+|---|---|---|
+| `ferrite` | `cmdline.txt`: `console=tty0 nvme.rw=PARTUUID=<p5> root=/dev/nvme0n1p5` | p5, persistent |
+| `ferrite (initramfs)` | entry `options`: `console=tty0 nvme.rw=PARTUUID=<p5>` | the in-memory initramfs, the fallback if the disk root fails to mount |
+
+Both were booted end to end in QEMU with OVMF, systemd-boot and the real drive attached with `snapshot=on`. Known issue: `tty` reports "not a tty" on the console because `/dev/ttyS0`'s device and inode numbers differ from the console's; job control and Ctrl-C work.
 
 Known limits: no journal, so after a crash run `e2fsck` on p5 from Linux; each I/O copies through a 256 KiB DMA buffer per queue; ferrite has no IOMMU driver, so a buggy DMA address could still corrupt RAM (never disk outside the grant).
 

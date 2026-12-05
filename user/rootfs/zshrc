@@ -1,0 +1,7 @@
+setopt NO_BEEP INTERACTIVE_COMMENTS
+unsetopt PROMPT_SP
+HISTFILE=~/.zsh_history HISTSIZE=10000 SAVEHIST=10000
+setopt APPEND_HISTORY
+autoload -Uz compinit && compinit -u
+PROMPT='%B%F{cyan}root@ferrite%f%b:%B%F{yellow}%~%f%b # '
+alias ls='ls --color=auto' ll='ls -la' vim=nvim

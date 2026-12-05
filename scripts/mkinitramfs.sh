@@ -26,7 +26,8 @@ fi
 # BINS="zsh curl ...": host binaries with their shared-library closure
 add_libs() { ldd "$1" 2>/dev/null | awk '/=> \//{print $3}' | while read -r l; do [ -e "$ROOT/usr/lib/$(basename "$l")" ] || cp -L "$l" "$ROOT"/usr/lib/; done; }
 for b in $BINS; do
-  p=$(command -v "$b"); cp -L "$p" "$ROOT"/usr/bin/; add_libs "$p"
+  # replace busybox's applet link (an absolute symlink: copying through it would write the host's busybox)
+  p=$(command -v "$b"); rm -f "$ROOT/usr/bin/$b" "$ROOT/bin/$b"; cp -L "$p" "$ROOT"/usr/bin/; add_libs "$p"
   case $b in
     zsh) V=$(ls /usr/lib/zsh); mkdir -p "$ROOT"/usr/lib/zsh; cp -a /usr/lib/zsh/$V "$ROOT"/usr/lib/zsh/
          for so in /usr/lib/zsh/$V/zsh/*.so /usr/lib/zsh/$V/zsh/*/*.so; do add_libs "$so"; done

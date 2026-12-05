@@ -1,0 +1,14 @@
+#!/bin/sh
+# ferrite's disk-root init (scripts/mkrootfs.sh): kernel filesystems, then a
+# login-free zsh on the console (serial + USB keyboard in, serial + screen out),
+# started again whenever it exits.
+export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin HOME=/root TERM=linux LANG=C.UTF-8
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t tmpfs tmpfs /tmp
+mount -t tmpfs tmpfs /run
+hostname ferrite
+[ -x /etc/rc.local ] && /etc/rc.local
+echo "ferrite: $(uname -r), root $(awk '$2 == "/" {print $1}' /proc/mounts), $(df -h / | awk 'NR == 2 {print $4}') free"
+cd /root
+while :; do setsid -c /usr/bin/zsh -l </dev/ttyS0 >/dev/ttyS0 2>&1; sleep 1; done
