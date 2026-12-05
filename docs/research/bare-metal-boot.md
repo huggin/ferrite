@@ -98,12 +98,12 @@ Under OVMF the kernel prints the same lines as under PVH, with three differences
 
 | Where | Problem | Suggested fix |
 |---|---|---|
-| kernel/src/main.rs:55 | `max_phys` is the end of the highest *usable* RAM range, which excludes the initramfs. An initramfs at the top of RAM lies outside the direct map, and cpio unpack page-faults (seen at 0xffff800300000000). The loader now avoids the top of RAM. | `max_phys = max(max_phys, bi.initrd.0 + bi.initrd.1)` |
-| kernel/src/mm/paging.rs:46 (and :75) | INVPCID is used without checking CPUID.(7,0):EBX[10]; CR4.PCIDE is set without checking CPUID.1:ECX[17] on the BSP (smp.rs:208 checks it for APs). #UD under TCG. The i7-13700 has both, so tomorrow is unaffected. | Check both bits. Without INVPCID, flush with a CR3 write; without PCID, leave PCIDE clear. |
+| kernel/src/main.rs:55 | Fixed 2026-12-04 (`895c729`). `max_phys` is the end of the highest *usable* RAM range, which excludes the initramfs. An initramfs at the top of RAM lies outside the direct map, and cpio unpack page-faults (seen at 0xffff800300000000). The loader now avoids the top of RAM. | `max_phys = max(max_phys, bi.initrd.0 + bi.initrd.1)` |
+| kernel/src/mm/paging.rs:46 (and :75) | Fixed 2026-12-04 (`169c64d`). INVPCID is used without checking CPUID.(7,0):EBX[10]; CR4.PCIDE is set without checking CPUID.1:ECX[17] on the BSP (smp.rs:208 checks it for APs). #UD under TCG. The i7-13700 has both, so tomorrow is unaffected. | Check both bits. Without INVPCID, flush with a CR3 write; without PCID, leave PCIDE clear. |
 | kernel/src/pci.rs (`assign_roms`) | Fixed 2026-12-05. A ROM BAR the firmware left unassigned (0xfffc0000 under OVMF, inside the flash) now gets the lowest size-aligned address in the 32-bit host bridge window that no memory-map range or BAR uses, as Linux's `pci_assign_unassigned_resources` does; decode stays off. | Without AML the window is inferred: from the end of the memory map below the lowest 32-bit BAR up to ECAM |
 | kernel/src/bootinfo.rs:16-19 | The RAM list holds at most 32 ranges and drops the rest silently. OVMF gives 10, and this board's E820 has 4 RAM ranges, so it is fine today. | Warn when a range is dropped |
 | kernel/src/power.rs:7-10 | Panic and poweroff write QEMU's ports (0xf4, 0x604, 0xB004). On real hardware the PM1a block is elsewhere (FADT), so a panic just halts. | Use FADT PM1a_CNT and SLP_TYP from \_S5 |
-| kernel/src/fb.rs (efifb) | On this machine the GOP framebuffer lies in the 5090's BAR1 at 0x40_0000_0000 (256 GiB), above all RAM, so the direct map does not cover it. | Map the efifb range explicitly (write-combining) rather than through `p2v` |
+| kernel/src/fb.rs (efifb) | Fixed 2026-12-04 (`895c729`: `paging::ioremap`, write-combining). On this machine the GOP framebuffer lies in the 5090's BAR1 at 0x40_0000_0000 (256 GiB), above all RAM, so the direct map does not cover it. | Map the efifb range explicitly (write-combining) rather than through `p2v` |
 
 ### Host facts for the real boot (read without root)
 
@@ -114,9 +114,10 @@ Under OVMF the kernel prints the same lines as under PVH, with three differences
 
 ## Bare-metal boot steps
 
-1. Build the ESP files in the ferrite checkout (no root). Use the initramfs you want, for example the devroot one:
+1. Build the ESP files in the ferrite checkout (no root). Use the initramfs you want, for example the interactive zsh one that `scripts/bare-metal-smoke.sh` builds, with the release kernel:
    ```sh
-   ./scripts/ovmf-boot.sh --esp-only build/devroot/initramfs.cpio.zst console=tty0
+   ./scripts/bare-metal-smoke.sh </dev/null
+   FERRITE=target/x86_64-unknown-none/release/ferrite ./scripts/ovmf-boot.sh --esp-only build/bare-metal-smoke.cpio console=tty0
    ```
    This leaves `build/ovmf/esp/EFI/ferrite/` holding `loader.efi`, `ferrite` (debug info stripped), `initramfs.cpio.zst` and `cmdline.txt`. Optionally boot the same files once more under OVMF first by running the same command without `--esp-only`. The ESP has about 750 MB free.
 2. Copy them to the ESP:
