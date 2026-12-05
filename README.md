@@ -34,15 +34,15 @@ Ferrite runs unmodified Linux x86_64 userspace binaries — `zsh`, `curl`, `rust
   - Native ALSA character device ABI (`/dev/snd/controlC0`, `/dev/snd/pcmC0D0p`, `/proc/asound/*`) with Linux's `hw_params` refinement engine, `MMAP_INTERLEAVED` & `RW_INTERLEAVED`, `poll`/`epoll`, xrun recovery, **`virtio-sound-pci`**, and native **Intel HD Audio 1.0a** (`sound/hda.rs`, CORB/RIRB, AFG widget graph discovery, BDL/LPIB DMA, 1.01 ms start latency).
   - Byte-for-byte identical `aplay -l`, `--dump-hw-params`, and `aplay -v` output compared to Linux; verified pure 440 Hz tone playback on both `virtio-sound` and `ich9-intel-hda` (`scripts/sound-smoke.sh`).
 - **Storage, Filesystems, USB & Input**
-  - Native PCIe **NVMe 1.4/2.0** driver (`nvme.rs`, `/dev/nvme0n1` major 259) with per-CPU lock-free SQ/CQ pairs and PRP scatter-gather lists (up to **3.5 GB/s** sequential read in QEMU).
-  - Native on-disk filesystems: **extent-only `ext4`** (`fs/ext4.rs`, direct ELF `mmap`/`execve` off disk) and **read-write `FAT32`** (`fs/fat32.rs`, LFN + contiguous cluster coalescing), mounted via `mount -t ext4` / `mount -t vfat` (`scripts/nvme-fs-smoke.sh`).
+  - Native PCIe **NVMe 1.4/2.0** driver (`nvme.rs`, `/dev/nvme0n1` major 259) with per-CPU lock-free SQ/CQ pairs and PRP scatter-gather lists (up to **3.6 GB/s** sequential read in QEMU), plus **GPT/MBR partition discovery** (`/dev/nvme0n1p1`, `/dev/sda1`, ...).
+  - Native on-disk filesystems: **read-write extent-only `ext4`** (`fs/ext4.rs`, `eh_depth 0 -> 1` extent tree promotion, `e2fsck -fn` clean, direct ELF `mmap`/`execve` off disk) and **read-write `FAT32`** (`fs/fat32.rs`, LFN + contiguous cluster coalescing), plus **direct persistent-disk rootfs boot** (`root=/dev/nvme0n1p2` with zero initramfs, `scripts/gpt-ext4-root-smoke.sh`).
   - Native xHCI 1.1 host controller driver (MSI/MSI-X, Control, auto-rearming Interrupt IN, 64 KiB scatter-gather chained Bulk TRBs, Isochronous, USB Hub class `0x09`, and runtime hotplug attach/detach via `kworker`).
   - USB Core + `/sys/bus/usb/devices/*` (`lsusb`), Linux `evdev` (`/dev/input/eventN`, `evtest`), USB HID keyboard/mouse/tablet (wired to both `evdev` and interactive console TTY with `Ctrl-C`/`SIGINT`), and USB Mass Storage BOT+SCSI (`/dev/sda`).
 - **UEFI Bootloader & Bare-Metal Readiness**
   - Standalone `uefi-rs` loader (`loader/`) with `zstd` initramfs decompression, GOP framebuffer handoff, E820 conversion, and PVH trampoline (`scripts/ovmf-boot.sh`).
   - 128 GiB MMIO-hole-safe memory map, ACPI FADT `PM1a_CNT`/`_S5_` poweroff + `RESET_REG` reboot, Intel VT-d DMAR PMR teardown, xAPIC→x2APIC transition, CPUID-guarded `PCID`/`INVPCID`, warm-reset RAM panic log ring, port `0x80` POST codes, and a hard PCI safety blocklist.
-- **Experimental NVIDIA / CUDA RM Bring-Up** (`--features nvidia`)
-  - Early OS-layer scaffolding for NVIDIA's open `nv-kernel.o` RM core and `/dev/nvidia*` character devices (see [docs/research/nvidia/PLAN.md](docs/research/nvidia/PLAN.md)).
+- **Pure-Rust NVIDIA / CUDA Bring-Up**
+  - Pure-Rust PCIe BAR0 `RegisterIo` adapter and non-destructive Blackwell/Ada/Ampere silicon & FSP telemetry probe (`kernel/src/nv_rs.rs`), targeting integration with the MIT-licensed clean-room `#![no_std]` Rust driver [nvdriver](https://github.com/nvdriver/nvdriver) (see [docs/research/nvidia/nvdriver-architecture.md](docs/research/nvidia/nvdriver-architecture.md)), alongside earlier `nv-kernel.o` scaffolding (`--features nvidia`).
 
 ---
 
@@ -117,7 +117,8 @@ cargo build --release
 SMP=8 ./scripts/fuzz-smp.sh
 
 # Subsystem smoke tests
-./scripts/nvme-fs-smoke.sh                 # NVMe (3.5 GB/s), ext4 (ELF exec), R/W FAT32
+./scripts/gpt-ext4-root-smoke.sh           # Direct GPT NVMe ext4 rootfs boot (no initrd) + e2fsck
+./scripts/nvme-fs-smoke.sh                 # NVMe (3.6 GB/s), ext4 (ELF exec), R/W FAT32
 ./scripts/usb-io-smoke.sh                  # xHCI, lsusb, HID->evdev, USB storage
 ./scripts/sound-smoke.sh ferrite virtio    # ALSA + virtio-sound 440 Hz FFT check
 ./scripts/sound-smoke.sh ferrite hda       # ALSA + Intel HD Audio 440 Hz FFT check
