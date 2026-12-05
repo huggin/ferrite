@@ -20,8 +20,8 @@ Ferrite runs unmodified Linux x86_64 userspace binaries — `zsh`, `curl`, `rust
 ## Features
 
 - **Core Kernel & SMP**
-  - Symmetric multiprocessing (tested up to 24 CPUs), hybrid P-core/E-core topology awareness, per-CPU run queues, tickless TSC-deadline scheduling, adaptive halt-polling.
-  - Demand-paged B-tree VMAs, copy-on-write `fork`, shared zero page, buddy frame allocator, `mmap`/`munmap`/`mprotect`/`mremap`, `futex`, POSIX signals, `epoll`, `eventfd`, `timerfd`, `signalfd`, `memfd`, UNIX domain sockets, dynamic ELF loading (`glibc` & `musl`).
+  - Symmetric multiprocessing (tested up to 24 CPUs), hybrid P-core/E-core topology awareness, per-CPU run queues, tickless TSC-deadline scheduling, adaptive halt-polling, and minimal kernel threads + `kworker` workqueue (`task/kthread.rs`).
+  - Demand-paged B-tree VMAs with lock-split SMP page-fault zeroing, copy-on-write `fork`, shared zero page, buddy frame allocator, Bonwick two-sheaf per-CPU + per-class barn slab allocator (`mm/heap.rs`), `mmap`/`munmap`/`mprotect`/`mremap`, `futex`, POSIX signals, `epoll`, `eventfd`, `timerfd`, `signalfd`, `memfd`, UNIX domain sockets, dynamic ELF loading (`glibc` & `musl`).
   - **Self-hosting:** boots `rustc` + `cargo` + `rust-lld` inside Ferrite to compile a verified Stage-2 release `ferrite` kernel (`scripts/selfhost.sh`).
 - **Graphics, Console & Wayland**
   - Linear framebuffer (`/dev/fb0`) backed by Bochs VBE (QEMU) or UEFI GOP (`efifb=`), with PAT write-combining `mmap`.
@@ -29,16 +29,18 @@ Ferrite runs unmodified Linux x86_64 userspace binaries — `zsh`, `curl`, `rust
   - Runs stock Wayland compositors (`Sway 1.12`), `kitty`, `btop`, `fastfetch`, and `Mesa llvmpipe` OpenGL ES 3D rendering.
 - **Networking**
   - `virtio-net` (MSI-X, zero-copy RX loans) and Intel I225-V 2.5GbE (`igc`, PCIe VFIO tested).
-  - `smoltcp`-based IPv4/TCP/UDP stack + loopback fast path; runs unmodified `curl` over HTTPS/TLS.
+  - `smoltcp`-based IPv4/TCP/UDP stack + loopback fast path + DHCPv4 (`ip=dhcp` auto-configuring IP/gateway/DNS); runs unmodified `curl` over HTTPS/TLS.
 - **Audio**
-  - Native ALSA character device ABI (`/dev/snd/controlC0`, `/dev/snd/pcmC0D0p`, `/proc/asound/*`) with Linux's `hw_params` refinement engine, `MMAP_INTERLEAVED` & `RW_INTERLEAVED`, `poll`/`epoll`, xrun recovery, and `virtio-sound-pci` backend.
-  - Byte-for-byte identical `aplay -l`, `--dump-hw-params`, and `aplay -v` output compared to Linux; verified pure 440 Hz tone playback (`scripts/sound-smoke.sh`).
-- **USB, Input & Block Storage**
-  - Native xHCI 1.1 host controller driver (MSI/MSI-X, Control, auto-rearming Interrupt IN, 64 KiB scatter-gather chained Bulk TRBs, Isochronous, and USB Hub class `0x09`).
+  - Native ALSA character device ABI (`/dev/snd/controlC0`, `/dev/snd/pcmC0D0p`, `/proc/asound/*`) with Linux's `hw_params` refinement engine, `MMAP_INTERLEAVED` & `RW_INTERLEAVED`, `poll`/`epoll`, xrun recovery, **`virtio-sound-pci`**, and native **Intel HD Audio 1.0a** (`sound/hda.rs`, CORB/RIRB, AFG widget graph discovery, BDL/LPIB DMA, 1.01 ms start latency).
+  - Byte-for-byte identical `aplay -l`, `--dump-hw-params`, and `aplay -v` output compared to Linux; verified pure 440 Hz tone playback on both `virtio-sound` and `ich9-intel-hda` (`scripts/sound-smoke.sh`).
+- **Storage, Filesystems, USB & Input**
+  - Native PCIe **NVMe 1.4/2.0** driver (`nvme.rs`, `/dev/nvme0n1` major 259) with per-CPU lock-free SQ/CQ pairs and PRP scatter-gather lists (up to **3.5 GB/s** sequential read in QEMU).
+  - Native on-disk filesystems: **extent-only `ext4`** (`fs/ext4.rs`, direct ELF `mmap`/`execve` off disk) and **read-write `FAT32`** (`fs/fat32.rs`, LFN + contiguous cluster coalescing), mounted via `mount -t ext4` / `mount -t vfat` (`scripts/nvme-fs-smoke.sh`).
+  - Native xHCI 1.1 host controller driver (MSI/MSI-X, Control, auto-rearming Interrupt IN, 64 KiB scatter-gather chained Bulk TRBs, Isochronous, USB Hub class `0x09`, and runtime hotplug attach/detach via `kworker`).
   - USB Core + `/sys/bus/usb/devices/*` (`lsusb`), Linux `evdev` (`/dev/input/eventN`, `evtest`), USB HID keyboard/mouse/tablet (wired to both `evdev` and interactive console TTY with `Ctrl-C`/`SIGINT`), and USB Mass Storage BOT+SCSI (`/dev/sda`).
 - **UEFI Bootloader & Bare-Metal Readiness**
   - Standalone `uefi-rs` loader (`loader/`) with `zstd` initramfs decompression, GOP framebuffer handoff, E820 conversion, and PVH trampoline (`scripts/ovmf-boot.sh`).
-  - 128 GiB MMIO-hole-safe memory map, xAPIC→x2APIC transition, warm-reset RAM panic log ring, port `0x80` POST codes, and a hard PCI safety blocklist.
+  - 128 GiB MMIO-hole-safe memory map, ACPI FADT `PM1a_CNT`/`_S5_` poweroff + `RESET_REG` reboot, Intel VT-d DMAR PMR teardown, xAPIC→x2APIC transition, CPUID-guarded `PCID`/`INVPCID`, warm-reset RAM panic log ring, port `0x80` POST codes, and a hard PCI safety blocklist.
 - **Experimental NVIDIA / CUDA RM Bring-Up** (`--features nvidia`)
   - Early OS-layer scaffolding for NVIDIA's open `nv-kernel.o` RM core and `/dev/nvidia*` character devices (see [docs/research/nvidia/PLAN.md](docs/research/nvidia/PLAN.md)).
 
@@ -86,6 +88,8 @@ Measured in identical QEMU/KVM configurations (`-cpu host,+invtsc`, pinned P-cor
 | `fork` + `exec` + `wait` | **17.63 µs** | 27.13 µs | **1.54× faster** |
 | Loopback `TCP_RR` (netperf) | **~497k tx/s** | ~313k tx/s | **1.59× faster** |
 | `virtio-net` `TCP_CRR` (netperf) | **~52.6k tx/s** | ~43.3k tx/s | **1.21× faster** |
+| NVMe PCIe sequential read (`dd` 32 MiB) | **3.5 GB/s** | — | Per-CPU SQ/CQ + 256 KiB PRP lists |
+| Intel HDA `START`→first LPIB latency | **1.01 ms** | — | 0.3 ms period jitter (`ich9-intel-hda`) |
 | USB 3.0 Mass Storage (`dd` 64 MiB SG-Bulk) | **1.1–1.2 GB/s** | — | 64 KiB chained xHCI TRBs |
 
 ---
@@ -113,8 +117,10 @@ cargo build --release
 SMP=8 ./scripts/fuzz-smp.sh
 
 # Subsystem smoke tests
+./scripts/nvme-fs-smoke.sh                 # NVMe (3.5 GB/s), ext4 (ELF exec), R/W FAT32
 ./scripts/usb-io-smoke.sh                  # xHCI, lsusb, HID->evdev, USB storage
 ./scripts/sound-smoke.sh ferrite virtio    # ALSA + virtio-sound 440 Hz FFT check
+./scripts/sound-smoke.sh ferrite hda       # ALSA + Intel HD Audio 440 Hz FFT check
 ./scripts/sound-smoke.sh ferrite virtio tests
 
 # Boot through the Rust UEFI loader under OVMF

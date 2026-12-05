@@ -9,7 +9,7 @@ use core::any::Any;
 use core::sync::atomic::{AtomicBool, Ordering};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
-use smoltcp::socket::{tcp, udp};
+use smoltcp::socket::{dhcpv4, tcp, udp};
 use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint, Ipv4Address};
 use crate::errno::*;
@@ -150,6 +150,7 @@ struct Net {
     iface: Interface,
     dev: Virt,
     set: SocketSet<'static>,
+    dhcp: Option<SocketHandle>,
     orphans: Vec<SocketHandle>,
     next_port: u16,
     deadline: u64,
@@ -195,6 +196,44 @@ fn poll_locked(n: &mut Net) {
         if !n.dev.has_rx() { break }
     }
     if n.dev.has_rx() { PENDING.store(true, Ordering::Release); }
+    // Process DHCPv4 lease events (when booted with `ip=dhcp`)
+    if let Some(dh) = n.dhcp {
+        if let Some(ev) = n.set.get_mut::<dhcpv4::Socket>(dh).poll() {
+            let lo = IpCidr::new(IpAddress::Ipv4(Ipv4Address::new(127, 0, 0, 1)), 8);
+            match ev {
+                dhcpv4::Event::Configured(cfg) => {
+                    n.iface.update_ip_addrs(|a| {
+                        a.clear();
+                        let _ = a.push(IpCidr::Ipv4(cfg.address));
+                        let _ = a.push(lo);
+                    });
+                    n.iface.routes_mut().remove_default_ipv4_route();
+                    if let Some(gw) = cfg.router {
+                        let _ = n.iface.routes_mut().add_default_ipv4_route(gw);
+                    }
+                    let dns_first = cfg.dns_servers.first().copied();
+                    crate::println!(
+                        "inet: dhcp configured {} gw {:?} dns {:?}",
+                        cfg.address, cfg.router, dns_first
+                    );
+                    if let Some(dns) = dns_first {
+                        let line = alloc::format!("nameserver {}\n", dns);
+                        if let Ok(etc) = crate::fs::resolve_inode(None, b"/etc", true) {
+                            if let Ok(f) = etc.lookup(b"resolv.conf").or_else(|_| etc.create(b"resolv.conf", crate::fs::S_IFREG | 0o644, 0)) {
+                                let _ = f.truncate(0);
+                                let _ = f.write_at(0, &crate::fs::IoSrc::K(line.as_bytes()), None);
+                            }
+                        }
+                    }
+                }
+                dhcpv4::Event::Deconfigured => {
+                    n.iface.update_ip_addrs(|a| { a.clear(); let _ = a.push(lo); });
+                    n.iface.routes_mut().remove_default_ipv4_route();
+                    crate::println!("inet: dhcp lease lost");
+                }
+            }
+        }
+    }
     // reap closed orphans
     let mut i = 0;
     while i < n.orphans.len() {
@@ -222,7 +261,15 @@ pub fn init(cmdline: &str) {
     cfg.random_seed = rand64();
     let mut iface = Interface::new(cfg, &mut virt, now());
     let lo = IpCidr::new(IpAddress::Ipv4(Ipv4Address::new(127, 0, 0, 1)), 8);
-    if dev.is_some() {
+    let mut set = SocketSet::new(Vec::new());
+    let mut dhcp = None;
+    let use_dhcp = cmdline.split(' ').any(|a| a == "ip=dhcp");
+    if dev.is_some() && use_dhcp {
+        iface.update_ip_addrs(|a| { let _ = a.push(lo); });
+        let h = set.add(dhcpv4::Socket::new());
+        dhcp = Some(h);
+        crate::println!("inet: dhcp client starting, lo 127.0.0.1/8");
+    } else if dev.is_some() {
         let (addr, prefix, gw) = parse_ip(cmdline).unwrap_or((Ipv4Address::new(10, 0, 2, 15), 24, Some(Ipv4Address::new(10, 0, 2, 2))));
         // the NIC address first: smoltcp picks the first address as the source for remote peers
         iface.update_ip_addrs(|a| { let _ = a.push(IpCidr::new(IpAddress::Ipv4(addr), prefix)); let _ = a.push(lo); });
@@ -231,7 +278,12 @@ pub fn init(cmdline: &str) {
     } else {
         iface.update_ip_addrs(|a| { let _ = a.push(lo); });
     }
-    *NET.lock() = Some(Net { iface, dev: virt, set: SocketSet::new(Vec::new()), orphans: Vec::new(), next_port: 49152 + (rand64() % 8192) as u16, deadline: u64::MAX, tcp_pool: Vec::new(), lis_pool: Vec::new() });
+    let mut net = Net { iface, dev: virt, set, dhcp, orphans: Vec::new(), next_port: 49152 + (rand64() % 8192) as u16, deadline: u64::MAX, tcp_pool: Vec::new(), lis_pool: Vec::new() };
+    if use_dhcp && net.dhcp.is_some() {
+        // Kick off initial DHCPDISCOVER right away so lease is ready by userspace init
+        poll_locked(&mut net);
+    }
+    *NET.lock() = Some(net);
 }
 
 fn parse_ip(cmdline: &str) -> Option<(Ipv4Address, u8, Option<Ipv4Address>)> {
