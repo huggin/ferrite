@@ -96,7 +96,9 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     inet::init(bi.cmdline);
     sound::init();
     if bi.cmdline.split(' ').any(|a| a == "strace") { syscall::STRACE.store(true, core::sync::atomic::Ordering::Relaxed); }
-    if bi.initrd.1 > 0 {
+    let root_arg = bi.cmdline.split(' ').find_map(|a| a.strip_prefix("root="));
+    let root_fstype = bi.cmdline.split(' ').find_map(|a| a.strip_prefix("rootfstype=")).unwrap_or("ext4");
+    if root_arg.is_none() && bi.initrd.1 > 0 {
         let data = unsafe { core::slice::from_raw_parts(mm::p2v(bi.initrd.0) as *const u8, bi.initrd.1 as usize) };
         match fs::cpio::unpack(data) {
             Ok(n) => println!("ferrite: initramfs: {} entries", n),
@@ -104,7 +106,26 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
         }
     }
     for d in [&b"dev"[..], b"proc", b"sys", b"tmp", b"run"] { let _ = root.create(d, fs::S_IFDIR | 0o755, 0); }
-    let _ = fs::mount(b"/dev", devdir, "devtmpfs", b"devtmpfs");
+    let _ = fs::mount(b"/dev", devdir.clone(), "devtmpfs", b"devtmpfs");
+    if let Some(root_dev_path) = root_arg {
+        let dev = blk::lookup_by_path(root_dev_path.as_bytes())
+            .unwrap_or_else(|e| panic!("root={} lookup failed: {:?}", root_dev_path, e));
+        let (disk_root, fstype_name) = match root_fstype {
+            "ext4" => (fs::ext4::mount(dev), "ext4"),
+            "vfat" | "fat32" => (fs::fat32::mount(dev), "vfat"),
+            other => panic!("unsupported rootfstype={}", other),
+        };
+        let disk_root = disk_root
+            .unwrap_or_else(|e| panic!("mount root={} ({}) failed: {:?}", root_dev_path, fstype_name, e));
+        let _ = fs::umount(b"/dev");
+        fs::set_root(disk_root.clone());
+        fs::set_root_mount_info(root_dev_path.as_bytes(), fstype_name);
+        if disk_root.lookup(b"dev").is_err() {
+            let _ = disk_root.create(b"dev", fs::S_IFDIR | 0o755, 0);
+        }
+        let _ = fs::mount(b"/dev", devdir, "devtmpfs", b"devtmpfs");
+        println!("ferrite: mounted root {} ({})", root_dev_path, fstype_name);
+    }
     tty::init();
     if let Some((rows, cols)) = fb::fbcon_winsize() {
         tty::set_console_winsize(rows, cols);
@@ -124,7 +145,13 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
 
     #[cfg(feature = "nvidia")]
     if bi.cmdline.split(' ').any(|a| a == "nvidia") { nvidia::init(); }
-    let init_path: &[u8] = bi.cmdline.split(' ').find_map(|a| a.strip_prefix("init=")).map(|s| s.as_bytes()).unwrap_or(b"/init");
+    let init_path: &[u8] = if let Some(p) = bi.cmdline.split(' ').find_map(|a| a.strip_prefix("init=")) {
+        p.as_bytes()
+    } else if fs::resolve_inode(None, b"/init", true).is_ok() {
+        b"/init"
+    } else {
+        b"/sbin/init"
+    };
     start_init(init_path);
     task::sched::idle_loop();
 }

@@ -23,6 +23,62 @@ pub trait BlockDevice: Send + Sync {
     fn write_blocks(&self, lba: u64, buf: &[u8]) -> KResult<()>;
 }
 
+/// Partition slice over a parent `BlockDevice` with bounds-checked LBA offsetting.
+struct PartDev {
+    parent: Arc<dyn BlockDevice>,
+    start_lba: u64,
+    num_blocks: u64,
+    name: String,
+}
+
+impl PartDev {
+    fn check_range(&self, lba: u64, byte_len: usize) -> KResult<u64> {
+        let bs = self.parent.block_size() as usize;
+        if bs == 0 || byte_len % bs != 0 {
+            return Err(EINVAL);
+        }
+        let nblks = (byte_len / bs) as u64;
+        let end = lba.checked_add(nblks).ok_or(EINVAL)?;
+        if end > self.num_blocks {
+            return Err(EINVAL);
+        }
+        self.start_lba.checked_add(lba).ok_or(EINVAL)
+    }
+}
+
+impl BlockDevice for PartDev {
+    fn name(&self) -> &str { &self.name }
+    fn block_size(&self) -> u32 { self.parent.block_size() }
+    fn num_blocks(&self) -> u64 { self.num_blocks }
+    fn read_blocks(&self, lba: u64, buf: &mut [u8]) -> KResult<()> {
+        if buf.is_empty() { return Ok(()); }
+        let phys = self.check_range(lba, buf.len())?;
+        self.parent.read_blocks(phys, buf)
+    }
+    fn write_blocks(&self, lba: u64, buf: &[u8]) -> KResult<()> {
+        if buf.is_empty() { return Ok(()); }
+        let phys = self.check_range(lba, buf.len())?;
+        self.parent.write_blocks(phys, buf)
+    }
+}
+
+#[inline]
+fn u32_le(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+}
+#[inline]
+fn u64_le(b: &[u8], o: usize) -> u64 {
+    u64::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7]])
+}
+
+fn part_dev_name(parent_name: &str, part_num: u64) -> String {
+    if parent_name.as_bytes().last().map(|b| b.is_ascii_digit()).unwrap_or(false) {
+        format!("{}p{}", parent_name, part_num)
+    } else {
+        format!("{}{}", parent_name, part_num)
+    }
+}
+
 struct BlkInode {
     dev: Arc<dyn BlockDevice>,
     major: u64,
@@ -139,8 +195,7 @@ pub fn lookup_by_path(path: &[u8]) -> KResult<Arc<dyn BlockDevice>> {
         .ok_or(ENXIO)
 }
 
-/// Register a block device under an explicit `/dev/<name>` with `(major, minor)`.
-pub fn register_named(dev_name: &str, major: u64, minor: u64, dev: Arc<dyn BlockDevice>) -> String {
+fn register_one(dev_name: &str, major: u64, minor: u64, dev: Arc<dyn BlockDevice>) {
     let inode = Arc::new(BlkInode {
         dev: dev.clone(),
         major,
@@ -154,6 +209,111 @@ pub fn register_named(dev_name: &str, major: u64, minor: u64, dev: Arc<dyn Block
         "blk: /dev/{} -> {} ({} sectors x {} B, {} MiB)",
         dev_name, dev.name(), dev.num_blocks(), dev.block_size(), mib
     );
+}
+
+/// Scan LBA 1 for a GPT header (`"EFI PART"`), falling back to LBA 0 MBR (`0x55AA`).
+fn scan_partitions(dev_name: &str, major: u64, base_minor: u64, dev: &Arc<dyn BlockDevice>) {
+    let bs = dev.block_size() as usize;
+    let total = dev.num_blocks();
+    if bs < 512 || total < 3 {
+        return;
+    }
+
+    // 1. GPT check at LBA 1
+    let mut lba1 = vec![0u8; bs];
+    if dev.read_blocks(1, &mut lba1).is_ok() && &lba1[0..8] == b"EFI PART" {
+        let hdr_sz = u32_le(&lba1, 12) as usize;
+        let part_lba = u64_le(&lba1, 72);
+        let num_entries = (u32_le(&lba1, 80) as usize).min(128);
+        let entry_size = u32_le(&lba1, 84) as usize;
+        if hdr_sz >= 92 && entry_size >= 128 && entry_size <= 4096 && num_entries > 0 && part_lba >= 2 {
+            let n_lbas = (num_entries * entry_size).div_ceil(bs);
+            if part_lba.checked_add(n_lbas as u64).map_or(false, |e| e <= total) {
+                let mut tbl = vec![0u8; n_lbas * bs];
+                if dev.read_blocks(part_lba, &mut tbl).is_ok() {
+                    for i in 0..num_entries {
+                        let off = i * entry_size;
+                        let e = &tbl[off..off + 128];
+                        if e[0..16].iter().all(|&b| b == 0) {
+                            continue;
+                        }
+                        let first_lba = u64_le(e, 32);
+                        let last_lba = u64_le(e, 40);
+                        if first_lba == 0 || last_lba < first_lba || last_lba >= total {
+                            continue;
+                        }
+                        let part_num = (i + 1) as u64;
+                        if part_num > 15 || base_minor + part_num > 255 {
+                            continue;
+                        }
+                        let pdev = Arc::new(PartDev {
+                            parent: dev.clone(),
+                            start_lba: first_lba,
+                            num_blocks: last_lba - first_lba + 1,
+                            name: format!("{} [GPT #{}]", dev.name(), part_num),
+                        });
+                        let pname = part_dev_name(dev_name, part_num);
+                        register_one(&pname, major, base_minor + part_num, pdev);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // 2. MBR fallback at LBA 0 (skipping FAT VBRs and protective 0xEE entries)
+    let mut lba0 = vec![0u8; bs];
+    if dev.read_blocks(0, &mut lba0).is_err() {
+        return;
+    }
+    if lba0[510] != 0x55 || lba0[511] != 0xAA {
+        return;
+    }
+    // Reject unpartitioned FAT16/FAT32 VBRs whose boot sector also ends in 0x55AA.
+    if &lba0[82..87] == b"FAT32" || &lba0[54..57] == b"FAT" {
+        return;
+    }
+    // Valid MBR partition slots have bootable flag 0x00 or 0x80.
+    for i in 0..4 {
+        let status = lba0[446 + i * 16];
+        if status != 0x00 && status != 0x80 {
+            return;
+        }
+    }
+    for i in 0..4 {
+        let off = 446 + i * 16;
+        let ptype = lba0[off + 4];
+        if ptype == 0 || ptype == 0xEE {
+            continue;
+        }
+        let start_lba = u32_le(&lba0, off + 8) as u64;
+        let count = u32_le(&lba0, off + 12) as u64;
+        if start_lba == 0 || count == 0 {
+            continue;
+        }
+        if start_lba.checked_add(count).map_or(true, |e| e > total) {
+            continue;
+        }
+        let part_num = (i + 1) as u64;
+        if base_minor + part_num > 255 {
+            continue;
+        }
+        let pdev = Arc::new(PartDev {
+            parent: dev.clone(),
+            start_lba,
+            num_blocks: count,
+            name: format!("{} [MBR #{}]", dev.name(), part_num),
+        });
+        let pname = part_dev_name(dev_name, part_num);
+        register_one(&pname, major, base_minor + part_num, pdev);
+    }
+}
+
+/// Register a block device under an explicit `/dev/<name>` with `(major, minor)`,
+/// and automatically scan GPT / MBR partitions.
+pub fn register_named(dev_name: &str, major: u64, minor: u64, dev: Arc<dyn BlockDevice>) -> String {
+    register_one(dev_name, major, minor, dev.clone());
+    scan_partitions(dev_name, major, minor, &dev);
     String::from(dev_name)
 }
 
