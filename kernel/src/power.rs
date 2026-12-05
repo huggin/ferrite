@@ -10,7 +10,11 @@ static PANICKING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBoo
 /// The panic handler is about to power off: shut drives down without taking locks it may not get.
 pub fn mark_panic() { PANICKING.store(true, core::sync::atomic::Ordering::Relaxed) }
 
-fn shutdown_devices() { crate::nvme::shutdown(PANICKING.load(core::sync::atomic::Ordering::Relaxed)) }
+fn shutdown_devices() {
+    let panicking = PANICKING.load(core::sync::atomic::Ordering::Relaxed);
+    if !panicking { crate::fs::ext4::sync_all(true); }
+    crate::nvme::shutdown(panicking);
+}
 
 pub fn init(rsdp: u64) {
     if let Some(p) = bootinfo::fadt_power_info(rsdp) {

@@ -396,6 +396,13 @@ impl BlockDevice for NvmeNamespace {
     fn write_blocks(&self, lba: u64, buf: &[u8]) -> KResult<()> {
         self.do_io(NVM_WRITE, lba, Some(buf), None)
     }
+    fn flush(&self) -> KResult<()> {
+        if self.ctrl.fence.lock().is_some() {
+            self.ctrl.flush(self.nsid)
+        } else {
+            Ok(())
+        }
+    }
     fn writable(&self, lba: u64, count: u64) -> bool {
         count != 0 && self.ctrl.fence.lock().is_some_and(|f| f.allows(self.nsid, lba, count - 1))
     }

@@ -3,6 +3,7 @@ pub mod tmpfs;
 pub mod cpio;
 pub mod dev;
 pub mod ext4;
+pub mod jbd2;
 pub mod fat32;
 pub mod pipe;
 pub mod proc;

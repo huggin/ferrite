@@ -1,0 +1,462 @@
+//! Minimalist ext4 JBD2 (Journaling Block Device 2) metadata journal.
+//!
+//! Supports Linux-compatible JBD2 superblock v1/v2 (`s_incompat` up to
+//! `REVOKE | 64BIT`), full 3-pass crash recovery (`PASS_SCAN -> PASS_REVOKE ->
+//! PASS_REPLAY`), `JBD2_FLAG_ESCAPE` magic escaping, and `data=ordered` atomic
+//! metadata transactions with NVMe/block `flush()` barriers.
+use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+use crate::blk::BlockDevice;
+use crate::errno::*;
+
+const JBD2_MAGIC: u32 = 0xC03B_3998;
+
+const JBD2_DESCRIPTOR_BLOCK: u32 = 1;
+const JBD2_COMMIT_BLOCK: u32 = 2;
+const JBD2_SUPERBLOCK_V1: u32 = 3;
+const JBD2_SUPERBLOCK_V2: u32 = 4;
+const JBD2_REVOKE_BLOCK: u32 = 5;
+
+const JBD2_FLAG_ESCAPE: u16 = 0x01;
+const JBD2_FLAG_SAME_UUID: u16 = 0x02;
+const JBD2_FLAG_LAST_TAG: u16 = 0x08;
+
+const JBD2_FEATURE_INCOMPAT_REVOKE: u32 = 0x01;
+const JBD2_FEATURE_INCOMPAT_64BIT: u32 = 0x02;
+const JBD2_SUPPORTED_INCOMPAT: u32 = JBD2_FEATURE_INCOMPAT_REVOKE | JBD2_FEATURE_INCOMPAT_64BIT;
+
+#[inline]
+fn be16(b: &[u8], o: usize) -> u16 { u16::from_be_bytes([b[o], b[o + 1]]) }
+#[inline]
+fn be32(b: &[u8], o: usize) -> u32 { u32::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) }
+#[inline]
+fn be64(b: &[u8], o: usize) -> u64 {
+    u64::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7]])
+}
+#[inline]
+fn put_be16(b: &mut [u8], o: usize, v: u16) { b[o..o + 2].copy_from_slice(&v.to_be_bytes()); }
+#[inline]
+fn put_be32(b: &mut [u8], o: usize, v: u32) { b[o..o + 4].copy_from_slice(&v.to_be_bytes()); }
+
+#[derive(Clone, Copy)]
+pub struct JournalExtent {
+    pub logical: u32,
+    pub phys: u64,
+    pub len: u32,
+}
+
+pub struct Journal {
+    dev: Arc<dyn BlockDevice>,
+    block_size: usize,
+    extents: Vec<JournalExtent>,
+    sb_raw: Vec<u8>,
+    maxlen: u32,
+    first: u32,
+    sequence: u32,
+    head: u32,
+    start: u32,
+    incompat: u32,
+    uuid: [u8; 16],
+    uncheckpointed: u32,
+}
+
+#[derive(Clone, Copy)]
+struct ReplayTag {
+    fs_blk: u64,
+    jdata_blk: u32,
+    escaped: bool,
+}
+
+struct ScannedTx {
+    seq: u32,
+    tags: Vec<ReplayTag>,
+}
+
+impl Journal {
+    #[inline]
+    fn is_64bit(&self) -> bool { (self.incompat & JBD2_FEATURE_INCOMPAT_64BIT) != 0 }
+
+    #[inline]
+    fn tag_base_size(&self) -> usize { if self.is_64bit() { 12 } else { 8 } }
+
+    #[inline]
+    fn next_jblk(&self, cur: u32) -> u32 {
+        let n = cur + 1;
+        if n >= self.maxlen { self.first } else { n }
+    }
+
+    fn map_jblk(&self, jblk: u32) -> KResult<u64> {
+        let idx = self.extents.partition_point(|e| e.logical.saturating_add(e.len) <= jblk);
+        if idx < self.extents.len() {
+            let e = self.extents[idx];
+            if jblk >= e.logical && jblk < e.logical.saturating_add(e.len) {
+                return Ok(e.phys + (jblk - e.logical) as u64);
+            }
+        }
+        Err(EIO)
+    }
+
+    fn read_fs_block(&self, fs_blk: u64, dst: &mut [u8]) -> KResult<()> {
+        let dev_bs = self.dev.block_size() as u64;
+        let byte_off = fs_blk * self.block_size as u64;
+        if byte_off % dev_bs != 0 || (dst.len() as u64) % dev_bs != 0 {
+            return Err(EIO);
+        }
+        self.dev.read_blocks(byte_off / dev_bs, dst)
+    }
+
+    fn write_fs_block(&self, fs_blk: u64, src: &[u8]) -> KResult<()> {
+        let dev_bs = self.dev.block_size() as u64;
+        let byte_off = fs_blk * self.block_size as u64;
+        if byte_off % dev_bs != 0 || (src.len() as u64) % dev_bs != 0 {
+            return Err(EIO);
+        }
+        self.dev.write_blocks(byte_off / dev_bs, src)
+    }
+
+    fn read_jblk(&self, jblk: u32, dst: &mut [u8]) -> KResult<()> {
+        let p = self.map_jblk(jblk)?;
+        self.read_fs_block(p, dst)
+    }
+
+    fn write_jblk(&self, jblk: u32, src: &[u8]) -> KResult<()> {
+        let p = self.map_jblk(jblk)?;
+        self.write_fs_block(p, src)
+    }
+
+    fn write_sb(&mut self) -> KResult<()> {
+        put_be32(&mut self.sb_raw, 24, self.sequence);
+        put_be32(&mut self.sb_raw, 28, self.start);
+        self.write_jblk(0, &self.sb_raw.clone())
+    }
+
+    /// Parse descriptor block tags (non-CSUM_V3 format).
+    fn parse_descriptor_tags(&self, blk: &[u8]) -> Vec<(u64, bool)> {
+        let mut out = Vec::new();
+        let mut off = 12usize;
+        let base_sz = self.tag_base_size();
+        while off + base_sz <= self.block_size {
+            let blk_lo = be32(blk, off) as u64;
+            let flags = be16(blk, off + 6);
+            let blk_hi = if self.is_64bit() { be32(blk, off + 8) as u64 } else { 0 };
+            let fs_blk = (blk_hi << 32) | blk_lo;
+            out.push((fs_blk, (flags & JBD2_FLAG_ESCAPE) != 0));
+            off += base_sz;
+            if (flags & JBD2_FLAG_SAME_UUID) == 0 {
+                off += 16;
+            }
+            if (flags & JBD2_FLAG_LAST_TAG) != 0 {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Open journal inode 8's extent map and perform full 3-pass JBD2 recovery
+    /// if `s_start != 0`. Returns `(Journal, replayed_txs, replayed_blocks)`.
+    pub fn open_and_recover(
+        dev: Arc<dyn BlockDevice>,
+        block_size: usize,
+        extents: Vec<JournalExtent>,
+    ) -> KResult<(Self, u32, u32)> {
+        if extents.is_empty() || block_size < 1024 {
+            return Err(EINVAL);
+        }
+        let mut sb_raw = vec![0u8; block_size];
+        let mut j = Journal {
+            dev,
+            block_size,
+            extents,
+            sb_raw: Vec::new(),
+            maxlen: 0,
+            first: 1,
+            sequence: 1,
+            head: 1,
+            start: 0,
+            incompat: 0,
+            uuid: [0; 16],
+            uncheckpointed: 0,
+        };
+        j.read_jblk(0, &mut sb_raw)?;
+        let magic = be32(&sb_raw, 0);
+        let btype = be32(&sb_raw, 4);
+        if magic != JBD2_MAGIC || (btype != JBD2_SUPERBLOCK_V1 && btype != JBD2_SUPERBLOCK_V2) {
+            return Err(EINVAL);
+        }
+        let j_bs = be32(&sb_raw, 12) as usize;
+        let maxlen = be32(&sb_raw, 16);
+        let first = be32(&sb_raw, 20);
+        let sequence = be32(&sb_raw, 24);
+        let start = be32(&sb_raw, 28);
+        let incompat = if btype == JBD2_SUPERBLOCK_V2 { be32(&sb_raw, 40) } else { 0 };
+        if j_bs != block_size || first == 0 || maxlen <= first + 4 {
+            return Err(EINVAL);
+        }
+        if (incompat & !JBD2_SUPPORTED_INCOMPAT) != 0 {
+            return Err(EOPNOTSUPP);
+        }
+        let mut uuid = [0u8; 16];
+        uuid.copy_from_slice(&sb_raw[48..64]);
+
+        j.sb_raw = sb_raw;
+        j.maxlen = maxlen;
+        j.first = first;
+        j.sequence = sequence.max(1);
+        j.head = first;
+        j.start = start;
+        j.incompat = incompat;
+        j.uuid = uuid;
+
+        let mut replayed_txs = 0u32;
+        let mut replayed_blks = 0u32;
+        if j.start != 0 && j.start >= j.first && j.start < j.maxlen {
+            let (txs, blks) = j.recover()?;
+            replayed_txs = txs;
+            replayed_blks = blks;
+        } else if j.start != 0 {
+            // Corrupt start pointer: refuse unsafe R/W mount
+            return Err(EIO);
+        }
+        Ok((j, replayed_txs, replayed_blks))
+    }
+
+    /// Standard 3-pass JBD2 recovery: PASS_SCAN -> PASS_REVOKE -> PASS_REPLAY.
+    fn recover(&mut self) -> KResult<(u32, u32)> {
+        let mut blk = vec![0u8; self.block_size];
+        let mut cur = self.start;
+        let mut seq = self.sequence;
+        let mut visited = 0u32;
+        let max_scan = self.maxlen - self.first;
+
+        // Pass 1: PASS_SCAN — find all complete committed transactions
+        let mut committed: Vec<ScannedTx> = Vec::new();
+        let mut pending_tags: Vec<ReplayTag> = Vec::new();
+        let mut revoke_blocks: Vec<(u32, u32)> = Vec::new(); // (jblk, tx_seq)
+
+        while visited < max_scan {
+            self.read_jblk(cur, &mut blk)?;
+            if be32(&blk, 0) != JBD2_MAGIC {
+                break;
+            }
+            let btype = be32(&blk, 4);
+            let bseq = be32(&blk, 8);
+            if bseq != seq {
+                break;
+            }
+            match btype {
+                JBD2_DESCRIPTOR_BLOCK => {
+                    let tags = self.parse_descriptor_tags(&blk);
+                    cur = self.next_jblk(cur);
+                    visited += 1;
+                    if visited + tags.len() as u32 > max_scan {
+                        break;
+                    }
+                    for (fs_blk, escaped) in tags {
+                        pending_tags.push(ReplayTag { fs_blk, jdata_blk: cur, escaped });
+                        cur = self.next_jblk(cur);
+                        visited += 1;
+                    }
+                }
+                JBD2_REVOKE_BLOCK => {
+                    revoke_blocks.push((cur, seq));
+                    cur = self.next_jblk(cur);
+                    visited += 1;
+                }
+                JBD2_COMMIT_BLOCK => {
+                    let tags = core::mem::take(&mut pending_tags);
+                    committed.push(ScannedTx { seq, tags });
+                    seq = seq.wrapping_add(1);
+                    if seq == 0 { seq = 1; }
+                    cur = self.next_jblk(cur);
+                    visited += 1;
+                }
+                _ => break,
+            }
+        }
+
+        // Pass 2: PASS_REVOKE — build map of fs_blk -> highest committed revoke seq
+        let max_commit_seq = committed.last().map(|t| t.seq);
+        let mut revoked: BTreeMap<u64, u32> = BTreeMap::new();
+        if let Some(max_seq) = max_commit_seq {
+            let entry_sz = if self.is_64bit() { 8 } else { 4 };
+            for (r_jblk, r_seq) in revoke_blocks {
+                // Only honor revoke blocks belonging to committed transactions
+                if seq_after(r_seq, max_seq) { continue; }
+                self.read_jblk(r_jblk, &mut blk)?;
+                let count = (be32(&blk, 12) as usize).min(self.block_size);
+                let mut off = 16usize;
+                while off + entry_sz <= count {
+                    let fs_blk = if entry_sz == 8 { be64(&blk, off) } else { be32(&blk, off) as u64 };
+                    let entry = revoked.entry(fs_blk).or_insert(r_seq);
+                    if seq_after(r_seq, *entry) { *entry = r_seq; }
+                    off += entry_sz;
+                }
+            }
+        }
+
+        // Pass 3: PASS_REPLAY — apply non-revoked blocks from committed transactions
+        let mut replayed_blks = 0u32;
+        for tx in &committed {
+            for tag in &tx.tags {
+                if let Some(&r_seq) = revoked.get(&tag.fs_blk) {
+                    if !seq_after(tx.seq, r_seq) {
+                        continue;
+                    }
+                }
+                self.read_jblk(tag.jdata_blk, &mut blk)?;
+                if tag.escaped {
+                    put_be32(&mut blk, 0, JBD2_MAGIC);
+                }
+                self.write_fs_block(tag.fs_blk, &blk)?;
+                replayed_blks += 1;
+            }
+        }
+
+        // Persist replayed home blocks, then mark journal clean
+        self.dev.flush()?;
+        self.sequence = seq;
+        self.start = 0;
+        self.head = self.first;
+        self.uncheckpointed = 0;
+        self.write_sb()?;
+        self.dev.flush()?;
+
+        Ok((committed.len() as u32, replayed_blks))
+    }
+
+    /// Atomically journal and apply a batch of dirty metadata blocks.
+    ///
+    /// Caller must already have written any associated file data blocks to disk
+    /// (`data=ordered` semantics). If `checkpoint_now` is true (e.g., blocks were
+    /// freed), the home blocks are flushed and `s_start` is cleared immediately so
+    /// freed blocks can never be overwritten by a stale replay.
+    pub fn commit_tx(&mut self, dirty: &BTreeMap<u64, Vec<u8>>, checkpoint_now: bool) -> KResult<()> {
+        if dirty.is_empty() {
+            return Ok(());
+        }
+        let ring_cap = self.maxlen - self.first;
+        // Max tags per descriptor block: header(12) + first tag(base+16) + rest(base)
+        let base_sz = self.tag_base_size();
+        let max_tags_per_desc = 1 + (self.block_size - 12 - base_sz - 16) / base_sz;
+        let num_blks = dirty.len();
+        let num_descs = num_blks.div_ceil(max_tags_per_desc);
+        let needed = (num_descs + num_blks + 1) as u32;
+        if needed >= ring_cap / 2 {
+            return Err(ENOSPC);
+        }
+
+        // Checkpoint before wrapping past 25% of the ring (keeps room & bounds replay)
+        if self.uncheckpointed + needed >= ring_cap / 4 {
+            self.checkpoint()?;
+        }
+
+        // Transition journal from clean -> active (`s_start = head`)
+        if self.start == 0 {
+            self.start = self.head;
+            self.write_sb()?;
+            self.dev.flush()?;
+        }
+
+        let seq = self.sequence;
+        let entries: Vec<(u64, &[u8])> = dirty.iter().map(|(&k, v)| (k, v.as_slice())).collect();
+        let mut cursor = self.head;
+        let mut desc_buf = vec![0u8; self.block_size];
+        let mut esc_buf = vec![0u8; self.block_size];
+
+        // 1. Write descriptor block(s) + metadata payload copies into journal ring
+        for chunk in entries.chunks(max_tags_per_desc) {
+            desc_buf.fill(0);
+            put_be32(&mut desc_buf, 0, JBD2_MAGIC);
+            put_be32(&mut desc_buf, 4, JBD2_DESCRIPTOR_BLOCK);
+            put_be32(&mut desc_buf, 8, seq);
+
+            let mut off = 12usize;
+            for (idx, &(fs_blk, data)) in chunk.iter().enumerate() {
+                let mut flags = 0u16;
+                if data.len() >= 4 && be32(data, 0) == JBD2_MAGIC {
+                    flags |= JBD2_FLAG_ESCAPE;
+                }
+                if idx > 0 {
+                    flags |= JBD2_FLAG_SAME_UUID;
+                }
+                if idx + 1 == chunk.len() {
+                    flags |= JBD2_FLAG_LAST_TAG;
+                }
+                put_be32(&mut desc_buf, off, (fs_blk & 0xffff_ffff) as u32);
+                put_be16(&mut desc_buf, off + 4, 0); // checksum (none)
+                put_be16(&mut desc_buf, off + 6, flags);
+                if self.is_64bit() {
+                    put_be32(&mut desc_buf, off + 8, (fs_blk >> 32) as u32);
+                }
+                off += base_sz;
+                if idx == 0 {
+                    desc_buf[off..off + 16].copy_from_slice(&self.uuid);
+                    off += 16;
+                }
+            }
+
+            self.write_jblk(cursor, &desc_buf)?;
+            cursor = self.next_jblk(cursor);
+
+            for &(_, data) in chunk {
+                if data.len() >= 4 && be32(data, 0) == JBD2_MAGIC {
+                    esc_buf.copy_from_slice(data);
+                    esc_buf[0..4].fill(0);
+                    self.write_jblk(cursor, &esc_buf)?;
+                } else {
+                    self.write_jblk(cursor, data)?;
+                }
+                cursor = self.next_jblk(cursor);
+            }
+        }
+
+        // 2. Barrier #1: ensure all data blocks + descriptor + payload blocks are durable
+        self.dev.flush()?;
+
+        // 3. Write commit block + Barrier #2: transaction is now atomic & recoverable
+        desc_buf.fill(0);
+        put_be32(&mut desc_buf, 0, JBD2_MAGIC);
+        put_be32(&mut desc_buf, 4, JBD2_COMMIT_BLOCK);
+        put_be32(&mut desc_buf, 8, seq);
+        self.write_jblk(cursor, &desc_buf)?;
+        cursor = self.next_jblk(cursor);
+        self.dev.flush()?;
+
+        self.sequence = seq.wrapping_add(1);
+        if self.sequence == 0 { self.sequence = 1; }
+        self.head = cursor;
+        self.uncheckpointed += needed;
+
+        // 4. Write dirty metadata blocks to their home locations
+        for &(fs_blk, data) in &entries {
+            self.write_fs_block(fs_blk, data)?;
+        }
+
+        if checkpoint_now {
+            self.checkpoint()?;
+        }
+        Ok(())
+    }
+
+    /// Flush all home-location writes and reset journal `s_start = 0` (clean).
+    pub fn checkpoint(&mut self) -> KResult<()> {
+        if self.start == 0 {
+            return Ok(());
+        }
+        self.dev.flush()?;
+        self.start = 0;
+        self.head = self.first;
+        self.uncheckpointed = 0;
+        self.write_sb()?;
+        self.dev.flush()?;
+        Ok(())
+    }
+}
+
+/// RFC 1982 / JBD2 wrapping sequence comparison: true if `a` is strictly after `b`.
+#[inline]
+fn seq_after(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) > 0
+}

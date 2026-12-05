@@ -13,15 +13,15 @@
 //!   so existing checksummed/journaled disks remain safe for read + direct ELF exec.
 //! - Bounded per-mount block cache + coherent `get_page()` page cache for `mmap`/`execve`.
 use alloc::collections::BTreeMap;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::any::Any;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use crate::blk::BlockDevice;
 use crate::errno::*;
 use crate::fs::{
-    self, DirEntry, File, Inode, IoBuf, IoSrc, Stat, DT_BLK, DT_CHR, DT_DIR, DT_FIFO, DT_LNK,
+    self, jbd2, DirEntry, File, Inode, IoBuf, IoSrc, Stat, DT_BLK, DT_CHR, DT_DIR, DT_FIFO, DT_LNK,
     DT_REG, DT_SOCK, DT_UNKNOWN, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG,
 };
 use crate::mm::{frame, p2v};
@@ -32,6 +32,7 @@ const EXT4_INDEX_FL: u32 = 0x0000_1000;
 const EXT4_EXTENTS_FL: u32 = 0x0008_0000;
 const EXT4_EH_MAGIC: u16 = 0xF30A;
 
+const EXT4_COMPAT_HAS_JOURNAL: u32 = 0x0004;
 const EXT4_INCOMPAT_RECOVER: u32 = 0x0004;
 const EXT4_INCOMPAT_64BIT: u32 = 0x0080;
 
@@ -213,6 +214,38 @@ fn merge_or_insert_extent(exts: &mut Vec<Extent>, new_ext: Extent) {
     exts.insert(ins, new_ext);
 }
 
+#[derive(Default)]
+struct TxState {
+    active: bool,
+    dirty: BTreeMap<u64, Vec<u8>>,
+    freed_blocks: bool,
+}
+
+static MOUNTED_EXT4: SpinLock<Vec<Weak<Ext4Fs>>> = SpinLock::new(Vec::new());
+
+/// Checkpoint all mounted journaled ext4 filesystems. When `clear_recover` is
+/// true (clean shutdown / reboot / kexec), also clears `EXT4_INCOMPAT_RECOVER`
+/// in the superblock so Linux `e2fsck` sees a cleanly unmounted volume.
+pub fn sync_all(clear_recover: bool) {
+    let live: Vec<Arc<Ext4Fs>> = {
+        let mut m = MOUNTED_EXT4.lock();
+        m.retain(|w| w.strong_count() > 0);
+        m.iter().filter_map(|w| w.upgrade()).collect()
+    };
+    for fs in live {
+        if fs.read_only { continue; }
+        let _mg = fs.meta_lock.lock();
+        if let Some(j) = fs.journal.lock().as_mut() {
+            let _ = j.checkpoint();
+        }
+        if clear_recover && fs.recover_set.load(Ordering::Relaxed) {
+            if fs.set_incompat_recover(false).is_ok() {
+                fs.recover_set.store(false, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 struct Ext4Fs {
     dev: Arc<dyn BlockDevice>,
     dev_id: u64,
@@ -231,7 +264,10 @@ struct Ext4Fs {
     read_only: bool,
     gdt_block: u64,
     next_alloc_group: AtomicU32,
+    recover_set: AtomicBool,
     meta_lock: SpinLock<()>,
+    journal: SpinLock<Option<jbd2::Journal>>,
+    tx: SpinLock<TxState>,
     cache: SpinLock<BTreeMap<u64, Arc<[u8]>>>,
     inodes: SpinLock<BTreeMap<u32, Arc<Ext4Inode>>>,
 }
@@ -304,7 +340,9 @@ impl Ext4Fs {
         Ok(arc)
     }
 
-    fn write_block(&self, blk: u64, data: &[u8]) -> KResult<()> {
+    /// Direct block write (bypasses JBD2): used for `data=ordered` file data
+    /// blocks and direct superblock flag updates.
+    fn write_data_block(&self, blk: u64, data: &[u8]) -> KResult<()> {
         if data.len() != self.block_size { return Err(EINVAL); }
         self.write_bytes_raw(blk * self.block_size as u64, data)?;
         let arc: Arc<[u8]> = Arc::from(data);
@@ -315,6 +353,132 @@ impl Ext4Fs {
             }
         }
         c.insert(blk, arc);
+        Ok(())
+    }
+
+    /// Metadata block write: buffered in the active JBD2 transaction when
+    /// journaling is enabled, otherwise written directly to disk.
+    fn write_block(&self, blk: u64, data: &[u8]) -> KResult<()> {
+        if data.len() != self.block_size { return Err(EINVAL); }
+        {
+            let mut tx = self.tx.lock();
+            if tx.active {
+                tx.dirty.insert(blk, data.to_vec());
+                let arc: Arc<[u8]> = Arc::from(data);
+                let mut c = self.cache.lock();
+                if c.len() >= CACHE_MAX_BLOCKS && !c.contains_key(&blk) {
+                    if let Some(&first) = c.keys().next() {
+                        c.remove(&first);
+                    }
+                }
+                c.insert(blk, arc);
+                return Ok(());
+            }
+        }
+        self.write_data_block(blk, data)
+    }
+
+    fn set_incompat_recover(&self, enable: bool) -> KResult<()> {
+        let sb_blk = 1024u64 / self.block_size as u64;
+        let sb_off = (1024u64 % self.block_size as u64) as usize;
+        let mut blk_buf = self.read_block(sb_blk)?.to_vec();
+        let sb = &mut blk_buf[sb_off..sb_off + 1024];
+        let mut incompat = u32_le(sb, 96);
+        let new_incompat = if enable { incompat | EXT4_INCOMPAT_RECOVER } else { incompat & !EXT4_INCOMPAT_RECOVER };
+        if new_incompat != incompat {
+            incompat = new_incompat;
+            put_u32(sb, 96, incompat);
+            self.write_data_block(sb_blk, &blk_buf)?;
+            self.dev.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Run a metadata mutation inside an atomic JBD2 transaction (caller holds `meta_lock`).
+    fn with_tx<R>(&self, f: impl FnOnce() -> KResult<R>) -> KResult<R> {
+        if self.journal.lock().is_none() {
+            return f();
+        }
+        if !self.recover_set.load(Ordering::Relaxed) {
+            self.set_incompat_recover(true)?;
+            self.recover_set.store(true, Ordering::Relaxed);
+        }
+        {
+            let mut tx = self.tx.lock();
+            tx.active = true;
+            tx.dirty.clear();
+            tx.freed_blocks = false;
+        }
+        let res = f();
+        let (dirty, freed) = {
+            let mut tx = self.tx.lock();
+            tx.active = false;
+            (core::mem::take(&mut tx.dirty), tx.freed_blocks)
+        };
+        match res {
+            Ok(v) => {
+                if !dirty.is_empty() {
+                    let mut jg = self.journal.lock();
+                    if let Some(j) = jg.as_mut() {
+                        if let Err(e) = j.commit_tx(&dirty, freed) {
+                            for &blk in dirty.keys() { self.invalidate_block(blk); }
+                            return Err(e);
+                        }
+                    }
+                }
+                Ok(v)
+            }
+            Err(e) => {
+                // Roll back cached metadata blocks from the aborted transaction
+                for &blk in dirty.keys() { self.invalidate_block(blk); }
+                Err(e)
+            }
+        }
+    }
+
+    /// Collect all physical extents of an extent-tree inode (used to map journal inode 8).
+    fn collect_inode_extents(&self, ino: u32) -> KResult<Vec<jbd2::JournalExtent>> {
+        if ino == 0 || ino > self.inodes_count { return Err(ENOENT); }
+        let group = (ino - 1) / self.inodes_per_group;
+        let idx = ((ino - 1) % self.inodes_per_group) as u64;
+        let gd = self.read_gdt(group)?;
+        let byte_off = gd.inode_table * self.block_size as u64 + idx * self.inode_size as u64;
+        let blk = byte_off / self.block_size as u64;
+        let off = (byte_off % self.block_size as u64) as usize;
+        let raw = self.read_block(blk)?;
+        if off + 128 > raw.len() { return Err(EIO); }
+        let d = &raw[off..off + 128];
+        let flags = u32_le(d, 32);
+        if (flags & EXT4_EXTENTS_FL) == 0 {
+            return Err(EOPNOTSUPP);
+        }
+        let mut i_block = [0u8; 60];
+        i_block.copy_from_slice(&d[40..100]);
+        let mut out = Vec::new();
+        self.collect_extent_node(&i_block, &mut out, 0)?;
+        out.sort_by_key(|e| e.logical);
+        Ok(out)
+    }
+
+    fn collect_extent_node(&self, buf: &[u8], out: &mut Vec<jbd2::JournalExtent>, level: usize) -> KResult<()> {
+        if level > 6 || buf.len() < 12 || u16_le(buf, 0) != EXT4_EH_MAGIC {
+            return Err(EIO);
+        }
+        let depth = u16_le(buf, 6);
+        if depth == 0 {
+            for e in parse_leaf_extents(buf)? {
+                out.push(jbd2::JournalExtent {
+                    logical: e.ee_block,
+                    phys: e.ee_start,
+                    len: e.len(),
+                });
+            }
+            return Ok(());
+        }
+        for idx in parse_index_entries(buf)? {
+            let child = self.read_block(idx.ei_leaf)?;
+            self.collect_extent_node(&child, out, level + 1)?;
+        }
         Ok(())
     }
 
@@ -472,6 +636,10 @@ impl Ext4Fs {
                 self.invalidate_block(start + (b - bit) as u64);
             }
             if freed > 0 {
+                {
+                    let mut tx = self.tx.lock();
+                    if tx.active { tx.freed_blocks = true; }
+                }
                 self.write_block(gd.block_bitmap, &bmp)?;
                 gd.free_blocks = gd.free_blocks.saturating_add(freed);
                 self.write_gdt(g, &gd)?;
@@ -1179,64 +1347,67 @@ impl Inode for Ext4Inode {
             let chunk_off = off + written as u64;
 
             let _mg = self.fs.meta_lock.lock();
-            let mut meta = self.meta_copy();
-            let mut pos = 0usize;
-            while pos < chunk_len {
-                let cur_off = chunk_off + pos as u64;
-                let lblock = (cur_off / bs as u64) as u32;
-                let in_blk = (cur_off % bs as u64) as usize;
-                let rem = chunk_len - pos;
+            let meta = self.fs.with_tx(|| {
+                let mut meta = self.meta_copy();
+                let mut pos = 0usize;
+                while pos < chunk_len {
+                    let cur_off = chunk_off + pos as u64;
+                    let lblock = (cur_off / bs as u64) as u32;
+                    let in_blk = (cur_off % bs as u64) as usize;
+                    let rem = chunk_len - pos;
 
-                if let Some(pblk) = self.resolve_block_from(meta.flags, &meta.i_block, lblock)? {
-                    let take = rem.min(bs - in_blk);
-                    if in_blk == 0 && take == bs {
-                        self.fs.write_block(pblk, &chunk[pos..pos + bs])?;
+                    if let Some(pblk) = self.resolve_block_from(meta.flags, &meta.i_block, lblock)? {
+                        let take = rem.min(bs - in_blk);
+                        if in_blk == 0 && take == bs {
+                            self.fs.write_data_block(pblk, &chunk[pos..pos + bs])?;
+                        } else {
+                            let mut b = self.fs.read_block(pblk)?.to_vec();
+                            b[in_blk..in_blk + take].copy_from_slice(&chunk[pos..pos + take]);
+                            self.fs.write_data_block(pblk, &b)?;
+                        }
+                        pos += take;
                     } else {
-                        let mut b = self.fs.read_block(pblk)?.to_vec();
-                        b[in_blk..in_blk + take].copy_from_slice(&chunk[pos..pos + take]);
-                        self.fs.write_block(pblk, &b)?;
-                    }
-                    pos += take;
-                } else {
-                    // Count consecutive unallocated logical blocks covered by this chunk
-                    let max_run = ((in_blk + rem + bs - 1) / bs).min(EXT4_MAX_INIT_EXTENT as usize) as u32;
-                    let mut run_want = 1u32;
-                    while run_want < max_run {
-                        if self.resolve_block_from(meta.flags, &meta.i_block, lblock + run_want)?.is_some() {
-                            break;
-                        }
-                        run_want += 1;
-                    }
-                    let (pblk, got) = self.fs.alloc_blocks(run_want)?;
-                    let write_res: KResult<()> = (|| {
-                        for i in 0..got as usize {
-                            let cur_in = if i == 0 { in_blk } else { 0 };
-                            let take = (chunk_len - pos).min(bs - cur_in);
-                            if cur_in == 0 && take == bs {
-                                self.fs.write_block(pblk + i as u64, &chunk[pos..pos + bs])?;
-                            } else {
-                                let mut b = vec![0u8; bs];
-                                b[cur_in..cur_in + take].copy_from_slice(&chunk[pos..pos + take]);
-                                self.fs.write_block(pblk + i as u64, &b)?;
+                        // Count consecutive unallocated logical blocks covered by this chunk
+                        let max_run = ((in_blk + rem + bs - 1) / bs).min(EXT4_MAX_INIT_EXTENT as usize) as u32;
+                        let mut run_want = 1u32;
+                        while run_want < max_run {
+                            if self.resolve_block_from(meta.flags, &meta.i_block, lblock + run_want)?.is_some() {
+                                break;
                             }
-                            pos += take;
+                            run_want += 1;
                         }
-                        self.insert_extent_locked(&mut meta, lblock, pblk, got as u16)
-                    })();
-                    if let Err(e) = write_res {
-                        let _ = self.fs.free_blocks(pblk, got);
-                        return Err(e);
+                        let (pblk, got) = self.fs.alloc_blocks(run_want)?;
+                        let write_res: KResult<()> = (|| {
+                            for i in 0..got as usize {
+                                let cur_in = if i == 0 { in_blk } else { 0 };
+                                let take = (chunk_len - pos).min(bs - cur_in);
+                                if cur_in == 0 && take == bs {
+                                    self.fs.write_data_block(pblk + i as u64, &chunk[pos..pos + bs])?;
+                                } else {
+                                    let mut b = vec![0u8; bs];
+                                    b[cur_in..cur_in + take].copy_from_slice(&chunk[pos..pos + take]);
+                                    self.fs.write_data_block(pblk + i as u64, &b)?;
+                                }
+                                pos += take;
+                            }
+                            self.insert_extent_locked(&mut meta, lblock, pblk, got as u16)
+                        })();
+                        if let Err(e) = write_res {
+                            let _ = self.fs.free_blocks(pblk, got);
+                            return Err(e);
+                        }
+                        meta.blocks += (got as u64) * self.fs.sectors_per_block();
                     }
-                    meta.blocks += (got as u64) * self.fs.sectors_per_block();
                 }
-            }
 
-            let now = now_sec();
-            let end_off = chunk_off + chunk_len as u64;
-            if end_off > meta.size { meta.size = end_off; }
-            meta.mtime = now;
-            meta.ctime = now;
-            self.fs.write_inode_disk(self.ino, &meta)?;
+                let now = now_sec();
+                let end_off = chunk_off + chunk_len as u64;
+                if end_off > meta.size { meta.size = end_off; }
+                meta.mtime = now;
+                meta.ctime = now;
+                self.fs.write_inode_disk(self.ino, &meta)?;
+                Ok(meta)
+            })?;
             *self.inner.lock() = meta;
             self.sync_pages_write(chunk_off, chunk);
             drop(_mg);
@@ -1250,69 +1421,76 @@ impl Inode for Ext4Inode {
         if self.fs.read_only { return Err(EROFS); }
         if self.is_dir() { return Err(EISDIR); }
         let _mg = self.fs.meta_lock.lock();
-        let mut meta = self.meta_copy();
-        let now = now_sec();
+        let (meta, cleared_all, trimmed) = self.fs.with_tx(|| {
+            let mut meta = self.meta_copy();
+            let now = now_sec();
 
-        if len == 0 {
-            self.free_all_extents_locked(&mut meta)?;
-            meta.size = 0;
+            if len == 0 {
+                self.free_all_extents_locked(&mut meta)?;
+                meta.size = 0;
+                meta.mtime = now;
+                meta.ctime = now;
+                self.fs.write_inode_disk(self.ino, &meta)?;
+                return Ok((meta, true, false));
+            }
+
+            let mut trimmed = false;
+            if len < meta.size {
+                let bs = self.fs.block_size as u64;
+                // Zero tail of the new last partial block if allocated (`data=ordered`)
+                let tail = (len % bs) as usize;
+                if tail != 0 {
+                    let last_lblk = (len / bs) as u32;
+                    if let Some(pblk) = self.resolve_block_from(meta.flags, &meta.i_block, last_lblk)? {
+                        let mut b = self.fs.read_block(pblk)?.to_vec();
+                        b[tail..].fill(0);
+                        self.fs.write_data_block(pblk, &b)?;
+                    }
+                }
+                // Trim completely unused tail extents in depth-0 trees
+                let keep_blks = len.div_ceil(bs) as u32;
+                if (meta.flags & EXT4_EXTENTS_FL) != 0
+                    && u16_le(&meta.i_block, 0) == EXT4_EH_MAGIC
+                    && u16_le(&meta.i_block, 6) == 0
+                {
+                    let mut exts = parse_leaf_extents(&meta.i_block)?;
+                    let mut kept = Vec::with_capacity(exts.len());
+                    let mut freed_blks = 0u64;
+                    for mut e in exts.drain(..) {
+                        if e.ee_block >= keep_blks {
+                            self.fs.free_blocks(e.ee_start, e.len())?;
+                            freed_blks += e.len() as u64;
+                        } else if e.ee_block + e.len() > keep_blks {
+                            let new_l = keep_blks - e.ee_block;
+                            let drop_l = e.len() - new_l;
+                            self.fs.free_blocks(e.ee_start + new_l as u64, drop_l)?;
+                            freed_blks += drop_l as u64;
+                            e.ee_len_raw = if e.unwritten() { (new_l + 32768) as u16 } else { new_l as u16 };
+                            kept.push(e);
+                        } else {
+                            kept.push(e);
+                        }
+                    }
+                    if freed_blks > 0 {
+                        write_leaf_extents(&mut meta.i_block, &kept, 4);
+                        meta.blocks = meta.blocks.saturating_sub(freed_blks * self.fs.sectors_per_block());
+                    }
+                }
+                trimmed = true;
+            }
+
+            meta.size = len;
             meta.mtime = now;
             meta.ctime = now;
             self.fs.write_inode_disk(self.ino, &meta)?;
-            *self.inner.lock() = meta;
+            Ok((meta, false, trimmed))
+        })?;
+        *self.inner.lock() = meta;
+        if cleared_all {
             self.clear_all_pages();
-            return Ok(());
-        }
-
-        if len < meta.size {
-            let bs = self.fs.block_size as u64;
-            // Zero tail of the new last partial block if allocated
-            let tail = (len % bs) as usize;
-            if tail != 0 {
-                let last_lblk = (len / bs) as u32;
-                if let Some(pblk) = self.resolve_block_from(meta.flags, &meta.i_block, last_lblk)? {
-                    let mut b = self.fs.read_block(pblk)?.to_vec();
-                    b[tail..].fill(0);
-                    self.fs.write_block(pblk, &b)?;
-                }
-            }
-            // Trim completely unused tail extents in depth-0 trees
-            let keep_blks = len.div_ceil(bs) as u32;
-            if (meta.flags & EXT4_EXTENTS_FL) != 0
-                && u16_le(&meta.i_block, 0) == EXT4_EH_MAGIC
-                && u16_le(&meta.i_block, 6) == 0
-            {
-                let mut exts = parse_leaf_extents(&meta.i_block)?;
-                let mut kept = Vec::with_capacity(exts.len());
-                let mut freed_blks = 0u64;
-                for mut e in exts.drain(..) {
-                    if e.ee_block >= keep_blks {
-                        self.fs.free_blocks(e.ee_start, e.len())?;
-                        freed_blks += e.len() as u64;
-                    } else if e.ee_block + e.len() > keep_blks {
-                        let new_l = keep_blks - e.ee_block;
-                        let drop_l = e.len() - new_l;
-                        self.fs.free_blocks(e.ee_start + new_l as u64, drop_l)?;
-                        freed_blks += drop_l as u64;
-                        e.ee_len_raw = if e.unwritten() { (new_l + 32768) as u16 } else { new_l as u16 };
-                        kept.push(e);
-                    } else {
-                        kept.push(e);
-                    }
-                }
-                if freed_blks > 0 {
-                    write_leaf_extents(&mut meta.i_block, &kept, 4);
-                    meta.blocks = meta.blocks.saturating_sub(freed_blks * self.fs.sectors_per_block());
-                }
-            }
+        } else if trimmed {
             self.trim_pages_to(len);
         }
-
-        meta.size = len;
-        meta.mtime = now;
-        meta.ctime = now;
-        self.fs.write_inode_disk(self.ino, &meta)?;
-        *self.inner.lock() = meta;
         Ok(())
     }
 
@@ -1360,82 +1538,85 @@ impl Inode for Ext4Inode {
         let full_mode = kind | (mode & 0o7777);
 
         let _mg = self.fs.meta_lock.lock();
-        if self.find_dir_entry(name)?.is_some() {
-            return Err(EEXIST);
-        }
+        let (child_ino, child_meta, parent_meta) = self.fs.with_tx(|| {
+            if self.find_dir_entry(name)?.is_some() {
+                return Err(EEXIST);
+            }
 
-        let child_ino = self.fs.alloc_inode(is_dir)?;
-        let now = now_sec();
-        let mut child_meta = InodeMeta {
-            mode: full_mode,
-            uid: 0,
-            gid: 0,
-            nlink: if is_dir { 2 } else { 1 },
-            size: 0,
-            blocks: 0,
-            flags: EXT4_EXTENTS_FL,
-            atime: now,
-            mtime: now,
-            ctime: now,
-            i_block: [0u8; 60],
-        };
-        init_empty_extent_root(&mut child_meta.i_block);
+            let child_ino = self.fs.alloc_inode(is_dir)?;
+            let now = now_sec();
+            let mut child_meta = InodeMeta {
+                mode: full_mode,
+                uid: 0,
+                gid: 0,
+                nlink: if is_dir { 2 } else { 1 },
+                size: 0,
+                blocks: 0,
+                flags: EXT4_EXTENTS_FL,
+                atime: now,
+                mtime: now,
+                ctime: now,
+                i_block: [0u8; 60],
+            };
+            init_empty_extent_root(&mut child_meta.i_block);
 
-        let mut alloc_dir_blk = None;
-        if is_dir {
-            let bs = self.fs.block_size;
-            let (dir_blk, _) = match self.fs.alloc_blocks(1) {
-                Ok(v) => v,
-                Err(e) => {
+            let mut alloc_dir_blk = None;
+            if is_dir {
+                let bs = self.fs.block_size;
+                let (dir_blk, _) = match self.fs.alloc_blocks(1) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = self.fs.free_inode(child_ino, true);
+                        return Err(e);
+                    }
+                };
+                alloc_dir_blk = Some(dir_blk);
+                let mut dbuf = vec![0u8; bs];
+                // `.` entry
+                put_u32(&mut dbuf, 0, child_ino);
+                put_u16(&mut dbuf, 4, 12);
+                dbuf[6] = 1;
+                dbuf[7] = EXT4_FT_DIR;
+                dbuf[8] = b'.';
+                // `..` entry
+                put_u32(&mut dbuf, 12, self.ino);
+                put_u16(&mut dbuf, 16, (bs - 12) as u16);
+                dbuf[18] = 2;
+                dbuf[19] = EXT4_FT_DIR;
+                dbuf[20] = b'.';
+                dbuf[21] = b'.';
+                if let Err(e) = self.fs.write_block(dir_blk, &dbuf) {
+                    let _ = self.fs.free_blocks(dir_blk, 1);
                     let _ = self.fs.free_inode(child_ino, true);
                     return Err(e);
                 }
-            };
-            alloc_dir_blk = Some(dir_blk);
-            let mut dbuf = vec![0u8; bs];
-            // `.` entry
-            put_u32(&mut dbuf, 0, child_ino);
-            put_u16(&mut dbuf, 4, 12);
-            dbuf[6] = 1;
-            dbuf[7] = EXT4_FT_DIR;
-            dbuf[8] = b'.';
-            // `..` entry
-            put_u32(&mut dbuf, 12, self.ino);
-            put_u16(&mut dbuf, 16, (bs - 12) as u16);
-            dbuf[18] = 2;
-            dbuf[19] = EXT4_FT_DIR;
-            dbuf[20] = b'.';
-            dbuf[21] = b'.';
-            if let Err(e) = self.fs.write_block(dir_blk, &dbuf) {
-                let _ = self.fs.free_blocks(dir_blk, 1);
-                let _ = self.fs.free_inode(child_ino, true);
+                let exts = [Extent { ee_block: 0, ee_len_raw: 1, ee_start: dir_blk }];
+                write_leaf_extents(&mut child_meta.i_block, &exts, 4);
+                child_meta.size = bs as u64;
+                child_meta.blocks = self.fs.sectors_per_block();
+            }
+
+            if let Err(e) = self.fs.write_inode_disk(child_ino, &child_meta) {
+                if let Some(b) = alloc_dir_blk { let _ = self.fs.free_blocks(b, 1); }
+                let _ = self.fs.free_inode(child_ino, is_dir);
                 return Err(e);
             }
-            let exts = [Extent { ee_block: 0, ee_len_raw: 1, ee_start: dir_blk }];
-            write_leaf_extents(&mut child_meta.i_block, &exts, 4);
-            child_meta.size = bs as u64;
-            child_meta.blocks = self.fs.sectors_per_block();
-        }
 
-        if let Err(e) = self.fs.write_inode_disk(child_ino, &child_meta) {
-            if let Some(b) = alloc_dir_blk { let _ = self.fs.free_blocks(b, 1); }
-            let _ = self.fs.free_inode(child_ino, is_dir);
-            return Err(e);
-        }
-
-        let mut parent_meta = self.meta_copy();
-        let ftype = if is_dir { EXT4_FT_DIR } else { EXT4_FT_REG_FILE };
-        if let Err(e) = self.dir_add_entry_locked(&mut parent_meta, child_ino, name, ftype) {
-            if let Some(b) = alloc_dir_blk { let _ = self.fs.free_blocks(b, 1); }
-            let _ = self.fs.free_inode(child_ino, is_dir);
-            return Err(e);
-        }
-        if is_dir {
-            parent_meta.nlink = parent_meta.nlink.saturating_add(1);
-        }
-        parent_meta.mtime = now;
-        parent_meta.ctime = now;
-        self.fs.write_inode_disk(self.ino, &parent_meta)?;
+            let mut parent_meta = self.meta_copy();
+            let ftype = if is_dir { EXT4_FT_DIR } else { EXT4_FT_REG_FILE };
+            if let Err(e) = self.dir_add_entry_locked(&mut parent_meta, child_ino, name, ftype) {
+                if let Some(b) = alloc_dir_blk { let _ = self.fs.free_blocks(b, 1); }
+                let _ = self.fs.free_inode(child_ino, is_dir);
+                return Err(e);
+            }
+            if is_dir {
+                parent_meta.nlink = parent_meta.nlink.saturating_add(1);
+            }
+            parent_meta.mtime = now;
+            parent_meta.ctime = now;
+            self.fs.write_inode_disk(self.ino, &parent_meta)?;
+            Ok((child_ino, child_meta, parent_meta))
+        })?;
         *self.inner.lock() = parent_meta;
 
         let child = Arc::new(Ext4Inode {
@@ -1456,70 +1637,73 @@ impl Inode for Ext4Inode {
         }
 
         let _mg = self.fs.meta_lock.lock();
-        if self.find_dir_entry(name)?.is_some() {
-            return Err(EEXIST);
-        }
-        let child_ino = self.fs.alloc_inode(false)?;
-        let now = now_sec();
-        let mut child_meta = InodeMeta {
-            mode: S_IFLNK | 0o777,
-            uid: 0,
-            gid: 0,
-            nlink: 1,
-            size: target.len() as u64,
-            blocks: 0,
-            flags: 0,
-            atime: now,
-            mtime: now,
-            ctime: now,
-            i_block: [0u8; 60],
-        };
-
-        let mut alloc_blk = None;
-        if target.len() <= 60 {
-            child_meta.i_block[..target.len()].copy_from_slice(target);
-        } else {
-            let bs = self.fs.block_size;
-            if target.len() > bs {
-                let _ = self.fs.free_inode(child_ino, false);
-                return Err(ENAMETOOLONG);
+        let (child_ino, child_meta, parent_meta) = self.fs.with_tx(|| {
+            if self.find_dir_entry(name)?.is_some() {
+                return Err(EEXIST);
             }
-            let (blk, _) = match self.fs.alloc_blocks(1) {
-                Ok(v) => v,
-                Err(e) => {
+            let child_ino = self.fs.alloc_inode(false)?;
+            let now = now_sec();
+            let mut child_meta = InodeMeta {
+                mode: S_IFLNK | 0o777,
+                uid: 0,
+                gid: 0,
+                nlink: 1,
+                size: target.len() as u64,
+                blocks: 0,
+                flags: 0,
+                atime: now,
+                mtime: now,
+                ctime: now,
+                i_block: [0u8; 60],
+            };
+
+            let mut alloc_blk = None;
+            if target.len() <= 60 {
+                child_meta.i_block[..target.len()].copy_from_slice(target);
+            } else {
+                let bs = self.fs.block_size;
+                if target.len() > bs {
+                    let _ = self.fs.free_inode(child_ino, false);
+                    return Err(ENAMETOOLONG);
+                }
+                let (blk, _) = match self.fs.alloc_blocks(1) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = self.fs.free_inode(child_ino, false);
+                        return Err(e);
+                    }
+                };
+                alloc_blk = Some(blk);
+                let mut buf = vec![0u8; bs];
+                buf[..target.len()].copy_from_slice(target);
+                if let Err(e) = self.fs.write_block(blk, &buf) {
+                    let _ = self.fs.free_blocks(blk, 1);
                     let _ = self.fs.free_inode(child_ino, false);
                     return Err(e);
                 }
-            };
-            alloc_blk = Some(blk);
-            let mut buf = vec![0u8; bs];
-            buf[..target.len()].copy_from_slice(target);
-            if let Err(e) = self.fs.write_block(blk, &buf) {
-                let _ = self.fs.free_blocks(blk, 1);
+                child_meta.flags = EXT4_EXTENTS_FL;
+                let exts = [Extent { ee_block: 0, ee_len_raw: 1, ee_start: blk }];
+                write_leaf_extents(&mut child_meta.i_block, &exts, 4);
+                child_meta.blocks = self.fs.sectors_per_block();
+            }
+
+            if let Err(e) = self.fs.write_inode_disk(child_ino, &child_meta) {
+                if let Some(b) = alloc_blk { let _ = self.fs.free_blocks(b, 1); }
                 let _ = self.fs.free_inode(child_ino, false);
                 return Err(e);
             }
-            child_meta.flags = EXT4_EXTENTS_FL;
-            let exts = [Extent { ee_block: 0, ee_len_raw: 1, ee_start: blk }];
-            write_leaf_extents(&mut child_meta.i_block, &exts, 4);
-            child_meta.blocks = self.fs.sectors_per_block();
-        }
 
-        if let Err(e) = self.fs.write_inode_disk(child_ino, &child_meta) {
-            if let Some(b) = alloc_blk { let _ = self.fs.free_blocks(b, 1); }
-            let _ = self.fs.free_inode(child_ino, false);
-            return Err(e);
-        }
-
-        let mut parent_meta = self.meta_copy();
-        if let Err(e) = self.dir_add_entry_locked(&mut parent_meta, child_ino, name, EXT4_FT_SYMLINK) {
-            if let Some(b) = alloc_blk { let _ = self.fs.free_blocks(b, 1); }
-            let _ = self.fs.free_inode(child_ino, false);
-            return Err(e);
-        }
-        parent_meta.mtime = now;
-        parent_meta.ctime = now;
-        self.fs.write_inode_disk(self.ino, &parent_meta)?;
+            let mut parent_meta = self.meta_copy();
+            if let Err(e) = self.dir_add_entry_locked(&mut parent_meta, child_ino, name, EXT4_FT_SYMLINK) {
+                if let Some(b) = alloc_blk { let _ = self.fs.free_blocks(b, 1); }
+                let _ = self.fs.free_inode(child_ino, false);
+                return Err(e);
+            }
+            parent_meta.mtime = now;
+            parent_meta.ctime = now;
+            self.fs.write_inode_disk(self.ino, &parent_meta)?;
+            Ok((child_ino, child_meta, parent_meta))
+        })?;
         *self.inner.lock() = parent_meta;
 
         let child = Arc::new(Ext4Inode {
@@ -1538,54 +1722,59 @@ impl Inode for Ext4Inode {
         if name == b"." || name == b".." { return Err(EINVAL); }
 
         let _mg = self.fs.meta_lock.lock();
-        let Some((child_ino, pblk, entry_off, prev_off)) = self.find_dir_entry(name)? else {
-            return Err(ENOENT);
-        };
-        let child = self.fs.load_inode(child_ino)?;
-        let child_is_dir = child.is_dir();
-        if dir && !child_is_dir { return Err(ENOTDIR); }
-        if !dir && child_is_dir { return Err(EISDIR); }
-        if dir && !child.scan_dir()?.is_empty() {
-            return Err(ENOTEMPTY);
-        }
-
-        // Remove directory entry from `pblk`
-        let mut b = self.fs.read_block(pblk)?.to_vec();
-        let rec_len = u16_le(&b, entry_off + 4);
-        if let Some(poff) = prev_off {
-            let prev_len = u16_le(&b, poff + 4);
-            put_u16(&mut b, poff + 4, prev_len + rec_len);
-        } else {
-            put_u32(&mut b, entry_off, 0); // zero inode, keep rec_len tiling valid
-        }
-        self.fs.write_block(pblk, &b)?;
-
-        let now = now_sec();
-        let mut parent_meta = self.meta_copy();
-        parent_meta.flags &= !EXT4_INDEX_FL;
-        if dir {
-            parent_meta.nlink = parent_meta.nlink.saturating_sub(1);
-        }
-        parent_meta.mtime = now;
-        parent_meta.ctime = now;
-        self.fs.write_inode_disk(self.ino, &parent_meta)?;
-        *self.inner.lock() = parent_meta;
-
-        // Update child link count and reclaim extents + inode if nlink drops to 0
-        let mut child_meta = child.meta_copy();
-        child_meta.nlink = if dir { 0 } else { child_meta.nlink.saturating_sub(1) };
-        if child_meta.nlink == 0 {
-            if child_meta.blocks > 0 {
-                child.free_all_extents_locked(&mut child_meta)?;
+        let (parent_meta, child, child_meta, unlinked) = self.fs.with_tx(|| {
+            let Some((child_ino, pblk, entry_off, prev_off)) = self.find_dir_entry(name)? else {
+                return Err(ENOENT);
+            };
+            let child = self.fs.load_inode(child_ino)?;
+            let child_is_dir = child.is_dir();
+            if dir && !child_is_dir { return Err(ENOTDIR); }
+            if !dir && child_is_dir { return Err(EISDIR); }
+            if dir && !child.scan_dir()?.is_empty() {
+                return Err(ENOTEMPTY);
             }
-            child_meta.size = 0;
-            *child.inner.lock() = child_meta;
+
+            // Remove directory entry from `pblk`
+            let mut b = self.fs.read_block(pblk)?.to_vec();
+            let rec_len = u16_le(&b, entry_off + 4);
+            if let Some(poff) = prev_off {
+                let prev_len = u16_le(&b, poff + 4);
+                put_u16(&mut b, poff + 4, prev_len + rec_len);
+            } else {
+                put_u32(&mut b, entry_off, 0); // zero inode, keep rec_len tiling valid
+            }
+            self.fs.write_block(pblk, &b)?;
+
+            let now = now_sec();
+            let mut parent_meta = self.meta_copy();
+            parent_meta.flags &= !EXT4_INDEX_FL;
+            if dir {
+                parent_meta.nlink = parent_meta.nlink.saturating_sub(1);
+            }
+            parent_meta.mtime = now;
+            parent_meta.ctime = now;
+            self.fs.write_inode_disk(self.ino, &parent_meta)?;
+
+            // Update child link count and reclaim extents + inode if nlink drops to 0
+            let mut child_meta = child.meta_copy();
+            child_meta.nlink = if dir { 0 } else { child_meta.nlink.saturating_sub(1) };
+            let unlinked = child_meta.nlink == 0;
+            if unlinked {
+                if child_meta.blocks > 0 {
+                    child.free_all_extents_locked(&mut child_meta)?;
+                }
+                child_meta.size = 0;
+                self.fs.free_inode(child_ino, dir)?;
+            } else {
+                child_meta.ctime = now;
+                self.fs.write_inode_disk(child_ino, &child_meta)?;
+            }
+            Ok((parent_meta, child, child_meta, unlinked))
+        })?;
+        *self.inner.lock() = parent_meta;
+        *child.inner.lock() = child_meta;
+        if unlinked {
             child.clear_all_pages();
-            self.fs.free_inode(child_ino, dir)?;
-        } else {
-            child_meta.ctime = now;
-            self.fs.write_inode_disk(child_ino, &child_meta)?;
-            *child.inner.lock() = child_meta;
         }
         Ok(())
     }
@@ -1618,10 +1807,13 @@ impl Inode for Ext4Inode {
     fn set_mode(&self, mode: u32) -> KResult<()> {
         if self.fs.read_only { return Err(EROFS); }
         let _mg = self.fs.meta_lock.lock();
-        let mut m = self.meta_copy();
-        m.mode = (m.mode & S_IFMT) | (mode & 0o7777);
-        m.ctime = now_sec();
-        self.fs.write_inode_disk(self.ino, &m)?;
+        let m = self.fs.with_tx(|| {
+            let mut m = self.meta_copy();
+            m.mode = (m.mode & S_IFMT) | (mode & 0o7777);
+            m.ctime = now_sec();
+            self.fs.write_inode_disk(self.ino, &m)?;
+            Ok(m)
+        })?;
         *self.inner.lock() = m;
         Ok(())
     }
@@ -1629,11 +1821,14 @@ impl Inode for Ext4Inode {
     fn set_owner(&self, uid: u32, gid: u32) -> KResult<()> {
         if self.fs.read_only { return Err(EROFS); }
         let _mg = self.fs.meta_lock.lock();
-        let mut m = self.meta_copy();
-        if uid != u32::MAX { m.uid = uid; }
-        if gid != u32::MAX { m.gid = gid; }
-        m.ctime = now_sec();
-        self.fs.write_inode_disk(self.ino, &m)?;
+        let m = self.fs.with_tx(|| {
+            let mut m = self.meta_copy();
+            if uid != u32::MAX { m.uid = uid; }
+            if gid != u32::MAX { m.gid = gid; }
+            m.ctime = now_sec();
+            self.fs.write_inode_disk(self.ino, &m)?;
+            Ok(m)
+        })?;
         *self.inner.lock() = m;
         Ok(())
     }
@@ -1641,11 +1836,14 @@ impl Inode for Ext4Inode {
     fn set_times(&self, atime: Option<(i64, i64)>, mtime: Option<(i64, i64)>) -> KResult<()> {
         if self.fs.read_only { return Ok(()); }
         let _mg = self.fs.meta_lock.lock();
-        let mut m = self.meta_copy();
-        if let Some((s, _)) = atime { m.atime = s; }
-        if let Some((s, _)) = mtime { m.mtime = s; }
-        m.ctime = now_sec();
-        self.fs.write_inode_disk(self.ino, &m)?;
+        let m = self.fs.with_tx(|| {
+            let mut m = self.meta_copy();
+            if let Some((s, _)) = atime { m.atime = s; }
+            if let Some((s, _)) = mtime { m.mtime = s; }
+            m.ctime = now_sec();
+            self.fs.write_inode_disk(self.ino, &m)?;
+            Ok(m)
+        })?;
         *self.inner.lock() = m;
         Ok(())
     }
@@ -1681,8 +1879,11 @@ pub fn mount(dev: Arc<dyn BlockDevice>) -> KResult<Arc<dyn Inode>> {
     let rev = u32_le(&sb, 76);
     let first_ino = if rev >= 1 { u32_le(&sb, 84).max(11) } else { 11 };
     let inode_size = if rev >= 1 { (u16_le(&sb, 88) as usize).max(128) } else { 128 };
+    let compat = u32_le(&sb, 92);
     let incompat = u32_le(&sb, 96);
     let ro_compat = u32_le(&sb, 100);
+    let has_journal = (compat & EXT4_COMPAT_HAS_JOURNAL) != 0;
+    let journal_inum = if has_journal { u32_le(&sb, 224) } else { 0 };
     let is_64bit = (incompat & EXT4_INCOMPAT_64BIT) != 0;
     let blocks_hi = if is_64bit { u32_le(&sb, 336) as u64 } else { 0 };
     let blocks_count = blocks_lo | (blocks_hi << 32);
@@ -1703,17 +1904,11 @@ pub fn mount(dev: Arc<dyn BlockDevice>) -> KResult<Arc<dyn Inode>> {
 
     let dev_ro = !dev.writable(0, dev.num_blocks());
     if dev_ro { crate::println!("ext4: {} is read-only (no write grant); mounting read-only", dev.name()) }
-    let read_only = dev_ro || (ro_compat & EXT4_RO_COMPAT_METADATA_CSUM) != 0
-        || (incompat & EXT4_INCOMPAT_RECOVER) != 0;
-    if read_only && !dev_ro {
-        crate::println!(
-            "ext4: mounting {} read-only (ro_compat={:#x}, incompat={:#x}; format with -O ^metadata_csum,^has_journal for R/W)",
-            dev.name(), ro_compat, incompat
-        );
-    }
+    let csum_ro = (ro_compat & EXT4_RO_COMPAT_METADATA_CSUM) != 0;
+    let needs_recover = (incompat & EXT4_INCOMPAT_RECOVER) != 0;
 
-    let fs = Arc::new(Ext4Fs {
-        dev,
+    let mut fs_inner = Ext4Fs {
+        dev: dev.clone(),
         dev_id: fs::alloc_ino(),
         block_size,
         blocks_count,
@@ -1727,13 +1922,54 @@ pub fn mount(dev: Arc<dyn BlockDevice>) -> KResult<Arc<dyn Inode>> {
         extra_isize,
         desc_size,
         is_64bit,
-        read_only,
+        read_only: dev_ro || csum_ro,
         gdt_block,
         next_alloc_group: AtomicU32::new(0),
+        recover_set: AtomicBool::new(needs_recover),
         meta_lock: SpinLock::new(()),
+        journal: SpinLock::new(None),
+        tx: SpinLock::new(TxState::default()),
         cache: SpinLock::new(BTreeMap::new()),
         inodes: SpinLock::new(BTreeMap::new()),
-    });
+    };
+
+    if !fs_inner.read_only && has_journal && journal_inum != 0 {
+        match fs_inner.collect_inode_extents(journal_inum)
+            .and_then(|exts| jbd2::Journal::open_and_recover(dev.clone(), block_size, exts))
+        {
+            Ok((j, txs, blks)) => {
+                if txs > 0 || needs_recover {
+                    fs_inner.cache.lock().clear();
+                    let _ = fs_inner.set_incompat_recover(false);
+                    fs_inner.recover_set.store(false, Ordering::Relaxed);
+                }
+                if txs > 0 {
+                    crate::println!("ext4: {} jbd2 recovered {} tx(s) ({} blocks)", dev.name(), txs, blks);
+                } else {
+                    crate::println!("ext4: {} jbd2 journal enabled (data=ordered)", dev.name());
+                }
+                *fs_inner.journal.lock() = Some(j);
+            }
+            Err(e) => {
+                crate::println!("ext4: {} journal unsupported/corrupt ({:?}); mounting read-only", dev.name(), e);
+                fs_inner.read_only = true;
+            }
+        }
+    } else if needs_recover {
+        fs_inner.read_only = true;
+    }
+
+    if fs_inner.read_only && !dev_ro {
+        crate::println!(
+            "ext4: mounting {} read-only (ro_compat={:#x}, incompat={:#x}; format with -O ^metadata_csum for R/W)",
+            dev.name(), ro_compat, incompat
+        );
+    }
+
+    let fs = Arc::new(fs_inner);
+    if !fs.read_only && fs.journal.lock().is_some() {
+        MOUNTED_EXT4.lock().push(Arc::downgrade(&fs));
+    }
     let root = fs.load_inode(2)?;
     Ok(root as Arc<dyn Inode>)
 }
