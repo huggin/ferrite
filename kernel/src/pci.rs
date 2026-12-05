@@ -321,3 +321,22 @@ pub fn sysfs(root: &Arc<dyn crate::fs::Inode>) {
 pub fn boot_vga() -> Option<alloc::string::String> {
     devices().iter().find(|d| d.class >> 8 == 0x0300).map(|d| d.name())
 }
+
+/// Silence DMA and interrupts on every enumerated (non-blocklisted) PCI device
+/// right before `kexec` relocates and enters a new kernel image.
+pub fn quiesce_all() {
+    for d in devices() {
+        // Leave the display controller's memory decode untouched so GOP efifb stays visible,
+        // while clearing Bus Master (bit 2) and setting INTx Disable (bit 10) everywhere.
+        let cmd = d.r16(4);
+        d.w16(4, (cmd & !0x0004) | 0x0400);
+        if let Some(c) = d.cap(0x11) {
+            let ctl = d.r16(c + 2);
+            d.w16(c + 2, (ctl & !0x8000) | 0x4000);
+        }
+        if let Some(c) = d.cap(0x05) {
+            let ctl = d.r16(c + 2);
+            d.w16(c + 2, ctl & !0x0001);
+        }
+    }
+}

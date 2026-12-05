@@ -500,6 +500,7 @@ pub fn sys_reboot(m1: u32, m2: u32, cmd: u32) -> R {
     match cmd {
         0x4321FEDC | 0xCDEF0123 => crate::power::poweroff(0),
         0x01234567 | 0xA1B2C3D4 => crate::power::reboot(),
+        0x45584543 => crate::kexec::execute(),
         0 | 0x89ABCDEF => Ok(0),
         _ => Err(EINVAL),
     }

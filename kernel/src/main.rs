@@ -15,6 +15,7 @@ mod fb_font;
 mod fs;
 mod input;
 mod irq;
+mod kexec;
 mod mm;
 mod net;
 mod pci;

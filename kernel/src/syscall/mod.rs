@@ -140,7 +140,7 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         63 => sys_uname(f.rdi),
         72 => sys_fcntl(i(f.rdi), f.rsi as u32, f.rdx),
         73 => sys_flock(i(f.rdi), f.rsi as u32),
-        74 | 75 => { task::current().fdt().lock().get(i(f.rdi))?; crate::nvme::flush_all(); Ok(0) }
+        74 | 75 => { task::current().fdt().lock().get(i(f.rdi))?; crate::fs::ext4::sync_all(false); crate::nvme::flush_all(); Ok(0) }
         76 => sys_truncate(f.rdi, f.rsi as i64),
         77 => sys_ftruncate(i(f.rdi), f.rsi as i64),
         78 => sys_getdents(i(f.rdi), f.rsi, f.rdx as usize, false),
@@ -207,7 +207,7 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         158 => sys_arch_prctl(f.rdi as u32, f.rsi),
         160 => sys_prlimit(0, f.rdi as u32, f.rsi, 0),
         161 => sys_chroot(f.rdi),
-        162 => { crate::nvme::flush_all(); Ok(0) }
+        162 => { crate::fs::ext4::sync_all(false); crate::nvme::flush_all(); Ok(0) }
         165 => sys_mount(f.rdi, f.rsi, f.rdx, f.r10, f.r8),
         166 => sys_umount(f.rdi, f.rsi as u32),
         169 => sys_reboot(f.rdi as u32, f.rsi as u32, f.rdx as u32),
@@ -277,6 +277,7 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         316 => sys_renameat2(i(f.rdi), f.rsi, i(f.rdx), f.r10, f.r8 as u32),
         318 => sys_getrandom(f.rdi, f.rsi as usize, f.rdx as u32),
         319 => sys_memfd_create(f.rdi, f.rsi as u32),
+        320 => crate::kexec::sys_kexec_file_load(i(f.rdi), i(f.rsi), f.rdx as usize, f.r10, f.r8),
         322 => sys_execve(f, i(f.rdi), f.rsi, f.rdx, f.r10, f.r8 as u32),
         324 => sys_membarrier(i(f.rdi), f.rsi as u32, i(f.rdx)),
         326 => sys_copy_file_range(i(f.rdi), f.rsi, i(f.rdx), f.r10, f.r8 as usize),

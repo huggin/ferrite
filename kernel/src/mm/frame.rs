@@ -65,6 +65,41 @@ impl Buddy {
         self.free_pages -= 1 << order;
         Some(pfn)
     }
+    fn alloc_in_range(&mut self, order: usize, min_pfn: usize, max_pfn: usize) -> Option<usize> {
+        if order >= MAX_ORDER { return None }
+        let want = 1usize << order;
+        if min_pfn.checked_add(want).is_none_or(|e| e > max_pfn) { return None }
+        for o in order..MAX_ORDER {
+            let mut cur = self.heads[o];
+            let block_sz = 1usize << o;
+            while cur != NONE {
+                let next = link(cur).next;
+                // Choose a sub-block of size `want` inside [cur, cur + block_sz) ∩ [min_pfn, max_pfn)
+                let lo = cur.max((min_pfn + want - 1) & !(want - 1));
+                let hi = (cur + block_sz).min(max_pfn);
+                if lo + want <= hi {
+                    self.remove(cur, o);
+                    // Recursively split down to the sub-block starting at `lo`
+                    let mut b_pfn = cur;
+                    let mut b_ord = o;
+                    while b_ord > order {
+                        b_ord -= 1;
+                        let half = 1usize << b_ord;
+                        if lo >= b_pfn + half {
+                            self.push(b_pfn, b_ord);
+                            b_pfn += half;
+                        } else {
+                            self.push(b_pfn + half, b_ord);
+                        }
+                    }
+                    self.free_pages -= want;
+                    return Some(b_pfn);
+                }
+                cur = next;
+            }
+        }
+        None
+    }
     fn free(&mut self, mut pfn: usize, mut order: usize) {
         self.free_pages += 1 << order;
         while order + 1 < MAX_ORDER {
@@ -236,6 +271,15 @@ pub fn alloc_pages(order: usize) -> Option<usize> {
     meta(pfn).refcount.store(1, Ordering::Relaxed);
     Some(pfn)
 }
+/// Allocate 2^order contiguous pages whose PFN range lies strictly inside
+/// `[min_pfn, max_pfn)` (used by `kexec` to stage segments below 4 GiB and
+/// disjoint from the target kernel's physical address range).
+pub fn alloc_pages_in_range(order: usize, min_pfn: usize, max_pfn: usize) -> Option<usize> {
+    let pfn = BUDDY.lock().alloc_in_range(order, min_pfn, max_pfn)?;
+    meta(pfn).refcount.store(1, Ordering::Relaxed);
+    Some(pfn)
+}
+
 pub fn alloc_page() -> Option<usize> { alloc_pages(0) }
 pub fn alloc_zeroed() -> Option<usize> {
     let pfn = alloc_page()?;

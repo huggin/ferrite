@@ -129,6 +129,21 @@ pub fn msi_message_cpu(vec: u8, cpu_id: usize) -> (u64, u32) {
     (0xFEE0_0000 | ((dest & 0xff) << 12), vec as u32)
 }
 
+/// Mask all IOAPIC entries, legacy 8259 PICs, and disarm the local APIC timer
+/// right before `kexec` enters a new kernel image.
+pub fn quiesce_all() {
+    unsafe {
+        outb(0x21, 0xff);
+        outb(0xa1, 0xff);
+        wrmsr(MSR_TSC_DEADLINE, 0);
+        wrmsr(X2APIC_LVT_TIMER, (1 << 16) | TIMER_VEC as u64);
+        if IOAPIC != 0 {
+            let n = ((ioapic_read(1) >> 16) & 0xff) + 1;
+            for i in 0..n { ioapic_write(0x10 + 2 * i, 1 << 16); }
+        }
+    }
+}
+
 pub fn dispatch(vec: u8) {
     match vec {
         v if v >= MSI_FIRST && (v as usize) < MSI_FIRST as usize + MSI_COUNT => {
