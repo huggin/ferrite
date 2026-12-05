@@ -200,6 +200,7 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     console::port80(0xEE);
     arch::smp::stop_other_cpus();
     console::mark_ram_ring_panic();
+    power::mark_panic();
     unsafe {
         console::force_unlock();
         fb::force_unlock_panic();

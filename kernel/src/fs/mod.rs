@@ -173,7 +173,11 @@ pub trait Inode: Send + Sync + Any {
     fn open_target(self: Arc<Self>) -> Option<KResult<Arc<dyn Inode>>> { None }
     fn as_any(&self) -> &dyn Any;
     fn fs_magic(&self) -> u64 { 0x01021994 }
+    /// Block and inode counts for statfs; None reports RAM (tmpfs and friends).
+    fn fs_stats(&self) -> Option<FsStats> { None }
 }
+
+pub struct FsStats { pub bsize: u64, pub blocks: u64, pub bfree: u64, pub files: u64, pub ffree: u64, pub read_only: bool }
 
 static NEXT_INO: AtomicU64 = AtomicU64::new(2);
 pub fn alloc_ino() -> u64 { NEXT_INO.fetch_add(1, Ordering::Relaxed) }

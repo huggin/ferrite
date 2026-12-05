@@ -5,6 +5,12 @@ use crate::bootinfo::{self, AcpiPower};
 use crate::sync::SpinLock;
 
 static ACPI_PWR: SpinLock<Option<AcpiPower>> = SpinLock::new(None);
+static PANICKING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The panic handler is about to power off: shut drives down without taking locks it may not get.
+pub fn mark_panic() { PANICKING.store(true, core::sync::atomic::Ordering::Relaxed) }
+
+fn shutdown_devices() { crate::nvme::shutdown(PANICKING.load(core::sync::atomic::Ordering::Relaxed)) }
 
 pub fn init(rsdp: u64) {
     if let Some(p) = bootinfo::fadt_power_info(rsdp) {
@@ -13,6 +19,7 @@ pub fn init(rsdp: u64) {
 }
 
 pub fn poweroff(code: i32) -> ! {
+    shutdown_devices();
     cpu::irq_disable();
     unsafe {
         // isa-debug-exit (QEMU): exit status = (code << 1) | 1 (no-op on bare metal)
@@ -42,6 +49,7 @@ pub fn poweroff(code: i32) -> ! {
 }
 
 pub fn reboot() -> ! {
+    shutdown_devices();
     cpu::irq_disable();
     unsafe {
         if let Some(p) = *ACPI_PWR.lock() {

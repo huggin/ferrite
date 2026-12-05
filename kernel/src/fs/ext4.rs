@@ -1127,6 +1127,17 @@ impl Inode for Ext4Inode {
 
     fn fs_magic(&self) -> u64 { EXT4_SUPER_MAGIC as u64 }
 
+    fn fs_stats(&self) -> Option<crate::fs::FsStats> {
+        let fs = &self.fs;
+        let (mut bfree, mut ffree) = (0u64, 0u64);
+        for g in 0..fs.num_groups {
+            let gd = fs.read_gdt(g).ok()?;
+            bfree += gd.free_blocks as u64;
+            ffree += gd.free_inodes as u64;
+        }
+        Some(crate::fs::FsStats { bsize: fs.block_size as u64, blocks: fs.blocks_count, bfree, files: fs.inodes_count as u64, ffree, read_only: fs.read_only })
+    }
+
     fn parent(&self) -> Option<Arc<dyn Inode>> {
         if !self.is_dir() { return None; }
         let (ino, _, _, _) = self.find_dir_entry(b"..").ok()??;
@@ -1690,9 +1701,11 @@ pub fn mount(dev: Arc<dyn BlockDevice>) -> KResult<Arc<dyn Inode>> {
         0
     };
 
-    let read_only = (ro_compat & EXT4_RO_COMPAT_METADATA_CSUM) != 0
+    let dev_ro = !dev.writable(0, dev.num_blocks());
+    if dev_ro { crate::println!("ext4: {} is read-only (no write grant); mounting read-only", dev.name()) }
+    let read_only = dev_ro || (ro_compat & EXT4_RO_COMPAT_METADATA_CSUM) != 0
         || (incompat & EXT4_INCOMPAT_RECOVER) != 0;
-    if read_only {
+    if read_only && !dev_ro {
         crate::println!(
             "ext4: mounting {} read-only (ro_compat={:#x}, incompat={:#x}; format with -O ^metadata_csum,^has_journal for R/W)",
             dev.name(), ro_compat, incompat

@@ -34,7 +34,7 @@ Ferrite runs unmodified Linux x86_64 userspace binaries — `zsh`, `curl`, `rust
   - Native ALSA character device ABI (`/dev/snd/controlC0`, `/dev/snd/pcmC0D0p`, `/proc/asound/*`) with Linux's `hw_params` refinement engine, `MMAP_INTERLEAVED` & `RW_INTERLEAVED`, `poll`/`epoll`, xrun recovery, **`virtio-sound-pci`**, and native **Intel HD Audio 1.0a** (`sound/hda.rs`, CORB/RIRB, AFG widget graph discovery, BDL/LPIB DMA, 1.01 ms start latency).
   - Byte-for-byte identical `aplay -l`, `--dump-hw-params`, and `aplay -v` output compared to Linux; verified pure 440 Hz tone playback on both `virtio-sound` and `ich9-intel-hda` (`scripts/sound-smoke.sh`).
 - **Storage, Filesystems, USB & Input**
-  - Native PCIe **NVMe 1.4/2.0** driver (`nvme.rs`, `/dev/nvme0n1` major 259) with per-CPU lock-free SQ/CQ pairs and PRP scatter-gather lists (up to **3.6 GB/s** sequential read in QEMU), plus **GPT/MBR partition discovery** (`/dev/nvme0n1p1`, `/dev/sda1`, ...).
+  - Native PCIe **NVMe 1.4/2.0** driver (`nvme/`, `/dev/nvme0n1` major 259) with per-CPU SQ/CQ pairs and PRP scatter-gather lists (up to **3.6 GB/s** sequential read in QEMU), plus **GPT/MBR partition discovery** (`/dev/nvme0n1p1`, `/dev/sda1`, ...). Drives are **read-only unless granted**: `nvme.rw=PARTUUID=<guid>` (one GPT partition, after both GPT copies verify) or `nvme.rw=SERIAL=<serial>` (a whole disk), and every command passes an allowlist at the submission queue (`nvme/policy.rs`, `scripts/nvme-fence-smoke.sh`).
   - Native on-disk filesystems: **read-write extent-only `ext4`** (`fs/ext4.rs`, `eh_depth 0 -> 1` extent tree promotion, `e2fsck -fn` clean, direct ELF `mmap`/`execve` off disk) and **read-write `FAT32`** (`fs/fat32.rs`, LFN + contiguous cluster coalescing), plus **direct persistent-disk rootfs boot** (`root=/dev/nvme0n1p2` with zero initramfs, `scripts/gpt-ext4-root-smoke.sh`).
   - Native xHCI 1.1 host controller driver (MSI/MSI-X, Control, auto-rearming Interrupt IN, 64 KiB scatter-gather chained Bulk TRBs, Isochronous, USB Hub class `0x09`, and runtime hotplug attach/detach via `kworker`).
   - USB Core + `/sys/bus/usb/devices/*` (`lsusb`), Linux `evdev` (`/dev/input/eventN`, `evtest`), USB HID keyboard/mouse/tablet (wired to both `evdev` and interactive console TTY with `Ctrl-C`/`SIGINT`), and USB Mass Storage BOT+SCSI (`/dev/sda`).
@@ -119,6 +119,7 @@ SMP=8 ./scripts/fuzz-smp.sh
 # Subsystem smoke tests
 ./scripts/gpt-ext4-root-smoke.sh           # Direct GPT NVMe ext4 rootfs boot (no initrd) + e2fsck
 ./scripts/nvme-fs-smoke.sh                 # NVMe (3.6 GB/s), ext4 (ELF exec), R/W FAT32
+./scripts/nvme-fence-smoke.sh              # NVMe write grant: partition fence, read-only default, GPT checks
 ./scripts/usb-io-smoke.sh                  # xHCI, lsusb, HID->evdev, USB storage
 ./scripts/sound-smoke.sh ferrite virtio    # ALSA + virtio-sound 440 Hz FFT check
 ./scripts/sound-smoke.sh ferrite hda       # ALSA + Intel HD Audio 440 Hz FFT check
@@ -140,4 +141,4 @@ STAGE2=1 ./scripts/selfhost.sh
 
 Ferrite is an experimental research OS under active development. It has no security mitigations (`KPTI`, Spectre/Meltdown), no user/permission isolation guarantees, and is not intended for production workloads.
 
-If you experiment with booting Ferrite on real hardware via `loader/`, review the PCI device safety blocklist in `kernel/src/pci.rs` first so host storage and firmware controllers are never touched.
+If you experiment with booting Ferrite on real hardware via `loader/`, review the PCI device safety blocklist in `kernel/src/pci.rs` (devices matched by vendor/device/subsystem ID) and the NVMe write grant in `kernel/src/nvme/policy.rs` first: without an `nvme.rw=` grant on the kernel command line every NVMe drive is read-only.

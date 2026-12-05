@@ -110,7 +110,7 @@ timeout -s KILL 45 qemu-system-x86_64 \
     -device nvme,drive=nv0,serial=ferrite0 \
     -drive "id=nv1,file=$VFAT_IMG,format=raw,if=none" \
     -device nvme,drive=nv1,serial=ferrite1 \
-    -kernel "$KBIN" -initrd "$RD" </dev/null | tee "$LOG" || true
+    -kernel "$KBIN" -initrd "$RD" -append "nvme.rw=SERIAL=ferrite0 nvme.rw=SERIAL=ferrite1" </dev/null | tee "$LOG" || true
 
 echo "=== HOST PERSISTENCE CHECK ==="
 grep -q "EXT4_SHA_OK=1" "$LOG" || { echo "FAIL: ext4 sha mismatch"; exit 1; }

@@ -4,7 +4,8 @@
 #      - Partition 1 (32 MiB, FAT32 / ESP) with a host-seeded file.
 #      - Partition 2 (90 MiB, ext4 -O ^has_journal,^metadata_csum) full rootfs.
 #   2. Direct persistent-disk boot under QEMU/KVM with NO -initrd
-#      (-append "root=/dev/nvme0n1p2 init=/init", SMP=4).
+#      (-append "root=/dev/nvme0n1p2 init=/init nvme.rw=SERIAL=ferritegpt", SMP=4;
+#      the grant makes the test disk writable, see kernel/src/nvme/policy.rs).
 #   3. Inside Ferrite:
 #      - Verify / is ext4 on /dev/nvme0n1p2 and /dev/nvme0n1p{1,2} exist.
 #      - Mount /dev/nvme0n1p1 (vfat) at /mnt/esp, read seeded file, write new file.
@@ -186,7 +187,7 @@ taskset -c "$CPUSET" timeout -s KILL 60 qemu-system-x86_64 \
     -device isa-debug-exit,iobase=0xf4,iosize=4 \
     -drive "id=nv0,file=$DISK_IMG,format=raw,if=none" \
     -device nvme,drive=nv0,serial=ferritegpt \
-    -kernel "$KBIN" -append "root=/dev/nvme0n1p2 init=/init" </dev/null | tee "$LOG" || true
+    -kernel "$KBIN" -append "root=/dev/nvme0n1p2 init=/init nvme.rw=SERIAL=ferritegpt" </dev/null | tee "$LOG" || true
 
 echo "=== HOST POST-SHUTDOWN VERIFICATION ==="
 grep -q "ROOT_MOUNT_OK=1" "$LOG" || { echo "FAIL: root mount check failed"; exit 1; }

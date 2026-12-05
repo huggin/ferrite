@@ -42,7 +42,7 @@ Ferrite must never call `SetVariable` and never write the ESP.
 | 1 | Bare-metal hello | Banner on screen; reset returns to Arch |
 | 2 | Panic path | Panic visible; ring replayed at next boot |
 | 3 | ACPI and timers; IOMMU protected-memory regions cleared | Ticks |
-| 4 | PCI with a hard blocklist: never bind 72:00.0 or 02:00.0, never touch 00:1f.5 (SPI flash) | Device list matches `lspci -nn` from Arch |
+| 4 | PCI with a hard blocklist by model (vendor/device/subsystem ID): the SN850X Linux drive, the SPI flash controller and the I225-V NIC are never touched. The Samsung 990 PRO is no longer blocked (2026-12-05): its 1 TiB `ferrite` partition (p5) is the only part of it ferrite may write, via `nvme.rw=PARTUUID=` | Device list matches `lspci -nn` from Arch |
 | 5 | 5090 handed to RM | RM reports VRAM and GSP; `nvidia-smi` |
 
 ## Needs the owner's approval
@@ -111,6 +111,14 @@ Under OVMF the kernel prints the same lines as under PVH, with three differences
 - The firmware hands off in xAPIC mode (Linux enables x2APIC itself), and APIC IDs fit in 8 bits.
 - VT-d is on with "platform opt in" (DMA protection). Protected-memory regions may block device DMA (xHCI, NVMe) until the kernel clears them; that is Stage 3.
 - COM1 at 0x3f8 is a 16550A. TSC is 2112 MHz.
+
+## Ferrite's disk (2026-12-05)
+
+The Samsung 990 PRO (Windows) was shrunk from Linux to make a 1 TiB GPT partition named `ferrite` (p5, between the Windows volume and its recovery partition). Windows' own `chkdsk /f` ran first, from the drive's WinRE image booted in a QEMU VM, because `ntfsresize` found free-space bitmap errors; it needed 0 data relocations. p5 is ext4 made with `mkfs.ext4 -L ferrite -b 4096 -m 0 -O ^has_journal,^metadata_csum -E lazy_itable_init=0`, the features ferrite writes.
+
+Ferrite sees the drive as `/dev/nvme0n1` (the SN850X is blocked) and the partition as `/dev/nvme0n1p5`. It may write only there, and only with `nvme.rw=PARTUUID=<p5's PARTUUID>` in `cmdline.txt` (`blkid -s PARTUUID -o value /dev/<p5>` under Linux). Without it, or if the two GPT copies disagree, the drive is read-only. Tested without risk by booting ferrite in QEMU on the whole real drive with `-drive ...,snapshot=on`: the grant covered exactly p5's sectors, raw writes to the MBR, the Windows and recovery partitions and the sector before p5 were refused, and ext4 on p5 mounted read-write.
+
+Known limits: no journal, so after a crash run `e2fsck` on p5 from Linux; each I/O copies through a 256 KiB DMA buffer per queue; ferrite has no IOMMU driver, so a buggy DMA address could still corrupt RAM (never disk outside the grant).
 
 ## Bare-metal boot steps
 

@@ -553,9 +553,14 @@ pub fn sys_statx(dirfd: i32, path: u64, flags: u32, _mask: u32, buf: u64) -> R {
 }
 
 fn statfs_for(i: &Arc<dyn Inode>, buf: u64) -> R {
-    let (total, free) = crate::mm::frame::stats();
     let magic = i.fs_magic();
-    let v: [u64; 15] = [magic, 4096, total as u64, free as u64, free as u64, 1 << 20, 1 << 19, 0, 255, 4096, 0x20, 0, 0, 0, 0];
+    let v: [u64; 15] = match i.fs_stats() {
+        Some(s) => [magic, s.bsize, s.blocks, s.bfree, s.bfree, s.files, s.ffree, 0, 255, s.bsize, 0x20 | s.read_only as u64, 0, 0, 0, 0],
+        None => {
+            let (total, free) = crate::mm::frame::stats();
+            [magic, 4096, total as u64, free as u64, free as u64, 1 << 20, 1 << 19, 0, 255, 4096, 0x20, 0, 0, 0, 0]
+        }
+    };
     uaccess::write(buf, &v)?;
     Ok(0)
 }

@@ -21,6 +21,8 @@ pub trait BlockDevice: Send + Sync {
     fn num_blocks(&self) -> u64;
     fn read_blocks(&self, lba: u64, buf: &mut [u8]) -> KResult<()>;
     fn write_blocks(&self, lba: u64, buf: &[u8]) -> KResult<()>;
+    /// Whether `count` blocks from `lba` may be written (NVMe: the write grant).
+    fn writable(&self, _lba: u64, _count: u64) -> bool { true }
 }
 
 /// Partition slice over a parent `BlockDevice` with bounds-checked LBA offsetting.
@@ -59,6 +61,9 @@ impl BlockDevice for PartDev {
         if buf.is_empty() { return Ok(()); }
         let phys = self.check_range(lba, buf.len())?;
         self.parent.write_blocks(phys, buf)
+    }
+    fn writable(&self, lba: u64, count: u64) -> bool {
+        lba.checked_add(count).is_some_and(|e| e <= self.num_blocks) && self.parent.writable(self.start_lba + lba, count)
     }
 }
 

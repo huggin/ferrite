@@ -150,17 +150,26 @@ fn assign_roms(devs: &mut [Arc<Dev>], mem: &[(u64, u64)], ecam: u64) {
     }
 }
 
-/// Hard PCI blocklist (bare-metal MSI Z690 safety): NEVER size BARs, enable
-/// decoding, or bind drivers to the host NVMe drives, SPI flash, or host NIC.
-const PCI_BLOCKLIST: &[(u8, u8, u8)] = &[
-    (0x72, 0x00, 0), // Arch root LUKS NVMe (SN8000S)
-    (0x02, 0x00, 0), // Windows NVMe (Samsung)
-    (0x00, 0x1f, 5), // Z690 SPI flash controller
-    (0x05, 0x00, 0), // Host NIC
+/// Devices on the owner's MSI MEG Z690 ACE that ferrite never touches beyond
+/// reading their IDs: no BAR sizing, no decode enable, no driver. Matched by
+/// model (vendor, device, subsystem vendor, subsystem device from config
+/// space), not by bus position, which shifts when cards are added. NVMe drives
+/// expose no serial number in config space, so a drive is blocked by model;
+/// drives ferrite may use are protected by the NVMe write grant instead
+/// (nvme/policy.rs).
+const PCI_BLOCKLIST: &[(u16, u16, u16, u16, &str)] = &[
+    (0x15b7, 0x5049, 0x15b7, 0x5049, "WD SN850X / SanDisk SN8000S NVMe (the Linux LUKS drive)"),
+    (0x8086, 0x7aa4, 0x1462, 0x7d27, "Z690 SPI flash controller (the board firmware)"),
+    (0x8086, 0x15f3, 0x1462, 0x7d27, "on-board I225-V Ethernet (the host NIC)"),
 ];
 
-fn is_blocklisted(bus: u8, dev: u8, func: u8) -> bool {
-    PCI_BLOCKLIST.iter().any(|&(b, d, f)| b == bus && d == dev && f == func)
+/// Config space header at `cfg`: the blocklist entry it matches.
+fn blocklisted(cfg: u64) -> Option<&'static str> {
+    let id = unsafe { core::ptr::read_volatile(cfg as *const u32) };
+    let sub = unsafe { core::ptr::read_volatile((cfg + 0x2c) as *const u32) };
+    PCI_BLOCKLIST.iter()
+        .find(|e| (e.0, e.1, e.2, e.3) == (id as u16, (id >> 16) as u16, sub as u16, (sub >> 16) as u16))
+        .map(|e| e.4)
 }
 
 fn scan_bus(ecam: &mut Ecam, bus: u8, out: &mut Vec<Arc<Dev>>) {
@@ -171,10 +180,10 @@ fn scan_bus(ecam: &mut Ecam, bus: u8, out: &mut Vec<Arc<Dev>>) {
             let cfg = b + ((dev as u64) << 15) + ((func as u64) << 12);
             let id = unsafe { core::ptr::read_volatile(cfg as *const u32) };
             if id & 0xffff == 0xffff { if func == 0 { break } continue }
-            if is_blocklisted(bus, dev, func) {
-                let hdr = unsafe { core::ptr::read_volatile((cfg + 0x0e) as *const u8) };
-                crate::println!("pci: 0000:{:02x}:{:02x}.{} {:04x}:{:04x} BLOCKLISTED (untouched)",
-                    bus, dev, func, id as u16, (id >> 16) as u16);
+            let hdr = unsafe { core::ptr::read_volatile((cfg + 0x0e) as *const u8) };
+            if let Some(why) = (hdr & 0x7f == 0).then(|| blocklisted(cfg)).flatten() {
+                crate::println!("pci: 0000:{:02x}:{:02x}.{} {:04x}:{:04x} BLOCKLISTED (untouched): {}",
+                    bus, dev, func, id as u16, (id >> 16) as u16, why);
                 if func == 0 && (hdr & 0x80) == 0 { break }
                 continue;
             }

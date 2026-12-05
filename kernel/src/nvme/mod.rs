@@ -6,6 +6,14 @@
 //! - One lock-free per-CPU I/O SQ/CQ pair (`CachePadded<SpinLock<IoQueue>>`, up to
 //!   16 queues) with PRP1/PRP2 scatter-gather lists (up to 256 KiB per command),
 //!   Phase Tag completion detection, and MSI-X/MSI interrupt wakeups.
+//! - `policy`: the only commands and LBA ranges that may reach the drive; every
+//!   drive is read-only unless the command line grants one partition or disk.
+//! - A queue (and its DMA buffer) belongs to one command until that command
+//!   completes; a queue whose command times out is retired, never reused.
+//! - `flush_all` (sync/fsync) and `shutdown` (poweroff, reboot, panic: NVMe
+//!   normal shutdown, which commits the drive's volatile write cache).
+mod policy;
+
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -17,6 +25,7 @@ use crate::errno::*;
 use crate::mm::{frame, p2v};
 use crate::sync::{CachePadded, SpinLock};
 use crate::task::wait::{wait_until, WaitQueue};
+use policy::*;
 
 const ADMIN_DEPTH: usize = 64;
 const IO_DEPTH: usize = 64;
@@ -34,15 +43,8 @@ const REG_ASQ: usize = 0x28;
 const REG_ACQ: usize = 0x30;
 const REG_DBS: usize = 0x1000;
 
-// Admin Opcodes
-const ADM_CREATE_IOSQ: u8 = 0x01;
-const ADM_CREATE_IOCQ: u8 = 0x05;
-const ADM_IDENTIFY: u8 = 0x06;
-const ADM_SET_FEATURES: u8 = 0x09;
-
-// NVM I/O Opcodes
-const NVM_WRITE: u8 = 0x01;
-const NVM_READ: u8 = 0x02;
+/// How long one I/O command may take before its queue is retired.
+const IO_TIMEOUT_NS: u64 = 5_000_000_000;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -85,6 +87,8 @@ struct QueueRing {
     next_cid: u16,
     sq_db: u64,
     cq_db: u64,
+    /// Writes allowed on this queue (I/O queues only; see `policy`).
+    fence: Option<WriteFence>,
 }
 
 impl QueueRing {
@@ -108,11 +112,18 @@ impl QueueRing {
             next_cid: 1,
             sq_db,
             cq_db,
+            fence: None,
         })
     }
 
-    #[inline]
-    fn submit(&mut self, mut sqe: Sqe) -> u16 {
+    /// The only path to the drive: refuses what `policy::allowed` does not permit.
+    fn submit(&mut self, mut sqe: Sqe) -> KResult<u16> {
+        let cmd = Cmd { cdw0: sqe.cdw0, nsid: sqe.nsid, mptr: sqe.mptr, cdw10: sqe.cdw10, cdw11: sqe.cdw11, cdw12: sqe.cdw12 };
+        if !allowed(self.qid == 0, &cmd, self.fence) {
+            crate::println!("nvme: refused {} opcode {:#04x} (nsid {}, cdw10 {:#x}, cdw12 {:#x})",
+                if self.qid == 0 { "admin" } else { "I/O" }, sqe.cdw0 as u8, sqe.nsid, sqe.cdw10, sqe.cdw12);
+            return Err(if self.qid != 0 && sqe.cdw0 as u8 == NVM_WRITE { EROFS } else { EPERM });
+        }
         let cid = self.next_cid;
         self.next_cid = self.next_cid.wrapping_add(1).max(1);
         sqe.cdw0 = (sqe.cdw0 & 0x0000_ffff) | ((cid as u32) << 16);
@@ -124,7 +135,7 @@ impl QueueRing {
         self.sq_tail = (self.sq_tail + 1) % self.depth;
         fence(Ordering::Release);
         unsafe { core::ptr::write_volatile(self.sq_db as *mut u32, self.sq_tail as u32) };
-        cid
+        Ok(cid)
     }
 
     #[inline]
@@ -173,6 +184,12 @@ struct IoQueue {
     dma_va: u64,
     prp_pa: u64,
     prp_va: u64,
+    /// A command owns the queue and its DMA buffer (even while its submitter sleeps).
+    busy: bool,
+    cid: u16,
+    done: Option<Cqe>,
+    /// A command timed out and may still DMA into the buffer: the queue is never used again.
+    dead: bool,
 }
 
 impl IoQueue {
@@ -188,13 +205,25 @@ impl IoQueue {
             dma_va: p2v(dma_pa),
             prp_pa,
             prp_va: p2v(prp_pa),
+            busy: false,
+            cid: 0,
+            done: None,
+            dead: false,
         })
+    }
+
+    /// Takes completions off the ring; the owner's lands in `done`.
+    fn reap(&mut self) {
+        while let Some(c) = self.ring.pop_cqe() {
+            if self.busy && c.cid == self.cid { self.done = Some(c) }
+        }
     }
 
     /// Build PRP1/PRP2 (using `prp_va` list for transfers > 2 pages).
     fn setup_prp(&self, sqe: &mut Sqe, bytes: usize) {
-        sqe.prp1 = self.dma_pa;
         let pages = bytes.div_ceil(4096);
+        if pages == 0 { return }
+        sqe.prp1 = self.dma_pa;
         if pages <= 1 {
             sqe.prp2 = 0;
         } else if pages == 2 {
@@ -210,11 +239,110 @@ impl IoQueue {
 }
 
 struct NvmeCtrl {
+    name: String,
     bar_va: u64,
     io_queues: Vec<CachePadded<SpinLock<IoQueue>>>,
     waiters: Vec<WaitQueue>,
     has_irq: bool,
     max_transfer: usize,
+    /// Normal-shutdown completion budget (RTD3 entry latency), ms.
+    shutdown_ms: u64,
+    fence: SpinLock<Option<WriteFence>>,
+}
+
+/// Sleep on `wq` until `cond` holds or `deadline` passes. Block I/O is not
+/// interruptible: with a signal pending every sleep returns at once, so poll
+/// (yielding the CPU) until the deadline instead.
+fn wait_io<R>(wq: &WaitQueue, deadline: u64, mut cond: impl FnMut() -> Option<R>) -> Option<R> {
+    match wait_until(&[wq], Some(deadline), &mut cond) {
+        Ok(r) => Some(r),
+        Err(_) => loop {
+            if let Some(r) = cond() { break Some(r) }
+            if crate::time::now() >= deadline { break None }
+            crate::task::sched::schedule();
+        },
+    }
+}
+
+impl NvmeCtrl {
+    /// One command on I/O queue `qidx`, with `out` copied to the DMA buffer before
+    /// and `inp` filled from it after.
+    fn run(&self, qidx: usize, mut sqe: Sqe, out: Option<&[u8]>, inp: Option<&mut [u8]>) -> KResult<Cqe> {
+        let wq = &self.waiters[qidx];
+        let lock = || self.io_queues[qidx].0.lock();
+        let can_sleep = self.has_irq && gdt::percpu().current != 0 && crate::arch::cpu::irqs_enabled();
+        let deadline = crate::time::now() + IO_TIMEOUT_NS;
+
+        // 1. Own the queue.
+        let mut q = loop {
+            let q = lock();
+            if q.dead { return Err(EIO) }
+            if !q.busy { break q }
+            drop(q);
+            if can_sleep {
+                wait_io(wq, deadline, || { let q = lock(); (!q.busy || q.dead).then_some(()) }).ok_or(ETIMEDOUT)?;
+            } else if crate::time::now() >= deadline {
+                return Err(ETIMEDOUT);
+            } else {
+                core::hint::spin_loop();
+            }
+        };
+        let bytes = out.map(|b| b.len()).or(inp.as_ref().map(|b| b.len())).unwrap_or(0);
+        if bytes > DMA_BYTES { return Err(EINVAL) }
+        if let Some(src) = out {
+            unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), q.dma_va as *mut u8, bytes) };
+        }
+        q.setup_prp(&mut sqe, bytes);
+        let cid = q.ring.submit(sqe)?;
+        (q.busy, q.cid, q.done) = (true, cid, None);
+
+        // 2. Wait for it: a short spin, then sleep (the IRQ wakes `wq`) or keep polling.
+        let spin_until = crate::time::now() + 50_000;
+        while q.done.is_none() && crate::time::now() < spin_until { q.reap(); core::hint::spin_loop() }
+        if q.done.is_none() {
+            if can_sleep {
+                drop(q);
+                let _ = wait_io(wq, deadline, || { let mut q = lock(); q.reap(); q.done.map(|_| ()) });
+                q = lock();
+            } else {
+                while q.done.is_none() && crate::time::now() < deadline { q.reap(); core::hint::spin_loop() }
+            }
+        }
+        let Some(cqe) = q.done.take() else {
+            q.dead = true;
+            drop(q);
+            wq.wake_all();
+            crate::println!("{}: I/O queue {} timed out; retired (its buffer may still be in use by the drive)", self.name, qidx + 1);
+            return Err(ETIMEDOUT);
+        };
+        let ok = (cqe.status >> 1) & 0x7fff == 0;
+        if let (true, Some(dst)) = (ok, inp) {
+            unsafe { core::ptr::copy_nonoverlapping(q.dma_va as *const u8, dst.as_mut_ptr(), bytes) };
+        }
+        q.busy = false;
+        drop(q);
+        wq.wake_all();
+        if ok { Ok(cqe) } else { Err(EIO) }
+    }
+
+    fn flush(&self, nsid: u32) -> KResult<()> {
+        let qidx = gdt::cpu_id_safe() as usize % self.io_queues.len();
+        self.run(qidx, Sqe { cdw0: NVM_FLUSH as u32, nsid, ..Default::default() }, None, None).map(|_| ())
+    }
+
+    /// NVMe normal shutdown (CC.SHN = 01b): the drive commits its volatile cache.
+    fn shutdown(&self) {
+        w32(self.bar_va, REG_CC, (r32(self.bar_va, REG_CC) & !(3 << 14)) | (1 << 14));
+        let deadline = crate::time::now() + self.shutdown_ms * 1_000_000;
+        while (r32(self.bar_va, REG_CSTS) >> 2) & 3 != 2 {
+            if crate::time::now() >= deadline {
+                crate::println!("{}: shutdown not acknowledged within {} ms", self.name, self.shutdown_ms);
+                return;
+            }
+            core::hint::spin_loop();
+        }
+        crate::println!("{}: shutdown complete", self.name);
+    }
 }
 
 static CTRLS: SpinLock<Vec<Arc<NvmeCtrl>>> = SpinLock::new(Vec::new());
@@ -237,88 +365,21 @@ struct NvmeNamespace {
 }
 
 impl NvmeNamespace {
-    fn do_io(&self, opcode: u8, lba: u64, buf: &mut [u8], is_write: bool) -> KResult<()> {
+    fn do_io(&self, opcode: u8, lba: u64, out: Option<&[u8]>, mut inp: Option<&mut [u8]>) -> KResult<()> {
         let bs = self.block_size as usize;
-        if buf.is_empty() || (buf.len() % bs) != 0 {
-            return Err(EINVAL);
-        }
-        let max_chunk = self.ctrl.max_transfer.min(DMA_BYTES);
-        let max_blks = (max_chunk / bs).max(1);
-        let cpu = gdt::cpu_id_safe() as usize;
-        let qidx = cpu % self.ctrl.io_queues.len();
-        let wq = &self.ctrl.waiters[qidx];
-
-        let can_sleep = self.ctrl.has_irq
-            && gdt::percpu().current != 0
-            && crate::arch::cpu::irqs_enabled();
-
+        let len = out.map_or_else(|| inp.as_ref().map_or(0, |b| b.len()), |b| b.len());
+        if len == 0 || len % bs != 0 { return Err(EINVAL) }
+        let max_blks = (self.ctrl.max_transfer.min(DMA_BYTES) / bs).max(1);
+        let qidx = gdt::cpu_id_safe() as usize % self.ctrl.io_queues.len();
         let mut off = 0usize;
-        let mut cur_lba = lba;
-        while off < buf.len() {
-            let rem_blks = (buf.len() - off) / bs;
-            let nblks = rem_blks.min(max_blks);
-            let bytes = nblks * bs;
-
-            let mut q = self.ctrl.io_queues[qidx].0.lock();
-            if is_write {
-                unsafe {
-                    core::ptr::copy_nonoverlapping(buf.as_ptr().add(off), q.dma_va as *mut u8, bytes);
-                }
-            }
-            let mut sqe = Sqe {
-                cdw0: opcode as u32,
-                nsid: self.nsid,
-                cdw10: cur_lba as u32,
-                cdw11: (cur_lba >> 32) as u32,
-                cdw12: (nblks as u32) - 1, // 0-based NLB
-                ..Default::default()
-            };
-            q.setup_prp(&mut sqe, bytes);
-            let cid = q.ring.submit(sqe);
-
-            // Fast spin (50 us) catches typical NVMe completions without sleeping
-            let spin_until = crate::time::now() + 50_000;
-            let mut done_cqe = None;
-            while crate::time::now() < spin_until {
-                if let Some(cqe) = q.ring.pop_cqe() {
-                    if cqe.cid == cid {
-                        done_cqe = Some(cqe);
-                        break;
-                    }
-                }
-                core::hint::spin_loop();
-            }
-
-            if done_cqe.is_none() {
-                if can_sleep {
-                    drop(q);
-                    let deadline = crate::time::now() + 5_000_000_000;
-                    let res = wait_until(&[wq], Some(deadline), || {
-                        let mut q = self.ctrl.io_queues[qidx].0.lock();
-                        if let Some(cqe) = q.ring.pop_cqe() {
-                            if cqe.cid == cid { return Some(cqe); }
-                        }
-                        None
-                    });
-                    q = self.ctrl.io_queues[qidx].0.lock();
-                    done_cqe = Some(res.map_err(|_| ETIMEDOUT)?);
-                } else {
-                    done_cqe = Some(q.ring.poll_complete(cid, 5000)?);
-                }
-            }
-
-            let cqe = done_cqe.ok_or(ETIMEDOUT)?;
-            if ((cqe.status >> 1) & 0x7fff) != 0 {
-                return Err(EIO);
-            }
-            if !is_write {
-                unsafe {
-                    core::ptr::copy_nonoverlapping(q.dma_va as *const u8, buf.as_mut_ptr().add(off), bytes);
-                }
-            }
-            drop(q);
+        while off < len {
+            let nblks = ((len - off) / bs).min(max_blks);
+            let (bytes, cur) = (nblks * bs, lba + (off / bs) as u64);
+            let sqe = Sqe { cdw0: opcode as u32, nsid: self.nsid, cdw10: cur as u32, cdw11: (cur >> 32) as u32, cdw12: nblks as u32 - 1, ..Default::default() };
+            let chunk_out = out.map(|b| &b[off..off + bytes]);
+            let chunk_in = inp.as_mut().map(|b| &mut b[off..off + bytes]);
+            self.ctrl.run(qidx, sqe, chunk_out, chunk_in)?;
             off += bytes;
-            cur_lba += nblks as u64;
         }
         Ok(())
     }
@@ -329,13 +390,14 @@ impl BlockDevice for NvmeNamespace {
     fn block_size(&self) -> u32 { self.block_size }
     fn num_blocks(&self) -> u64 { self.num_blocks }
     fn read_blocks(&self, lba: u64, buf: &mut [u8]) -> KResult<()> {
-        self.do_io(NVM_READ, lba, buf, false)
+        self.do_io(NVM_READ, lba, None, Some(buf))
     }
+    /// Refused in `QueueRing::submit` outside the write grant.
     fn write_blocks(&self, lba: u64, buf: &[u8]) -> KResult<()> {
-        // Safe cast: do_io only reads from `buf` when `is_write == true`.
-        let ptr = buf.as_ptr() as *mut u8;
-        let slice = unsafe { core::slice::from_raw_parts_mut(ptr, buf.len()) };
-        self.do_io(NVM_WRITE, lba, slice, true)
+        self.do_io(NVM_WRITE, lba, Some(buf), None)
+    }
+    fn writable(&self, lba: u64, count: u64) -> bool {
+        count != 0 && self.ctrl.fence.lock().is_some_and(|f| f.allows(self.nsid, lba, count - 1))
     }
 }
 
@@ -357,6 +419,12 @@ fn wait_rdy(bar_va: u64, want: bool, timeout_ms: u64) -> bool {
         core::hint::spin_loop();
     }
     false
+}
+
+/// An admin command, polled to completion.
+fn admin_cmd(admin: &mut QueueRing, sqe: Sqe) -> KResult<Cqe> {
+    let cid = admin.submit(sqe)?;
+    admin.poll_complete(cid, 2000)
 }
 
 fn init_one(ctrl_idx: usize, pci: &crate::pci::Dev) {
@@ -396,20 +464,20 @@ fn init_one(ctrl_idx: usize, pci: &crate::pci::Dev) {
     let id_buf = unsafe { core::slice::from_raw_parts(p2v(id_pa) as *const u8, 4096) };
 
     // 1. Identify Controller (CNS=1)
-    let cid = admin.submit(Sqe { cdw0: ADM_IDENTIFY as u32, prp1: id_pa, cdw10: 1, ..Default::default() });
-    if admin.poll_complete(cid, 2000).is_err() {
+    if admin_cmd(&mut admin, Sqe { cdw0: ADM_IDENTIFY as u32, prp1: id_pa, cdw10: 1, ..Default::default() }).is_err() {
         crate::println!("nvme{}: Identify Controller failed", ctrl_idx);
         frame::free_pages(id_pfn, 0);
         return;
     }
+    let serial = String::from(core::str::from_utf8(&id_buf[4..24]).unwrap_or("").trim());
+    let rtd3e_us = u32::from_le_bytes(id_buf[88..92].try_into().unwrap()) as u64;
     let model = core::str::from_utf8(&id_buf[24..64]).unwrap_or("NVMe").trim();
     let model_str = if model.is_empty() { format!("NVMe-{}", ctrl_idx) } else { String::from(model) };
     let mdts = id_buf[77];
     let max_transfer = if mdts == 0 { DMA_BYTES } else { (4096usize << (mdts.min(10) as usize)).min(DMA_BYTES) };
 
     // 2. Identify Namespace 1 (CNS=0, NSID=1)
-    let cid = admin.submit(Sqe { cdw0: ADM_IDENTIFY as u32, nsid: 1, prp1: id_pa, cdw10: 0, ..Default::default() });
-    if admin.poll_complete(cid, 2000).is_err() {
+    if admin_cmd(&mut admin, Sqe { cdw0: ADM_IDENTIFY as u32, nsid: 1, prp1: id_pa, cdw10: 0, ..Default::default() }).is_err() {
         crate::println!("nvme{}: Identify Namespace 1 failed", ctrl_idx);
         frame::free_pages(id_pfn, 0);
         return;
@@ -438,9 +506,8 @@ fn init_one(ctrl_idx: usize, pci: &crate::pci::Dev) {
     // 4. Request per-CPU I/O queues via Set Features (0x07 Number of Queues)
     let want_q = (smp::online_cpus() as usize).clamp(1, MAX_IO_QUEUES);
     let q_req = ((want_q as u32 - 1) << 16) | (want_q as u32 - 1);
-    let cid = admin.submit(Sqe { cdw0: ADM_SET_FEATURES as u32, cdw10: 0x07, cdw11: q_req, ..Default::default() });
     let mut num_q = want_q;
-    if let Ok(cqe) = admin.poll_complete(cid, 2000) {
+    if let Ok(cqe) = admin_cmd(&mut admin, Sqe { cdw0: ADM_SET_FEATURES as u32, cdw10: FID_NUM_QUEUES, cdw11: q_req, ..Default::default() }) {
         let nsqr = ((cqe.result & 0xffff) + 1) as usize;
         let ncqr = (((cqe.result >> 16) & 0xffff) + 1) as usize;
         num_q = want_q.min(nsqr).min(ncqr).max(1);
@@ -455,13 +522,11 @@ fn init_one(ctrl_idx: usize, pci: &crate::pci::Dev) {
         let ien = if has_irq { 1u32 << 1 } else { 0 };
         let cq_cdw10 = (((IO_DEPTH - 1) as u32) << 16) | (qid as u32);
         let cq_cdw11 = (0u32 << 16) | ien | 1; // IV=0, IEN, PC=1
-        let cid = admin.submit(Sqe { cdw0: ADM_CREATE_IOCQ as u32, prp1: iq.ring.cq_pa, cdw10: cq_cdw10, cdw11: cq_cdw11, ..Default::default() });
-        if admin.poll_complete(cid, 2000).is_err() { break }
+        if admin_cmd(&mut admin, Sqe { cdw0: ADM_CREATE_IOCQ as u32, prp1: iq.ring.cq_pa, cdw10: cq_cdw10, cdw11: cq_cdw11, ..Default::default() }).is_err() { break }
 
         let sq_cdw10 = (((IO_DEPTH - 1) as u32) << 16) | (qid as u32);
         let sq_cdw11 = ((qid as u32) << 16) | 1; // CQID=qid, PC=1
-        let cid = admin.submit(Sqe { cdw0: ADM_CREATE_IOSQ as u32, prp1: iq.ring.sq_pa, cdw10: sq_cdw10, cdw11: sq_cdw11, ..Default::default() });
-        if admin.poll_complete(cid, 2000).is_err() { break }
+        if admin_cmd(&mut admin, Sqe { cdw0: ADM_CREATE_IOSQ as u32, prp1: iq.ring.sq_pa, cdw10: sq_cdw10, cdw11: sq_cdw11, ..Default::default() }).is_err() { break }
 
         io_queues.push(CachePadded::new(SpinLock::new(iq)));
         waiters.push(WaitQueue::new());
@@ -472,7 +537,9 @@ fn init_one(ctrl_idx: usize, pci: &crate::pci::Dev) {
     }
 
     let nq = io_queues.len();
-    let ctrl = Arc::new(NvmeCtrl { bar_va, io_queues, waiters, has_irq, max_transfer });
+    let shutdown_ms = (rtd3e_us / 1000).clamp(1000, 30_000);
+    let name = format!("nvme{}", ctrl_idx);
+    let ctrl = Arc::new(NvmeCtrl { name, bar_va, io_queues, waiters, has_irq, max_transfer, shutdown_ms, fence: SpinLock::new(None) });
     CTRLS.lock().push(ctrl.clone());
 
     crate::println!(
@@ -481,14 +548,58 @@ fn init_one(ctrl_idx: usize, pci: &crate::pci::Dev) {
     );
 
     let ns = Arc::new(NvmeNamespace {
-        ctrl,
+        ctrl: ctrl.clone(),
         nsid: 1,
         block_size,
         num_blocks: nsze,
         model: model_str,
     });
     let dev_name = format!("nvme{}n1", ctrl_idx);
+
+    // Writes: only what the command line grants, by identity (see `policy`).
+    let g = grants(crate::cmdline());
+    let fence = if g.serials.iter().any(|s| *s == serial) {
+        crate::println!("nvme{}: serial {} granted: {} writable", ctrl_idx, serial, dev_name);
+        Some(WriteFence { nsid: 1, first: 0, last: nsze - 1 })
+    } else if g.partuuids.is_empty() {
+        None
+    } else {
+        let mut read = |lba: u64, buf: &mut [u8]| ns.read_blocks(lba, buf).is_ok();
+        match partition_fence(1, block_size as usize, nsze, &g.partuuids, &mut read) {
+            Ok((f, guid)) => {
+                crate::println!("nvme{}: PARTUUID={} granted: LBA {}..={} ({} MiB) writable, the rest of {} read-only",
+                    ctrl_idx, guid, f.first, f.last, (f.last - f.first + 1) * block_size as u64 >> 20, dev_name);
+                Some(f)
+            }
+            Err(why) => { crate::println!("nvme{}: no write grant ({})", ctrl_idx, why); None }
+        }
+    };
+    if fence.is_none() { crate::println!("nvme{}: {} is read-only", ctrl_idx, dev_name) }
+    *ctrl.fence.lock() = fence;
+    for q in ctrl.io_queues.iter() { q.0.lock().ring.fence = fence }
     blk::register_named(&dev_name, 259, (ctrl_idx as u64) * 16, ns);
+}
+
+/// Empties every writable drive's volatile write cache (sync, fsync).
+pub fn flush_all() {
+    let ctrls: Vec<Arc<NvmeCtrl>> = CTRLS.lock().clone();
+    for c in ctrls {
+        let fence = *c.fence.lock();
+        if let Some(f) = fence {
+            if let Err(e) = c.flush(f.nsid) { crate::println!("{}: flush failed: {:?}", c.name, e) }
+        }
+    }
+}
+
+/// Before power-off or reset: flush writable drives (unless panicking, when
+/// another CPU may own a queue), then NVMe normal shutdown of every controller.
+pub fn shutdown(panicking: bool) {
+    let ctrls: Vec<Arc<NvmeCtrl>> = match if panicking { CTRLS.try_lock() } else { Some(CTRLS.lock()) } {
+        Some(c) => c.clone(),
+        None => return,
+    };
+    if !panicking { flush_all() }
+    for c in ctrls { c.shutdown() }
 }
 
 pub fn init() {
