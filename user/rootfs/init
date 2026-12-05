@@ -2,14 +2,37 @@
 # ferrite's disk-root init (scripts/mkrootfs.sh): kernel filesystems, then a
 # login-free zsh on the console (serial + USB keyboard in, serial + screen out),
 # started again whenever it exits. `desktop` starts Sway.
-export PATH=/usr/local/sbin:/usr/local/bin:/usr/bin HOME=/root TERM=linux LANG=en_US.UTF-8
+export PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/bin HOME=/root TERM=linux LANG=en_US.UTF-8
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t tmpfs -o mode=1777 tmpfs /tmp
 mount -t tmpfs -o mode=755 tmpfs /run
 busybox hostname ferrite
 # DNS from the kernel's DHCP client, when it publishes one (Linux's /proc/net/pnp)
-[ -e /proc/net/pnp ] && ln -sf /proc/net/pnp /etc/resolv.conf
+if [ -e /proc/net/pnp ]; then
+  rm -f /etc/resolv.conf
+  ln -s /proc/net/pnp /etc/resolv.conf
+fi
+# Persist full boot telemetry so any bare-metal issue can be diagnosed from Arch
+mkdir -p /var/log
+[ -f /var/log/ferrite-boot.log ] && cp /var/log/ferrite-boot.log /var/log/ferrite-boot.prev.log 2>/dev/null
+{
+  echo "=== cmdline ==="
+  cat /proc/cmdline 2>/dev/null
+  echo "=== kmsg ==="
+  cat /proc/kmsg 2>/dev/null
+  echo "=== net/pnp ==="
+  cat /proc/net/pnp 2>/dev/null
+  echo "=== mounts ==="
+  cat /proc/mounts 2>/dev/null
+  echo "=== lspci ==="
+  lspci -nn 2>/dev/null || true
+  echo "=== lsusb ==="
+  lsusb 2>/dev/null || true
+  echo "=== input ==="
+  ls -la /dev/input 2>/dev/null || true
+} > /var/log/ferrite-boot.log 2>&1
+sync
 [ -x /etc/rc.local ] && /etc/rc.local
 echo "ferrite $(uname -r): root $(awk '$2 == "/" {print $1}' /proc/mounts), $(df -h / | awk 'NR == 2 {print $4}') free. Type 'desktop' for Sway."
 cd /root

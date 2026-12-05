@@ -154,7 +154,7 @@ impl Inode for ProcDir {
                     })),
                     "devices" => ProcFile::new(0o444, Box::new(|| Ok(format!("Character devices:\n  1 mem\n  4 /dev/vc/0\n  4 tty\n  4 ttyS\n  5 /dev/tty\n  5 /dev/console\n{}\nBlock devices:\n", super::dev::chrdev_lines()).into_bytes()))),
                     "modules" => ProcFile::new(0o444, Box::new(|| Ok(Vec::new()))),
-                    "kmsg" => ProcFile::new(0o400, Box::new(|| Ok(Vec::new()))),
+                    "kmsg" => ProcFile::new(0o400, Box::new(|| Ok(crate::console::kmsg_snapshot()))),
                     "sys" => dir(DirKind::Sys(&["kernel", "vm", "fs", "net"]), me),
                     _ => return EXTRA.lock().iter().find(|e| e.0 == s).map(|e| e.1.clone()).ok_or(ENOENT),
                 })

@@ -117,6 +117,25 @@ pub fn mark_ram_ring_panic() {
     unsafe { (*ring_ptr()).panicked = 1; }
 }
 
+/// Snapshot the kernel log ring for `/proc/kmsg` and boot telemetry dumps.
+pub fn kmsg_snapshot() -> alloc::vec::Vec<u8> {
+    if !RING_READY.load(Ordering::Acquire) { return alloc::vec::Vec::new(); }
+    let _g = LOCK.lock();
+    let mut out = alloc::vec::Vec::new();
+    unsafe {
+        let r = &*ring_ptr();
+        if r.magic != RING_MAGIC || r.total_len == 0 { return out; }
+        let valid = (r.total_len as usize).min(RING_DATA_LEN);
+        let end = (r.write_pos as usize) % RING_DATA_LEN;
+        let start = (end + RING_DATA_LEN - valid) % RING_DATA_LEN;
+        out.reserve(valid);
+        for i in 0..valid {
+            out.push(r.data[(start + i) % RING_DATA_LEN]);
+        }
+    }
+    out
+}
+
 /// Raw bytes, no newline translation (the tty layer does OPOST).
 pub fn write_raw(buf: &[u8]) {
     let _g = LOCK.lock();
