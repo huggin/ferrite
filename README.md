@@ -120,7 +120,8 @@ SMP=8 ./scripts/fuzz-smp.sh
 ./scripts/gpt-ext4-root-smoke.sh           # Direct GPT NVMe ext4 rootfs boot (no initrd) + e2fsck
 ./scripts/nvme-fs-smoke.sh                 # NVMe (3.6 GB/s), ext4 (ELF exec), R/W FAT32
 ./scripts/nvme-fence-smoke.sh              # NVMe write grant: partition fence, read-only default, GPT checks
-./scripts/mkrootfs.sh -i build/root.img    # ext4 disk root (Arch tools + zsh init) for root=/dev/nvme0n1
+./scripts/mkrootfs.sh -i build/root.img    # ext4 disk root: Arch userland (pacstrap) + ferrite's init, desktop, branding
+./scripts/desktop-smoke.py build/root.img  # that root in QEMU: compilers, HTTPS, Sway on /dev/fb0 with USB keyboard/mouse
 ./scripts/usb-io-smoke.sh                  # xHCI, lsusb, HID->evdev, USB storage
 ./scripts/sound-smoke.sh ferrite virtio    # ALSA + virtio-sound 440 Hz FFT check
 ./scripts/sound-smoke.sh ferrite hda       # ALSA + Intel HD Audio 440 Hz FFT check

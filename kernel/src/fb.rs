@@ -768,6 +768,24 @@ pub fn fbcon_write(bytes: &[u8]) {
     }
 }
 
+/// KDGETMODE: graphics while fbcon exists but is paused.
+pub fn fbcon_graphics() -> bool { FBCON.lock().is_some() && !fbcon_active() }
+
+/// KDSETMODE on the console: KD_GRAPHICS (`text == false`) stops fbcon drawing
+/// so a client owns /dev/fb0; KD_TEXT resumes it and repaints the screen from
+/// its cell buffer. No-op when fbcon is off (no `console=tty0`/`fbcon`).
+pub fn fbcon_set_text(text: bool) {
+    let con = FBCON.lock();
+    let Some(c) = con.as_ref() else { return };
+    if text {
+        FBCON_ACTIVE.store(true, Ordering::Release);
+        c.clear_vram(FBC_BG); // the graphics client drew the margins too
+        c.redraw_rows(0, c.rows - 1);
+    } else {
+        FBCON_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
 /// Re-enable `fbcon` and unlock its spinlock during a kernel panic so panic text
 /// is always visible on bare-metal displays even if a panic occurred mid-print or in graphics mode.
 pub unsafe fn force_unlock_panic() {

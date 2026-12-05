@@ -1,14 +1,16 @@
 #!/bin/sh
 # ferrite's disk-root init (scripts/mkrootfs.sh): kernel filesystems, then a
 # login-free zsh on the console (serial + USB keyboard in, serial + screen out),
-# started again whenever it exits.
-export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin HOME=/root TERM=linux LANG=C.UTF-8
+# started again whenever it exits. `desktop` starts Sway.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/bin HOME=/root TERM=linux LANG=en_US.UTF-8
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
-mount -t tmpfs tmpfs /tmp
-mount -t tmpfs tmpfs /run
-hostname ferrite
+mount -t tmpfs -o mode=1777 tmpfs /tmp
+mount -t tmpfs -o mode=755 tmpfs /run
+busybox hostname ferrite
+# DNS from the kernel's DHCP client, when it publishes one (Linux's /proc/net/pnp)
+[ -e /proc/net/pnp ] && ln -sf /proc/net/pnp /etc/resolv.conf
 [ -x /etc/rc.local ] && /etc/rc.local
-echo "ferrite: $(uname -r), root $(awk '$2 == "/" {print $1}' /proc/mounts), $(df -h / | awk 'NR == 2 {print $4}') free"
+echo "ferrite $(uname -r): root $(awk '$2 == "/" {print $1}' /proc/mounts), $(df -h / | awk 'NR == 2 {print $4}') free. Type 'desktop' for Sway."
 cd /root
 while :; do setsid -c /usr/bin/zsh -l </dev/ttyS0 >/dev/ttyS0 2>&1; sleep 1; done

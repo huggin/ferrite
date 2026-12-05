@@ -250,7 +250,7 @@ pub fn open_path(dirfd: i32, p: &[u8], flags: u32, mode: u32) -> KResult<Arc<Fil
     // acquiring a controlling terminal (never via /dev/console, like Linux)
     if is_chr && rdev == ((4 << 8) | 64) && flags & O_NOCTTY == 0 {
         let cur = current();
-        let leader = { let pi = cur.proc.inner.lock(); pi.sid == cur.proc.pid && !pi.ctty };
+        let leader = { let pi = cur.proc.inner.lock(); pi.sid == cur.proc.pid && pi.ctty.is_none() };
         if leader { let _ = f.inode.ioctl(&f, 0x540E, 0); }
     }
     Ok(f)

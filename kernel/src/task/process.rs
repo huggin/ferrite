@@ -26,7 +26,8 @@ pub struct ProcInner {
     pub stop_report: Option<i32>,   // pending WUNTRACED/WCONTINUED status
     pub rlimits: [(u64, u64); 16],
     pub cutime: u64,
-    pub ctty: bool,
+    /// Controlling terminal (what /dev/tty opens), set by TIOCSCTTY.
+    pub ctty: Option<crate::tty::Ctty>,
     pub dumpable: u8,
     pub pdeathsig: u32,
     pub subreaper: bool,
@@ -79,7 +80,7 @@ impl Process {
             inner: SpinLock::new(ProcInner {
                 parent, children: Vec::new(), threads: Vec::new(), pgid, sid, exit_status: None, exit_signal: 17,
                 group_exiting: None, creds: Creds::default(), groups: Vec::new(), stop_report: None,
-                rlimits: default_rlimits(), cutime: 0, ctty: false, dumpable: 1, pdeathsig: 0, subreaper: false,
+                rlimits: default_rlimits(), cutime: 0, ctty: None, dumpable: 1, pdeathsig: 0, subreaper: false,
             }),
             child_wq: WaitQueue::new(),
             sigactions: SpinLock::new([SigAction::default(); 64]),
@@ -147,7 +148,7 @@ pub fn clone(f: &TrapFrame, a: CloneArgs) -> KResult<i32> {
     let proc = if fl & CLONE_THREAD != 0 { cur.proc.clone() } else {
         let pi = cur.proc.inner.lock();
         let parent = if fl & CLONE_PARENT != 0 { pi.parent.clone() } else { Arc::downgrade(&cur.proc) };
-        let (pgid, sid, creds, groups, rl, ctty, dumpable) = (pi.pgid, pi.sid, pi.creds, pi.groups.clone(), pi.rlimits, pi.ctty, pi.dumpable);
+        let (pgid, sid, creds, groups, rl, ctty, dumpable) = (pi.pgid, pi.sid, pi.creds, pi.groups.clone(), pi.rlimits, pi.ctty.clone(), pi.dumpable);
         drop(pi);
         let p = Process::new(tid, parent.clone(), pgid, sid);
         {
@@ -405,6 +406,6 @@ pub fn setsid() -> KResult<i32> {
     if pi.pgid == p.pid { return Err(EPERM) }
     pi.pgid = p.pid;
     pi.sid = p.pid;
-    pi.ctty = false;
+    pi.ctty = None;
     Ok(p.pid)
 }

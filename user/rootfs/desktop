@@ -1,0 +1,13 @@
+#!/bin/sh
+# desktop: Sway on ferrite's framebuffer. Sway draws a headless output with its
+# CPU renderer (pixman); fbbridge (started from the Sway config) shows it on
+# /dev/fb0 and feeds Sway the USB keyboard and mouse. Super+Shift+E exits back
+# to the text console.
+set -e
+SIZE=$(fbbridge --size)
+export XDG_RUNTIME_DIR=/run/user/$(id -u) XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=sway
+mkdir -p -m 700 "$XDG_RUNTIME_DIR"
+SCALE=1; [ "${SIZE%x*}" -ge 3200 ] && SCALE=2
+printf 'output HEADLESS-1 mode %s scale %s\n' "$SIZE" "$SCALE" > "$XDG_RUNTIME_DIR/sway-output.conf"
+export WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1
+exec sway "$@" 2>"$XDG_RUNTIME_DIR/sway.log"

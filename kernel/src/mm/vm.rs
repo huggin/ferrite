@@ -483,6 +483,7 @@ impl Mm {
     /// pages OUTSIDE `Mm::inner` so multiple threads in the same address space
     /// zero/copy memory in parallel instead of serializing behind `Mm::inner`.
     pub fn fault(&self, addr: u64, write: bool, exec: bool) -> KResult<()> {
+        self.prefetch_file_page(addr);
         if smp::online_cpus() > 1 {
             if let Some(res) = self.fault_smp_prepare(addr, write, exec) {
                 return res;
@@ -490,6 +491,23 @@ impl Mm {
         }
         let mut inner = self.inner.write();
         self.fault_locked(&mut inner, addr, write, exec)
+    }
+
+    /// Read a file-backed page into the file's page cache before `inner` is
+    /// taken. Reading it may wait for the disk, i.e. sleep, and `inner` is a
+    /// spinning lock in a kernel without preemption: with the holder asleep,
+    /// as many threads as CPUs faulting on this address space (llvmpipe starts
+    /// one per CPU) spin on every CPU and the holder never runs again. The
+    /// locked path (`fault_locked`) then finds the page cached. Errors are left
+    /// for the locked path to report; `mmio_page` (device memory) is not touched.
+    fn prefetch_file_page(&self, addr: u64) {
+        let (f, idx) = {
+            let r = self.inner.read();
+            let Some(vma) = find_vma(&r.vmas, addr) else { return };
+            let Some(f) = vma.file.clone() else { return };
+            (f, vma.pgoff + ((addr & !4095) - vma.start) / 4096)
+        };
+        if let Ok(pfn) = f.get_page(idx) { frame::put(pfn) }
     }
 
     /// Speculatively prepare (allocate + zero/copy) a page OUTSIDE `Mm::inner`

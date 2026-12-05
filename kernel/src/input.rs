@@ -65,6 +65,9 @@ pub struct InputDevice {
     pub rel_bits: u64,
     ring: SpinLock<DevRing>,
     wq: WaitQueue,
+    /// EVIOCGRAB owner (the open file's inode number), 0 when not grabbed:
+    /// only the owner sees events, and a grabbed keyboard stops feeding the console.
+    grab: AtomicU64,
 }
 
 impl InputDevice {
@@ -91,6 +94,8 @@ impl InputDevice {
         self.push(EV_SYN, SYN_REPORT, 0);
     }
 
+    pub fn grabbed(&self) -> bool { self.grab.load(Ordering::Acquire) != 0 }
+
     pub fn set_key_bit(&mut self, code: u16) {
         let idx = (code / 64) as usize;
         if idx < self.key_bits.len() {
@@ -103,6 +108,20 @@ struct EvdevOpen {
     dev: Arc<InputDevice>,
     cursor: AtomicU64,
     ino: u64,
+}
+
+impl EvdevOpen {
+    fn grabbed_by_other(&self) -> bool {
+        let g = self.dev.grab.load(Ordering::Acquire);
+        g != 0 && g != self.ino
+    }
+}
+
+/// Closing the grabbing file releases the grab.
+impl Drop for EvdevOpen {
+    fn drop(&mut self) {
+        let _ = self.dev.grab.compare_exchange(self.ino, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
 }
 
 impl Inode for EvdevOpen {
@@ -127,6 +146,11 @@ impl Inode for EvdevOpen {
         let batch: Vec<InputEvent> = wait_until(&[&self.dev.wq], None, || {
             let cur = self.cursor.load(Ordering::Acquire);
             let r = self.dev.ring.lock();
+            if self.grabbed_by_other() {
+                // events go to the grabbing client only
+                self.cursor.store(r.seq, Ordering::Release);
+                return if nonblock { Some(Err(EAGAIN)) } else { None };
+            }
             let mut out = Vec::new();
             let mut last_seq = cur;
             for &(s, ev) in r.events.iter() {
@@ -151,7 +175,7 @@ impl Inode for EvdevOpen {
     fn poll(&self, _f: &File) -> u32 {
         let cur = self.cursor.load(Ordering::Acquire);
         let r = self.dev.ring.lock();
-        if r.seq > cur { POLLIN | POLLRDNORM } else { 0 }
+        if r.seq > cur && !self.grabbed_by_other() { POLLIN | POLLRDNORM } else { 0 }
     }
     fn wait_queue(&self) -> Option<&WaitQueue> { Some(&self.dev.wq) }
     fn ioctl(&self, _f: &File, cmd: u32, arg: u64) -> KResult<i64> {
@@ -212,7 +236,16 @@ impl Inode for EvdevOpen {
                 uaccess::copy_to_user(arg, &tmp[..n])?;
                 Ok(n as i64)
             }
-            0x90 | 0xa0 => Ok(0), // EVIOCGRAB / EVIOCSCLOCKID
+            0x90 => { // EVIOCGRAB: arg 1 grabs, 0 releases
+                if arg != 0 {
+                    self.dev.grab.compare_exchange(0, self.ino, Ordering::AcqRel, Ordering::Acquire).map_err(|_| EBUSY)?;
+                } else {
+                    self.dev.grab.compare_exchange(self.ino, 0, Ordering::AcqRel, Ordering::Acquire).map_err(|_| EINVAL)?;
+                }
+                self.dev.wq.wake_all();
+                Ok(0)
+            }
+            0xa0 => Ok(0), // EVIOCSCLOCKID
             _ => Err(ENOTTY),
         }
     }
@@ -262,6 +295,7 @@ pub fn new_device(name: String, phys: String, id: InputId) -> InputDevice {
         key_bits: [0; 12],
         rel_bits: 0,
         ring: SpinLock::new(DevRing { events: VecDeque::new(), seq: 0 }),
+        grab: AtomicU64::new(0),
         wq: WaitQueue::new(),
     }
 }
