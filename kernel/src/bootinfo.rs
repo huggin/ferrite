@@ -18,6 +18,10 @@ pub struct BootInfo {
     pub nram: usize,
     pub acpi: [(u64, u64); 32],
     pub nacpi: usize,
+    /// Every memory-map range below 4 GiB, of any type: PCI resource
+    /// assignment must avoid them all, as Linux's arch_remove_reservations does.
+    pub low: [(u64, u64); 64],
+    pub nlow: usize,
     pub initrd: (u64, u64),
     pub cmdline: &'static str,
     pub rsdp: u64,
@@ -34,6 +38,8 @@ pub fn parse_pvh(pa: u64) -> BootInfo {
         nram: 0,
         acpi: [(0, 0); 32],
         nacpi: 0,
+        low: [(0, 0); 64],
+        nlow: 0,
         initrd: (0, 0),
         cmdline: "",
         rsdp: if si.rsdp_paddr != 0 { si.rsdp_paddr } else { scan_rsdp() },
@@ -60,6 +66,10 @@ pub fn parse_pvh(pa: u64) -> BootInfo {
     for e in ents {
         if e.size == 0 { continue }
         let end = e.addr.saturating_add(e.size);
+        if e.addr < 1 << 32 && bi.nlow < bi.low.len() {
+            bi.low[bi.nlow] = (e.addr, end.min(1 << 32));
+            bi.nlow += 1;
+        }
         if e.typ == 3 || e.typ == 4 {
             // ACPI Reclaimable / ACPI NVS: remember so paging maps them for MADT/MCFG reads.
             if bi.nacpi < bi.acpi.len() {

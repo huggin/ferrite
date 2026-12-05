@@ -88,7 +88,7 @@ Every row below boots through the loader and runs the 30-test suite from `/init`
 | KVM, smp 1 and 4, 32 GiB (RAM above 4 GiB, holes) | 30 of 30. The boot takes 30 s, but the PVH boot of the same kernel at 32 GiB does too, so the time is in the kernel or host, not the loader |
 | KVM, `-cpu host,-kvmclock`; `host,+invtsc,-kvmclock`; `host,+invtsc,-kvmclock,-hypervisor` (smp 4) | 30 of 30; TSC still read as 2112 MHz |
 | 2.67 GB initramfs (tests plus gcc, /usr/include and rustlib), zstd -19 --long=27 to 394 MB, 12 GiB, smp 4 | Read 1.2 s, decompression 15.8 s (about 170 MB/s on this i7-13700), placed above 4 GiB, 92,052 entries unpacked, 30 of 30 |
-| `OVMF=1 ./scripts/compare.sh` | PASS 29/30. pci.sh differs because ferrite prints the e1000e's unassigned ROM BAR (0xfffc0000) where Linux moves the ROM (see kernel issues) |
+| `OVMF=1 ./scripts/compare.sh` | PASS 30/30 (was 29/30 until 2026-12-05: pci.sh differed because ferrite printed the e1000e's unassigned ROM BAR, 0xfffc0000; ferrite now assigns it as Linux does) |
 | `./scripts/compare.sh` (PVH, unchanged path) | PASS 30/30 |
 | TCG, `-cpu max`, smp 1 and 2 | The loader and the early kernel work; the kernel panics with #UD on INVPCID before `/init`. The PVH boot under TCG fails the same way |
 
@@ -100,7 +100,7 @@ Under OVMF the kernel prints the same lines as under PVH, with three differences
 |---|---|---|
 | kernel/src/main.rs:55 | `max_phys` is the end of the highest *usable* RAM range, which excludes the initramfs. An initramfs at the top of RAM lies outside the direct map, and cpio unpack page-faults (seen at 0xffff800300000000). The loader now avoids the top of RAM. | `max_phys = max(max_phys, bi.initrd.0 + bi.initrd.1)` |
 | kernel/src/mm/paging.rs:46 (and :75) | INVPCID is used without checking CPUID.(7,0):EBX[10]; CR4.PCIDE is set without checking CPUID.1:ECX[17] on the BSP (smp.rs:208 checks it for APs). #UD under TCG. The i7-13700 has both, so tomorrow is unaffected. | Check both bits. Without INVPCID, flush with a CR3 write; without PCID, leave PCIDE clear. |
-| kernel/src/pci.rs:183-187 | The ROM BAR is reported as the raw register even when the firmware left it unassigned (0xfffc0000 under OVMF, inside the flash window). Linux reassigns it, so sysfs `resource` differs. | Treat a ROM BAR outside the host bridge windows as unassigned (size only), or match Linux's reassignment |
+| kernel/src/pci.rs (`assign_roms`) | Fixed 2026-12-05. A ROM BAR the firmware left unassigned (0xfffc0000 under OVMF, inside the flash) now gets the lowest size-aligned address in the 32-bit host bridge window that no memory-map range or BAR uses, as Linux's `pci_assign_unassigned_resources` does; decode stays off. | Without AML the window is inferred: from the end of the memory map below the lowest 32-bit BAR up to ECAM |
 | kernel/src/bootinfo.rs:16-19 | The RAM list holds at most 32 ranges and drops the rest silently. OVMF gives 10, and this board's E820 has 4 RAM ranges, so it is fine today. | Warn when a range is dropped |
 | kernel/src/power.rs:7-10 | Panic and poweroff write QEMU's ports (0xf4, 0x604, 0xB004). On real hardware the PM1a block is elsewhere (FADT), so a panic just halts. | Use FADT PM1a_CNT and SLP_TYP from \_S5 |
 | kernel/src/fb.rs (efifb) | On this machine the GOP framebuffer lies in the 5090's BAR1 at 0x40_0000_0000 (256 GiB), above all RAM, so the direct map does not cover it. | Map the efifb range explicitly (write-combining) rather than through `p2v` |

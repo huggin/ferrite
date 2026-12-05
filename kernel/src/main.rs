@@ -76,7 +76,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     irq::init(ioapic);
     arch::smp::init(&cpus);
     console::port80(0x30);
-    pci::init(bi.rsdp);
+    pci::init(bi.rsdp, &bi.low[..bi.nlow]);
     let (np, nf) = mm::frame::stats();
     println!("ferrite: {} MiB RAM ({} MiB free), TSC {} MHz, {} CPU(s), cmdline '{}'",
         np * 4 / 1024, nf * 4 / 1024, time::tsc_khz() / 1000, cpus.len().max(1), bi.cmdline);

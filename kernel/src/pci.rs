@@ -99,7 +99,7 @@ impl Ecam {
     }
 }
 
-pub fn init(rsdp: u64) {
+pub fn init(rsdp: u64, mem: &[(u64, u64)]) {
     let Some(mcfg) = crate::bootinfo::acpi_table(rsdp, b"MCFG") else { crate::println!("pci: no MCFG"); DEVS.set(Vec::new()); return };
     let (base, start, end) = unsafe {
         let e = mcfg.add(44);
@@ -110,10 +110,44 @@ pub fn init(rsdp: u64) {
     let _ = start;
     let mut devs = Vec::new();
     scan_bus(&mut ecam, start, &mut devs);
+    assign_roms(&mut devs, mem, base);
     for d in &devs {
         crate::println!("pci: {} {:04x}:{:04x} class {:06x}", d.name(), d.vendor, d.device, d.class);
     }
     DEVS.set(devs);
+}
+
+/// Give each ROM BAR the firmware left unassigned (OVMF leaves the e1000e's
+/// at 0xfffc0000, inside the flash) the lowest size-aligned address in the
+/// 32-bit host bridge window that no memory-map range or BAR uses, as Linux's
+/// pci_assign_unassigned_resources does; ROM decode stays off. With no AML
+/// for _CRS, the window runs from the end of the memory map below the lowest
+/// 32-bit BAR up to ECAM, or to the IOAPIC when ECAM lies below the BARs.
+fn assign_roms(devs: &mut [Arc<Dev>], mem: &[(u64, u64)], ecam: u64) {
+    let bars = || devs.iter().flat_map(|d| d.bars.iter().chain([&d.rom])).filter(|b| b.mmio && b.size != 0 && b.addr != 0);
+    let mut used: Vec<(u64, u64)> = mem.to_vec();
+    used.extend(bars().map(|b| (b.addr, b.addr + b.size)));
+    let lowest = bars().map(|b| b.addr).filter(|&a| a < 1 << 32).min().unwrap_or(ecam);
+    let start = mem.iter().map(|r| r.1).filter(|&e| e <= lowest).max().unwrap_or(0);
+    let end = if ecam > start && ecam < 0xfec0_0000 { ecam } else { 0xfec0_0000 };
+    let overlaps = |used: &[(u64, u64)], a: u64, e: u64, skip: (u64, u64)| used.iter().find(|r| **r != skip && r.0 < e && a < r.1).copied();
+    // the boot VGA device's ROM is the shadow copy at 0xc0000 (see sysfs)
+    let vga = devs.iter().position(|d| d.class >> 8 == 0x0300);
+    for (i, d) in devs.iter_mut().enumerate() {
+        let (addr, size) = (d.rom.addr, d.rom.size);
+        if Some(i) == vga { continue }
+        if size == 0 || (addr != 0 && addr + size <= 0xfec0_0000 && overlaps(&used, addr, addr + size, (addr, addr + size)).is_none()) { continue }
+        let mut a = (start + size - 1) & !(size - 1);
+        while a + size <= end {
+            match overlaps(&used, a, a + size, (addr, addr + size)) { Some(r) => a = (r.1 + size - 1) & !(size - 1), None => break }
+        }
+        if a + size > end { continue }
+        let Some(d) = Arc::get_mut(d) else { continue };
+        d.w32(0x30, a as u32);
+        d.rom.addr = a;
+        used.push((a, a + size));
+        crate::println!("pci: {} ROM {:#x} unassigned; assigned [{:#x}-{:#x}]", d.name(), addr, a, a + size - 1);
+    }
 }
 
 /// Hard PCI blocklist (bare-metal MSI Z690 safety): NEVER size BARs, enable
