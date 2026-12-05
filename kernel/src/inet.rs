@@ -151,6 +151,7 @@ struct Net {
     dev: Virt,
     set: SocketSet<'static>,
     dhcp: Option<SocketHandle>,
+    dhcp_configured: bool,
     orphans: Vec<SocketHandle>,
     next_port: u16,
     deadline: u64,
@@ -161,6 +162,108 @@ struct Net {
 }
 static NET: SpinLock<Option<Net>> = SpinLock::new(None);
 static PENDING: AtomicBool = AtomicBool::new(false);
+static RESOLV_DIRTY: AtomicBool = AtomicBool::new(false);
+
+/// DNS and autoconfig state exposed through Linux-standard `/proc/net/pnp`
+/// (and synced into `/etc/resolv.conf` from process context via `kworker`).
+struct PnpState {
+    proto: &'static str,
+    dns: Vec<Ipv4Address>,
+    server: Option<Ipv4Address>,
+    seq: i64,
+}
+static PNP: SpinLock<PnpState> = SpinLock::new(PnpState {
+    proto: "NONE",
+    dns: Vec::new(),
+    server: None,
+    seq: 1,
+});
+
+fn pnp_snapshot() -> (Vec<u8>, i64) {
+    let p = PNP.lock();
+    let mut s = alloc::format!("#PROTO: {}\n", p.proto);
+    for d in &p.dns {
+        s.push_str(&alloc::format!("nameserver {}\n", d));
+    }
+    if let Some(srv) = p.server {
+        s.push_str(&alloc::format!("bootserver {}\n", srv));
+    }
+    (s.into_bytes(), p.seq)
+}
+
+/// `/proc/net/pnp` inode whose `stat()` updates `size`/`mtime`/`ctime` on each
+/// lease change so glibc's `resolv.conf` watcher reloads when symlinked here.
+struct PnpFile { ino: u64 }
+impl Inode for PnpFile {
+    fn stat(&self) -> Stat {
+        let (data, seq) = pnp_snapshot();
+        Stat {
+            dev: 3, ino: self.ino, mode: crate::fs::S_IFREG | 0o444, nlink: 1,
+            size: data.len() as u64, blksize: 1024, mtime: (seq, 0), ctime: (seq, 0),
+            ..Default::default()
+        }
+    }
+    fn read_at(&self, off: u64, buf: &mut IoBuf, _f: Option<&File>) -> KResult<usize> {
+        let (data, _) = pnp_snapshot();
+        if off >= data.len() as u64 { return Ok(0) }
+        let n = buf.len().min(data.len() - off as usize);
+        buf.put(0, &data[off as usize..off as usize + n])?;
+        Ok(n)
+    }
+    fn as_any(&self) -> &dyn Any { self }
+    fn fs_magic(&self) -> u64 { 0x9fa0 }
+}
+
+/// Sync learned DNS servers into `/etc/resolv.conf` (runs in process context,
+/// never under `NET.lock()`). Skips silently if `/etc/resolv.conf` is a symlink
+/// (e.g. pointing to `/proc/net/pnp`) or `/etc` is read-only.
+pub fn sync_resolv_conf() {
+    let dns: Vec<Ipv4Address> = PNP.lock().dns.clone();
+    if dns.is_empty() { return }
+    let mut text = alloc::string::String::new();
+    for d in &dns {
+        text.push_str(&alloc::format!("nameserver {}\n", d));
+    }
+    let Ok(etc) = crate::fs::resolve_inode(None, b"/etc", true) else { return };
+    if let Ok(existing) = etc.lookup(b"resolv.conf") {
+        if existing.kind() == crate::fs::S_IFLNK {
+            return;
+        }
+        let _ = existing.truncate(0);
+        let _ = existing.write_at(0, &crate::fs::IoSrc::K(text.as_bytes()), None);
+        return;
+    }
+    if let Ok(f) = etc.create(b"resolv.conf", crate::fs::S_IFREG | 0o644, 0) {
+        let _ = f.write_at(0, &crate::fs::IoSrc::K(text.as_bytes()), None);
+    }
+}
+
+#[inline]
+fn flush_resolv_sync() {
+    if RESOLV_DIRTY.load(Ordering::Relaxed) && crate::task::kthread::ready() {
+        if RESOLV_DIRTY.swap(false, Ordering::AcqRel) {
+            crate::task::kthread::enqueue(sync_resolv_conf);
+        }
+    }
+}
+
+/// Called by NIC drivers (e.g. Intel `igc`) when link transitions UP: if DHCP
+/// is active and still unconfigured, reset the DHCP backoff timer and kick
+/// `DISCOVER` immediately.
+pub fn on_link_up() {
+    let mut kicked = false;
+    if let Some(n) = NET.lock().as_mut() {
+        if let Some(dh) = n.dhcp {
+            if !n.dhcp_configured {
+                n.set.get_mut::<dhcpv4::Socket>(dh).reset();
+                kicked = true;
+            }
+        }
+    }
+    if kicked {
+        wake();
+    }
+}
 
 fn now() -> Instant { Instant::from_micros((crate::time::now() / 1000) as i64) }
 
@@ -173,15 +276,22 @@ pub fn wake() {
 #[inline]
 pub fn softirq() {
     if PENDING.load(Ordering::Acquire) { let _s = crate::prof::span(crate::prof::P::Softirq); poll(); }
+    flush_resolv_sync();
 }
-pub fn pending() -> bool { PENDING.load(Ordering::Relaxed) }
+pub fn pending() -> bool {
+    PENDING.load(Ordering::Relaxed)
+        || (RESOLV_DIRTY.load(Ordering::Relaxed) && crate::task::kthread::ready())
+}
 
 fn poll() {
     let _s = crate::prof::span(crate::prof::P::Poll);
     PENDING.store(false, Ordering::Release);
-    let mut g = NET.lock();
-    let Some(n) = g.as_mut() else { return };
-    poll_locked(n);
+    {
+        let mut g = NET.lock();
+        let Some(n) = g.as_mut() else { return };
+        poll_locked(n);
+    }
+    flush_resolv_sync();
 }
 
 /// Sockets whose state changes are woken by smoltcp itself, through the
@@ -202,6 +312,7 @@ fn poll_locked(n: &mut Net) {
             let lo = IpCidr::new(IpAddress::Ipv4(Ipv4Address::new(127, 0, 0, 1)), 8);
             match ev {
                 dhcpv4::Event::Configured(cfg) => {
+                    n.dhcp_configured = true;
                     n.iface.update_ip_addrs(|a| {
                         a.clear();
                         let _ = a.push(IpCidr::Ipv4(cfg.address));
@@ -211,25 +322,34 @@ fn poll_locked(n: &mut Net) {
                     if let Some(gw) = cfg.router {
                         let _ = n.iface.routes_mut().add_default_ipv4_route(gw);
                     }
-                    let dns_first = cfg.dns_servers.first().copied();
+                    let dns_list: Vec<Ipv4Address> = cfg.dns_servers.iter().copied().collect();
                     crate::println!(
                         "inet: dhcp configured {} gw {:?} dns {:?}",
-                        cfg.address, cfg.router, dns_first
+                        cfg.address, cfg.router, dns_list
                     );
-                    if let Some(dns) = dns_first {
-                        let line = alloc::format!("nameserver {}\n", dns);
-                        if let Ok(etc) = crate::fs::resolve_inode(None, b"/etc", true) {
-                            if let Ok(f) = etc.lookup(b"resolv.conf").or_else(|_| etc.create(b"resolv.conf", crate::fs::S_IFREG | 0o644, 0)) {
-                                let _ = f.truncate(0);
-                                let _ = f.write_at(0, &crate::fs::IoSrc::K(line.as_bytes()), None);
-                            }
-                        }
+                    {
+                        let mut p = PNP.lock();
+                        p.proto = "DHCP";
+                        p.dns = dns_list;
+                        p.server = Some(cfg.server.address);
+                        p.seq += 1;
                     }
+                    RESOLV_DIRTY.store(true, Ordering::Release);
                 }
                 dhcpv4::Event::Deconfigured => {
+                    let was_configured = n.dhcp_configured;
+                    n.dhcp_configured = false;
                     n.iface.update_ip_addrs(|a| { a.clear(); let _ = a.push(lo); });
                     n.iface.routes_mut().remove_default_ipv4_route();
-                    crate::println!("inet: dhcp lease lost");
+                    if was_configured {
+                        let mut p = PNP.lock();
+                        p.proto = "DHCP";
+                        p.dns.clear();
+                        p.server = None;
+                        p.seq += 1;
+                        drop(p);
+                        crate::println!("inet: dhcp lease lost");
+                    }
                 }
             }
         }
@@ -268,22 +388,62 @@ pub fn init(cmdline: &str) {
         iface.update_ip_addrs(|a| { let _ = a.push(lo); });
         let h = set.add(dhcpv4::Socket::new());
         dhcp = Some(h);
+        PNP.lock().proto = "DHCP";
         crate::println!("inet: dhcp client starting, lo 127.0.0.1/8");
     } else if dev.is_some() {
         let (addr, prefix, gw) = parse_ip(cmdline).unwrap_or((Ipv4Address::new(10, 0, 2, 15), 24, Some(Ipv4Address::new(10, 0, 2, 2))));
         // the NIC address first: smoltcp picks the first address as the source for remote peers
         iface.update_ip_addrs(|a| { let _ = a.push(IpCidr::new(IpAddress::Ipv4(addr), prefix)); let _ = a.push(lo); });
         if let Some(g) = gw { let _ = iface.routes_mut().add_default_ipv4_route(g); }
+        let mut p = PNP.lock();
+        p.proto = "STATIC";
+        let explicit_dns = parse_dns(cmdline);
+        if !explicit_dns.is_empty() {
+            p.dns = explicit_dns;
+            p.seq += 1;
+            RESOLV_DIRTY.store(true, Ordering::Release);
+        } else if addr == Ipv4Address::new(10, 0, 2, 15) {
+            p.dns.push(Ipv4Address::new(10, 0, 2, 3));
+            p.seq += 1;
+        }
+        drop(p);
         crate::println!("inet: {}/{} gw {:?}, lo 127.0.0.1/8", addr, prefix, gw);
     } else {
         iface.update_ip_addrs(|a| { let _ = a.push(lo); });
     }
-    let mut net = Net { iface, dev: virt, set, dhcp, orphans: Vec::new(), next_port: 49152 + (rand64() % 8192) as u16, deadline: u64::MAX, tcp_pool: Vec::new(), lis_pool: Vec::new() };
+    // Expose `/proc/net/pnp` (Linux ipconfig.c standard) for DNS consumers
+    let net_dir = crate::fs::tmpfs::TmpDir::new_root_mode(0o555);
+    net_dir.insert(b"pnp", Arc::new(PnpFile { ino: crate::fs::alloc_ino() }));
+    crate::fs::proc::register_root_entry("net", net_dir);
+
+    let mut net = Net { iface, dev: virt, set, dhcp, dhcp_configured: false, orphans: Vec::new(), next_port: 49152 + (rand64() % 8192) as u16, deadline: u64::MAX, tcp_pool: Vec::new(), lis_pool: Vec::new() };
     if use_dhcp && net.dhcp.is_some() {
         // Kick off initial DHCPDISCOVER right away so lease is ready by userspace init
         poll_locked(&mut net);
     }
     *NET.lock() = Some(net);
+}
+
+fn parse_dns(cmdline: &str) -> Vec<Ipv4Address> {
+    let mut out = Vec::new();
+    for tok in cmdline.split(' ') {
+        let Some(v) = tok.strip_prefix("dns=") else { continue };
+        for part in v.split(',') {
+            let mut o = [0u8; 4];
+            let mut it = part.split('.');
+            let mut ok = true;
+            for b in o.iter_mut() {
+                match it.next().and_then(|s| s.parse().ok()) {
+                    Some(x) => *b = x,
+                    None => { ok = false; break; }
+                }
+            }
+            if ok && it.next().is_none() {
+                out.push(Ipv4Address::from(o));
+            }
+        }
+    }
+    out
 }
 
 fn parse_ip(cmdline: &str) -> Option<(Ipv4Address, u8, Option<Ipv4Address>)> {

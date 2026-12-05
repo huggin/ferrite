@@ -160,7 +160,6 @@ fn assign_roms(devs: &mut [Arc<Dev>], mem: &[(u64, u64)], ecam: u64) {
 const PCI_BLOCKLIST: &[(u16, u16, u16, u16, &str)] = &[
     (0x15b7, 0x5049, 0x15b7, 0x5049, "WD SN850X / SanDisk SN8000S NVMe (the Linux LUKS drive)"),
     (0x8086, 0x7aa4, 0x1462, 0x7d27, "Z690 SPI flash controller (the board firmware)"),
-    (0x8086, 0x15f3, 0x1462, 0x7d27, "on-board I225-V Ethernet (the host NIC)"),
 ];
 
 /// Config space header at `cfg`: the blocklist entry it matches.

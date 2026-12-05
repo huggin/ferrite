@@ -42,7 +42,7 @@ Ferrite must never call `SetVariable` and never write the ESP.
 | 1 | Bare-metal hello | Banner on screen; reset returns to Arch |
 | 2 | Panic path | Panic visible; ring replayed at next boot |
 | 3 | ACPI and timers; IOMMU protected-memory regions cleared | Ticks |
-| 4 | PCI with a hard blocklist by model (vendor/device/subsystem ID): the SN850X Linux drive, the SPI flash controller and the I225-V NIC are never touched. The Samsung 990 PRO is no longer blocked (2026-12-05): its 1 TiB `ferrite` partition (p5) is the only part of it ferrite may write, via `nvme.rw=PARTUUID=` | Device list matches `lspci -nn` from Arch |
+| 4 | PCI with a hard blocklist by model (vendor/device/subsystem ID): the SN850X Linux drive and the SPI flash controller are never touched. The Samsung 990 PRO is no longer blocked (2026-12-05): its 1 TiB `ferrite` partition (p5) is the only part of it ferrite may write, via `nvme.rw=PARTUUID=`. The on-board Intel I225-V Ethernet ports are unblocked (2026-12-05): `igc` never writes NIC flash/EEPROM and automatically selects the link-up port (`igc.bdf=` overrides), with `ip=dhcp` supplying IPv4/route/DNS via `/proc/net/pnp` and `/etc/resolv.conf` | Device list matches `lspci -nn` from Arch; `ip=dhcp` brings up network + DNS |
 | 5 | 5090 handed to RM | RM reports VRAM and GSP; `nvidia-smi` |
 
 ## Needs the owner's approval
@@ -126,8 +126,8 @@ Two systemd-boot entries share the loader:
 
 | Entry | Command line | Userland |
 |---|---|---|
-| `ferrite` | `cmdline.txt`: `console=tty0 nvme.rw=PARTUUID=<p5> root=/dev/nvme0n1p5` | p5, persistent |
-| `ferrite (initramfs)` | entry `options`: `console=tty0 nvme.rw=PARTUUID=<p5>` | the in-memory initramfs, the fallback if the disk root fails to mount |
+| `ferrite` | `cmdline.txt`: `console=tty0 ip=dhcp nvme.rw=PARTUUID=<p5> root=/dev/nvme0n1p5` | p5, persistent |
+| `ferrite (initramfs)` | entry `options`: `console=tty0 ip=dhcp nvme.rw=PARTUUID=<p5>` | the in-memory initramfs, the fallback if the disk root fails to mount |
 
 Both were booted end to end in QEMU with OVMF, systemd-boot and the real drive attached with `snapshot=on`. Known issue: `tty` reports "not a tty" on the console because `/dev/ttyS0`'s device and inode numbers differ from the console's; job control and Ctrl-C work.
 
