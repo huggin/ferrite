@@ -630,7 +630,7 @@ pub fn sys_chroot(path: u64) -> R { let p = path_arg(path)?; let (i, _) = fs::re
 pub fn sys_mkdirat(dirfd: i32, path: u64, mode: u32) -> R {
     let p = path_arg(path)?;
     let (d, _, name) = fs::resolve_parent(start_at(dirfd, &p)?, &p)?;
-    if name == b"." || name == b".." { return Err(EEXIST) }
+    if name.is_empty() || name == b"." || name == b".." { return Err(EEXIST) }
     check_dir_write(&d)?;
     let um = current().umask();
     d.create(&name, S_IFDIR | (mode & 0o7777 & !um), 0)?;

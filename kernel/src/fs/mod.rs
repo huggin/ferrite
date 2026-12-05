@@ -333,9 +333,15 @@ unsafe impl Sync for SyncMounts {}
 pub(super) static VFS_BRLOCK: crate::sync::BrLock = crate::sync::BrLock::new();
 static MOUNTS: SyncMounts = SyncMounts(core::cell::UnsafeCell::new(Vec::new()));
 static ROOT: crate::sync::Once<Arc<dyn Inode>> = crate::sync::Once::new();
+static ROOT_INFO: crate::sync::SpinLock<(Vec<u8>, &'static str)> = crate::sync::SpinLock::new((Vec::new(), "rootfs"));
 
 #[inline] pub fn root() -> Arc<dyn Inode> { ROOT.get().clone() }
 pub fn set_root(r: Arc<dyn Inode>) { ROOT.set(r); }
+pub fn set_root_mount_info(source: &[u8], fstype: &'static str) {
+    let mut g = ROOT_INFO.lock();
+    g.0 = source.to_vec();
+    g.1 = fstype;
+}
 
 fn same(a: &Arc<dyn Inode>, b: &Arc<dyn Inode>) -> bool { Arc::as_ptr(a) as *const u8 == Arc::as_ptr(b) as *const u8 }
 
@@ -364,7 +370,17 @@ pub fn umount(path: &[u8]) -> KResult<()> {
 }
 pub fn mounts_text() -> Vec<u8> {
     let mut s = Vec::new();
-    s.extend_from_slice(b"rootfs / rootfs rw 0 0\n");
+    {
+        let ri = ROOT_INFO.lock();
+        if ri.0.is_empty() {
+            s.extend_from_slice(b"rootfs / rootfs rw 0 0\n");
+        } else {
+            s.extend_from_slice(&ri.0);
+            s.extend_from_slice(b" / ");
+            s.extend_from_slice(ri.1.as_bytes());
+            s.extend_from_slice(b" rw 0 0\n");
+        }
+    }
     let _g = VFS_BRLOCK.read();
     let mounts = unsafe { &*MOUNTS.0.get() };
     for m in mounts.iter() {

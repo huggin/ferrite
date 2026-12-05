@@ -248,6 +248,10 @@ impl NvmeNamespace {
         let qidx = cpu % self.ctrl.io_queues.len();
         let wq = &self.ctrl.waiters[qidx];
 
+        let can_sleep = self.ctrl.has_irq
+            && gdt::percpu().current != 0
+            && crate::arch::cpu::irqs_enabled();
+
         let mut off = 0usize;
         let mut cur_lba = lba;
         while off < buf.len() {
@@ -286,7 +290,7 @@ impl NvmeNamespace {
             }
 
             if done_cqe.is_none() {
-                if self.ctrl.has_irq && gdt::percpu().current != 0 {
+                if can_sleep {
                     drop(q);
                     let deadline = crate::time::now() + 5_000_000_000;
                     let res = wait_until(&[wq], Some(deadline), || {
@@ -484,7 +488,7 @@ fn init_one(ctrl_idx: usize, pci: &crate::pci::Dev) {
         model: model_str,
     });
     let dev_name = format!("nvme{}n1", ctrl_idx);
-    blk::register_named(&dev_name, 259, ctrl_idx as u64, ns);
+    blk::register_named(&dev_name, 259, (ctrl_idx as u64) * 16, ns);
 }
 
 pub fn init() {
