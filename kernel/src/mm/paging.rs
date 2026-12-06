@@ -220,6 +220,37 @@ pub fn ioremap(pa: u64, len: u64, wc: bool) -> u64 {
     }
     va + off
 }
+
+/// Map an arbitrary array of 4 KiB physical page addresses into contiguous kernel VA
+/// with explicit PAT cache bits (`0` = WB, `PWT` = WC, `PCD | PWT` = UC).
+pub fn vmap_pages(phys: &[u64], cache: u64) -> u64 {
+    let n = phys.len() as u64;
+    if n == 0 { return 0 }
+    let mut next = IOREMAP_NEXT.lock();
+    let va = *next;
+    *next += (n + 1) * 4096;
+    drop(next);
+    let _pt = KERNEL_PT_LOCK.lock();
+    for (i, &pa) in phys.iter().enumerate() {
+        let pte = walk_kernel_locked(va + (i as u64) * 4096);
+        *pte = (pa & ADDR_MASK) | P | W | G | NX | cache;
+    }
+    va
+}
+
+/// Unmap `npages` 4 KiB pages previously mapped by `vmap_pages` or `ioremap`.
+pub fn vunmap_pages(va: u64, npages: usize) {
+    let base = va & !0xfff;
+    if base < 0xffff_8100_0000_0000 { return }
+    let _pt = KERNEL_PT_LOCK.lock();
+    for i in 0..npages {
+        let addr = base + (i as u64) * 4096;
+        let pte = walk_kernel_locked(addr);
+        *pte = 0;
+        unsafe { crate::arch::cpu::invlpg(addr) };
+    }
+}
+
 fn walk_kernel_locked(va: u64) -> &'static mut u64 {
     let mut t = table(kernel_pml4());
     for level in (1..4).rev() {

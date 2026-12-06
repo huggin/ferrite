@@ -8,6 +8,7 @@ extern crate alloc;
 mod console;
 mod arch;
 mod drm;
+mod drm_sync;
 mod blk;
 mod bootinfo;
 mod errno;

@@ -32,6 +32,22 @@ impl Dev {
     pub fn map_bar(&self, bar: usize, off: u64, len: u64) -> u64 {
         crate::mm::paging::ioremap(self.bars[bar].addr + off, len, false)
     }
+    /// Map `len` bytes at `off` inside memory BAR `bar` (write-combining).
+    pub fn map_bar_wc(&self, bar: usize, off: u64, len: u64) -> u64 {
+        crate::mm::paging::ioremap(self.bars[bar].addr + off, len, true)
+    }
+    /// Number of entries in the MSI-X table, or 0 if MSI-X is unsupported.
+    pub fn msix_table_size(&self) -> usize {
+        let Some(c) = self.cap(0x11) else { return 0 };
+        ((self.r16(c + 2) & 0x7ff) as usize) + 1
+    }
+    /// Disable MSI-X (mask function and clear enable bit).
+    pub fn disable_msix(&self) {
+        if let Some(c) = self.cap(0x11) {
+            let ctl = self.r16(c + 2);
+            self.w16(c + 2, (ctl & !0x8000) | 0x4000);
+        }
+    }
     /// Turn on MSI (PCI cap 0x05) delivering a single vector `vec`; INTx off.
     pub fn enable_msi(&self, vec: u8) -> bool {
         let Some(c) = self.cap(0x05) else { return false };
@@ -58,22 +74,32 @@ impl Dev {
     }
     /// Turn on MSI-X with `vectors[i]` delivered for table entry i; INTx off.
     pub fn enable_msix(&self, vectors: &[u8]) -> bool {
+        let entries: Vec<(u8, usize)> = vectors.iter().map(|&v| (v, crate::arch::gdt::cpu_id() as usize)).collect();
+        self.enable_msix_affinity(&entries)
+    }
+    /// Turn on MSI-X with `(vec, cpu_id)` delivered for each table entry i; unused entries masked.
+    pub fn enable_msix_affinity(&self, entries: &[(u8, usize)]) -> bool {
         let Some(c) = self.cap(0x11) else { return false };
         let ctl = self.r16(c + 2);
         let n = (ctl & 0x7ff) as usize + 1;
-        if vectors.len() > n { return false }
+        if entries.len() > n { return false }
         let t = self.r32(c + 4);
         let table = self.map_bar((t & 7) as usize, (t & !7) as u64, n as u64 * 16);
         // mask the function while programming, then enable
         self.w16(c + 2, ctl | 0xC000);
-        for (i, &v) in vectors.iter().enumerate() {
-            let (addr, data) = crate::irq::msi_message(v);
+        for i in 0..n {
             let e = (table + i as u64 * 16) as *mut u32;
-            unsafe {
-                core::ptr::write_volatile(e, addr as u32);
-                core::ptr::write_volatile(e.add(1), (addr >> 32) as u32);
-                core::ptr::write_volatile(e.add(2), data);
-                core::ptr::write_volatile(e.add(3), 0);
+            if i < entries.len() {
+                let (v, cpu) = entries[i];
+                let (addr, data) = crate::irq::msi_message_cpu(v, cpu);
+                unsafe {
+                    core::ptr::write_volatile(e, addr as u32);
+                    core::ptr::write_volatile(e.add(1), (addr >> 32) as u32);
+                    core::ptr::write_volatile(e.add(2), data);
+                    core::ptr::write_volatile(e.add(3), 0);
+                }
+            } else {
+                unsafe { core::ptr::write_volatile(e.add(3), 1); }
             }
         }
         self.w16(c + 2, (ctl | 0x8000) & !0x4000);
@@ -86,6 +112,9 @@ impl Dev {
 
 static DEVS: Once<Vec<Arc<Dev>>> = Once::new();
 pub fn devices() -> &'static [Arc<Dev>] { DEVS.try_get().map(|v| v.as_slice()).unwrap_or(&[]) }
+pub fn find_bdf(bus: u8, dev: u8, func: u8) -> Option<Arc<Dev>> {
+    devices().iter().find(|d| d.bus == bus && d.dev == dev && d.func == func).cloned()
+}
 
 struct Ecam { base: u64, start: u8, end: u8, map: [u64; 256] }
 

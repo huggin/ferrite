@@ -19,6 +19,95 @@ use crate::sync::SpinLock;
 use crate::task::wait::{wait_until, WaitQueue};
 
 const MAJOR: u64 = 226;
+
+/// Pluggable DRM minor registry (`minor -> open_fn`) so GPU drivers like
+/// `nvidia-drm` can register `/dev/dri/card0` (taking over from `simpledrm`)
+/// and `/dev/dri/renderD128` (`minor 128`).
+type OpenMinorFn = fn(u64) -> KResult<Arc<dyn Inode>>;
+static MINORS: SpinLock<BTreeMap<u8, OpenMinorFn>> = SpinLock::new(BTreeMap::new());
+static CHRDEV_REGISTERED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn ensure_chrdev() {
+    if !CHRDEV_REGISTERED.swap(true, Ordering::AcqRel) {
+        fs::dev::register_chrdev(MAJOR, "drm", open_drm_minor);
+    }
+}
+
+fn open_drm_minor(rdev: u64) -> KResult<Arc<dyn Inode>> {
+    let minor = (rdev & 0xff) as u8;
+    let f = MINORS.lock().get(&minor).copied().ok_or(ENXIO)?;
+    f(rdev)
+}
+
+/// Register (or replace) a DRM minor node (`/dev/dri/cardN` or `/dev/dri/renderDN`)
+/// and populate its sysfs entries under the PCI device so `libdrm`, `libgbm`,
+/// `libEGL_nvidia`, Vulkan ICD, and `wlroots` discover it.
+pub fn register_minor(minor: u8, open_fn: OpenMinorFn, pci_bdf: Option<&str>) {
+    ensure_chrdev();
+    MINORS.lock().insert(minor, open_fn);
+    let devname = if minor >= 128 {
+        format!("renderD{minor}")
+    } else {
+        format!("card{minor}")
+    };
+    let devpath = format!("dri/{devname}");
+    let _ = fs::dev::mknod(devpath.as_bytes(), S_IFCHR | 0o666, mkdev(MAJOR, minor as u64));
+    let parent = match pci_bdf {
+        Some(n) => format!("devices/pci0000:00/{n}"),
+        None => "devices/platform/simple-framebuffer.0".into(),
+    };
+    let node_dir = crate::sysfs::mkdirs(&format!("{parent}/drm/{devname}"));
+    let dev_str = format!("{MAJOR}:{minor}\n");
+    let uev = format!("MAJOR={MAJOR}\nMINOR={minor}\nDEVNAME=dri/{devname}\nDEVTYPE=drm_minor\n");
+    crate::sysfs::put_file(&node_dir, b"dev", dev_str.as_bytes());
+    crate::sysfs::put_file(&node_dir, b"uevent", uev.as_bytes());
+    let _ = node_dir.symlink(b"subsystem", b"../../../../../class/drm");
+    let pname = parent.rsplit('/').next().unwrap_or("");
+    let _ = node_dir.symlink(b"device", format!("../../../{pname}").as_bytes());
+    let _ = crate::sysfs::mkdirs("class/drm").symlink(devname.as_bytes(), format!("../../{parent}/drm/{devname}").as_bytes());
+    let _ = crate::sysfs::mkdirs("dev/char").symlink(format!("{MAJOR}:{minor}").as_bytes(), format!("../../{parent}/drm/{devname}").as_bytes());
+}
+
+/// Shared PRIME DMA-BUF backing interface usable by both `simpledrm` and `nvidia-drm`.
+pub trait DmaBufOps: Send + Sync + Any {
+    fn size(&self) -> usize;
+    fn get_page(&self, _idx: u64) -> KResult<usize> { Err(ENODEV) }
+    fn mmio_page(&self, _idx: u64) -> Option<(u64, bool)> { None }
+    fn page_cache(&self, _idx: u64) -> u64 { 0 }
+    fn as_any(&self) -> &dyn Any;
+}
+
+/// Shared Linux `dma-buf` inode (`anon_inode:dmabuf`) supporting `mmap` and `DMA_BUF_IOCTL_SYNC`.
+pub struct SharedDmaBuf {
+    pub ops: Arc<dyn DmaBufOps>,
+    ino: u64,
+}
+impl SharedDmaBuf {
+    pub fn new(ops: Arc<dyn DmaBufOps>) -> Arc<Self> {
+        Arc::new(Self { ops, ino: fs::alloc_ino() })
+    }
+    pub fn create_fd(ops: Arc<dyn DmaBufOps>, cloexec: bool) -> KResult<i32> {
+        let file = File::new(Self::new(ops), fs::O_RDWR, b"anon_inode:dmabuf".to_vec())?;
+        crate::task::current().fdt().lock().alloc(file, cloexec)
+    }
+}
+impl Inode for SharedDmaBuf {
+    fn stat(&self) -> Stat {
+        Stat { dev: 12, ino: self.ino, mode: S_IFREG | 0o600, nlink: 1, size: self.ops.size() as u64, blksize: 4096, ..Default::default() }
+    }
+    fn get_page(&self, idx: u64) -> KResult<usize> { self.ops.get_page(idx) }
+    fn mmio_page(&self, idx: u64) -> Option<(u64, bool)> { self.ops.mmio_page(idx) }
+    fn page_cache(&self, idx: u64) -> u64 { self.ops.page_cache(idx) }
+    fn ioctl(&self, _f: &File, cmd: u32, _arg: u64) -> KResult<i64> {
+        // DMA_BUF_IOCTL_SYNC (0x40086200): x86-64 PCIe is cache-coherent; flush WC store buffer.
+        if cmd == 0x4008_6200 {
+            unsafe { core::arch::asm!("sfence") };
+            return Ok(0);
+        }
+        Err(ENOTTY)
+    }
+    fn as_any(&self) -> &dyn Any { self }
+}
 // object ids
 const PLANE: u32 = 31;
 const CRTC: u32 = 32;
@@ -120,6 +209,7 @@ struct DrmFile {
     handles: SpinLock<BTreeMap<u32, Arc<Bo>>>,
     next_handle: AtomicU32,
     ev: Arc<EventQ>,
+    syncobjs: crate::drm_sync::SyncObjTable,
 }
 
 fn dev() -> &'static Dev { DEV.get() }
@@ -598,9 +688,10 @@ impl Inode for DrmFile {
                     4 => 0,           // DUMB_PREFER_SHADOW
                     5 => 3,           // PRIME: import | export
                     6 => 1,           // TIMESTAMP_MONOTONIC
-                    7 | 0x10 | 0x11 | 0x13 | 0x14 | 0x15 => 0,
+                    7 | 0x10 | 0x11 | 0x15 => 0,
                     8 | 9 => 64,      // CURSOR_WIDTH/HEIGHT
                     0x12 => 1,        // CRTC_IN_VBLANK_EVENT
+                    0x13 | 0x14 => 1, // SYNCOBJ | SYNCOBJ_TIMELINE
                     _ => return Err(EINVAL),
                 };
                 put64(&mut b, 8, v);
@@ -623,6 +714,7 @@ impl Inode for DrmFile {
                 put32(&mut b, 0, self.add_handle(bo));
                 Ok(0)
             }
+            0xC0..=0xCA => self.syncobjs.ioctl(nr, &mut b),
             _ => self.mode_ioctl(f, nr, &mut b),
         };
         r?;
@@ -639,6 +731,7 @@ fn open_card(rdev: u64) -> KResult<Arc<dyn Inode>> {
         handles: SpinLock::new(BTreeMap::new()),
         next_handle: AtomicU32::new(1),
         ev: Arc::new(EventQ { q: SpinLock::new(VecDeque::new()), wq: WaitQueue::new() }),
+        syncobjs: crate::drm_sync::SyncObjTable::new(),
     };
     // as on Linux, the first opener of a device without a master becomes it
     let _ = dev().master.compare_exchange(0, f.ino, Ordering::AcqRel, Ordering::Acquire);
@@ -662,16 +755,8 @@ pub fn init(cmdline: &str) {
             blobs: BTreeMap::new(), next_blob: 200, magics: BTreeMap::new(),
         }),
     });
-    fs::dev::register_chrdev(MAJOR, "drm", open_card);
-    let _ = fs::dev::mknod(b"dri/card0", S_IFCHR | 0o666, mkdev(MAJOR, 0));
-    let parent = match crate::pci::boot_vga() { Some(n) => format!("devices/pci0000:00/{n}"), None => "devices/platform/simple-framebuffer.0".into() };
-    let card = crate::sysfs::mkdirs(&format!("{parent}/drm/card0"));
-    crate::sysfs::put_file(&card, b"dev", b"226:0\n");
-    crate::sysfs::put_file(&card, b"uevent", b"MAJOR=226\nMINOR=0\nDEVNAME=dri/card0\nDEVTYPE=drm_minor\n");
-    let _ = card.symlink(b"subsystem", b"../../../../../class/drm");
-    let pname = parent.rsplit('/').next().unwrap_or("");
-    let _ = card.symlink(b"device", format!("../../../{pname}").as_bytes());
-    let _ = crate::sysfs::mkdirs("class/drm").symlink(b"card0", format!("../../{parent}/drm/card0").as_bytes());
-    let _ = crate::sysfs::mkdirs("dev/char").symlink(b"226:0", format!("../../{parent}/drm/card0").as_bytes());
+    let bdf = crate::pci::boot_vga();
+    register_minor(0, open_card, bdf.as_deref());
+    let pname = bdf.as_deref().unwrap_or("simple-framebuffer.0");
     crate::println!("drm: /dev/dri/card0 -> simpledrm {}x{}@{}Hz ({} modes) on {}", w, h, pref_hz, nmodes, pname);
 }

@@ -8,6 +8,7 @@ pub mod fat32;
 pub mod pipe;
 pub mod proc;
 pub mod locks;
+pub mod inotify;
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
@@ -157,6 +158,9 @@ pub trait Inode: Send + Sync + Any {
     /// Direct MMIO physical address + write-combining flag for device `mmap`
     /// (e.g. `/dev/fb0` or PCI BARs). Returns `None` for normal RAM-backed files.
     fn mmio_page(&self, _idx: u64) -> Option<(u64, bool)> { None }
+    /// Extra PTE cacheability bits (`0` = WB, `PWT` = WC, `PCD|PWT` = UC) for
+    /// RAM-backed `get_page` mappings (e.g. GPU coherent/WC system-memory BOs).
+    fn page_cache(&self, _idx: u64) -> u64 { 0 }
     /// Character devices that track their mappings (ALSA PCM): the object a
     /// new mapping of `len` bytes at `off` should hold instead of this
     /// inode; it serves `get_page` and is dropped with the last VMA piece.
@@ -300,12 +304,19 @@ impl File {
         if self.flags() & O_APPEND != 0 { *pos = self.inode.stat().size; }
         let n = self.inode.write_at(*pos, src, Some(self))?;
         *pos += n as u64;
+        if n > 0 && inotify::has_watches() {
+            inotify::notify_inode(&self.inode, inotify::IN_MODIFY, 0, &[]);
+        }
         Ok(n)
     }
 }
 impl Drop for File {
     fn drop(&mut self) {
         locks::release_file(self.file_id(), self.inode_key());
+        if inotify::has_watches() {
+            let ev = if self.writable() { inotify::IN_CLOSE_WRITE } else { inotify::IN_CLOSE_NOWRITE };
+            inotify::notify_inode(&self.inode, ev, 0, &[]);
+        }
         self.inode.on_close(self.flags());
     }
 }

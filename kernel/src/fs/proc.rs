@@ -279,7 +279,8 @@ impl Inode for ProcDir {
                 Ok(match s {
                     "kernel" => dir(DirKind::Sys(&["hostname", "ostype", "osrelease", "pid_max", "random", "ngroups_max", "cap_last_cap", "overflowuid", "overflowgid"]), me),
                     "vm" => dir(DirKind::Sys(&["overcommit_memory", "max_map_count", "mmap_min_addr"]), me),
-                    "fs" => dir(DirKind::Sys(&["file-max", "nr_open", "pipe-max-size"]), me),
+                    "fs" => dir(DirKind::Sys(&["file-max", "nr_open", "pipe-max-size", "inotify"]), me),
+                    "inotify" => dir(DirKind::Sys(&["max_user_watches", "max_user_instances", "max_queued_events"]), me),
                     "net" => dir(DirKind::Sys(&[]), me),
                     "random" => dir(DirKind::Sys(&["boot_id", "uuid", "entropy_avail"]), me),
                     "hostname" => ProcFile::new(0o644, Box::new(|| { let mut v = crate::syscall::misc::hostname(); v.push(b'\n'); Ok(v) })),
@@ -295,6 +296,9 @@ impl Inode for ProcDir {
                     "file-max" => ProcFile::new(0o644, Box::new(|| Ok(b"9223372036854775807\n".to_vec()))),
                     "nr_open" => ProcFile::new(0o644, Box::new(|| Ok(b"1073741816\n".to_vec()))),
                     "pipe-max-size" => ProcFile::new(0o644, Box::new(|| Ok(b"1048576\n".to_vec()))),
+                    "max_user_watches" => ProcFile::new(0o644, Box::new(|| Ok(b"524288\n".to_vec()))),
+                    "max_user_instances" => ProcFile::new(0o644, Box::new(|| Ok(b"1024\n".to_vec()))),
+                    "max_queued_events" => ProcFile::new(0o644, Box::new(|| Ok(b"16384\n".to_vec()))),
                     "boot_id" | "uuid" => ProcFile::new(0o444, Box::new(|| {
                         let mut r = [0u8; 16]; crate::random::fill(&mut r);
                         Ok(format!("{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-4{:01x}{:02x}-a{:01x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}\n", r[0], r[1], r[2], r[3], r[4], r[5], r[6] & 15, r[7], r[8] & 15, r[9], r[10], r[11], r[12], r[13], r[14], r[15]).into_bytes())

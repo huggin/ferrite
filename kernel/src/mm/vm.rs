@@ -713,14 +713,15 @@ impl Mm {
                             && (!write || vma.prot & PROT_WRITE != 0)
                             && (!exec || vma.prot & PROT_EXEC != 0)
                         {
+                            let cache = file.page_cache(idx);
                             let new = if vma.shared() {
-                                let mut fl = pte_flags(vma.prot, true) & !D;
+                                let mut fl = (pte_flags(vma.prot, true) & !D) | cache;
                                 if write { fl |= D; }
                                 ((prepared.0 as u64) << 12) | fl
                             } else if prepared.1 {
-                                ((prepared.0 as u64) << 12) | pte_flags(vma.prot, true)
+                                ((prepared.0 as u64) << 12) | pte_flags(vma.prot, true) | cache
                             } else {
-                                ((prepared.0 as u64) << 12) | pte_flags(vma.prot, false)
+                                ((prepared.0 as u64) << 12) | pte_flags(vma.prot, false) | cache
                             };
                             if self.try_install_pte_shared(page, new) {
                                 return Some(Ok(()));
@@ -739,14 +740,15 @@ impl Mm {
                     {
                         if let Some(pte) = paging::walk(self.pml4, page, true) {
                             if *pte & P == 0 {
+                                let cache = file.page_cache(idx);
                                 let new = if vma.shared() {
-                                    let mut fl = pte_flags(vma.prot, true) & !D;
+                                    let mut fl = (pte_flags(vma.prot, true) & !D) | cache;
                                     if write { fl |= D; }
                                     ((prepared.0 as u64) << 12) | fl
                                 } else if prepared.1 {
-                                    ((prepared.0 as u64) << 12) | pte_flags(vma.prot, true)
+                                    ((prepared.0 as u64) << 12) | pte_flags(vma.prot, true) | cache
                                 } else {
-                                    ((prepared.0 as u64) << 12) | pte_flags(vma.prot, false)
+                                    ((prepared.0 as u64) << 12) | pte_flags(vma.prot, false) | cache
                                 };
                                 *pte = new;
                                 return Some(Ok(()));
@@ -852,7 +854,7 @@ impl Mm {
             }
             // write to a read-only present page in a writable VMA: COW or shared upgrade
             let pfn = ((e & ADDR_MASK) >> 12) as usize;
-            if vma.shared() || (frame::refcount(pfn) == 1 && pfn != zero_pfn()) {
+            if vma.shared() || (e & SW_MMIO) != 0 || (frame::refcount(pfn) == 1 && pfn != zero_pfn()) {
                 *pte = e | W | D;
                 unsafe { cpu::invlpg(page) };
             } else {
@@ -877,17 +879,18 @@ impl Mm {
                 (pa & ADDR_MASK) | pte_flags(vma.prot, true) | SW_MMIO | cache
             } else {
                 let fp = f.get_page(idx)?; // takes a reference
+                let cache = f.page_cache(idx);
                 if vma.shared() {
-                    let mut fl = pte_flags(vma.prot, true) & !D;
+                    let mut fl = (pte_flags(vma.prot, true) & !D) | cache;
                     if write { fl |= D; }
                     ((fp as u64) << 12) | fl
                 } else if write {
                     let np = frame::alloc_page().ok_or(ENOMEM)?;
                     unsafe { core::ptr::copy_nonoverlapping(page_ptr(fp), page_ptr(np), PAGE_SIZE) };
                     frame::put(fp);
-                    ((np as u64) << 12) | pte_flags(vma.prot, true)
+                    ((np as u64) << 12) | pte_flags(vma.prot, true) | cache
                 } else {
-                    ((fp as u64) << 12) | pte_flags(vma.prot, false)
+                    ((fp as u64) << 12) | pte_flags(vma.prot, false) | cache
                 }
             }
         } else if write || vma.shared() {
@@ -899,6 +902,53 @@ impl Mm {
         };
         *pte = new;
         Ok(())
+    }
+
+    /// Pin `npages` 4 KiB user pages starting at page-aligned `va` for DMA.
+    /// Faults pages in (breaking COW / zero-page when `write`), splits 2 MiB THPs,
+    /// takes a frame reference on each page, and returns their PFNs.
+    pub fn pin_user_pages(&self, va: u64, npages: usize, write: bool) -> KResult<Vec<usize>> {
+        let base = va & !0xfff;
+        let mut pfns = Vec::with_capacity(npages);
+        let mut inner = self.inner.write();
+        for i in 0..npages {
+            let page = base.checked_add((i as u64) << 12).ok_or(EFAULT)?;
+            if let Err(e) = self.fault_locked(&mut inner, page, write, false) {
+                for p in pfns { frame::put(p); }
+                return Err(e);
+            }
+            let Some(pte) = paging::walk(self.pml4, page, false) else {
+                for p in pfns { frame::put(p); }
+                return Err(EFAULT);
+            };
+            let entry = *pte;
+            if entry & P == 0 || (entry & SW_MMIO) != 0 {
+                for p in pfns { frame::put(p); }
+                return Err(EFAULT);
+            }
+            let pfn = ((entry & ADDR_MASK) >> 12) as usize;
+            frame::get(pfn);
+            pfns.push(pfn);
+        }
+        Ok(pfns)
+    }
+
+    /// Look up an MMIO/IO user mapping at `va` and return `(phys_addr, size_bytes)` if backed by `SW_MMIO`.
+    pub fn lookup_user_io_memory(&self, va: u64) -> Option<(u64, u64)> {
+        let page = va & !0xfff;
+        let inner = self.inner.read();
+        let vma = find_vma(&inner.vmas, page)?;
+        let pte = paging::walk(self.pml4, page, false)?;
+        let entry = *pte;
+        if entry & P == 0 || (entry & SW_MMIO) == 0 { return None }
+        let pa = (entry & ADDR_MASK) | (va & 0xfff);
+        let rem = vma.end.saturating_sub(va);
+        Some((pa, rem))
+    }
+
+    /// Release frame references acquired by `pin_user_pages`.
+    pub fn unpin_user_pages(pfns: &[usize]) {
+        for &p in pfns { frame::put(p); }
     }
 
     /// Write bytes into this (not necessarily active) address space, faulting pages in.

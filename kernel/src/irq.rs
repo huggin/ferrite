@@ -185,12 +185,30 @@ pub fn set_deadline(tsc: u64) { unsafe { wrmsr(MSR_TSC_DEADLINE, tsc) } }
 pub const MSI_FIRST: u8 = 56;
 pub const MSI_COUNT: usize = 72;
 static MSI: [core::sync::atomic::AtomicUsize; MSI_COUNT] = [const { core::sync::atomic::AtomicUsize::new(0) }; MSI_COUNT];
+static MSI_CTX_FN: [core::sync::atomic::AtomicUsize; MSI_COUNT] = [const { core::sync::atomic::AtomicUsize::new(0) }; MSI_COUNT];
+static MSI_CTX_ARG: [core::sync::atomic::AtomicUsize; MSI_COUNT] = [const { core::sync::atomic::AtomicUsize::new(0) }; MSI_COUNT];
 
 /// Claim a free MSI vector that calls `handler` (in interrupt context, before EOI).
 pub fn alloc_msi(handler: fn()) -> Option<u8> {
     use core::sync::atomic::Ordering;
     for (i, h) in MSI.iter().enumerate() {
-        if h.compare_exchange(0, handler as usize, Ordering::AcqRel, Ordering::Relaxed).is_ok() { return Some(MSI_FIRST + i as u8) }
+        if h.compare_exchange(0, handler as usize, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            MSI_CTX_FN[i].store(0, Ordering::Release);
+            return Some(MSI_FIRST + i as u8);
+        }
+    }
+    None
+}
+
+/// Claim a free MSI vector that calls `handler(vec, ctx)` (in interrupt context, before EOI).
+pub fn alloc_msi_ctx(handler: fn(u8, usize), ctx: usize) -> Option<u8> {
+    use core::sync::atomic::Ordering;
+    for (i, h) in MSI.iter().enumerate() {
+        if h.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            MSI_CTX_ARG[i].store(ctx, Ordering::Release);
+            MSI_CTX_FN[i].store(handler as usize, Ordering::Release);
+            return Some(MSI_FIRST + i as u8);
+        }
     }
     None
 }
@@ -198,7 +216,10 @@ pub fn alloc_msi(handler: fn()) -> Option<u8> {
 /// Release a previously allocated MSI vector.
 pub fn free_msi(vec: u8) {
     if vec >= MSI_FIRST && ((vec - MSI_FIRST) as usize) < MSI_COUNT {
-        MSI[(vec - MSI_FIRST) as usize].store(0, core::sync::atomic::Ordering::Release);
+        let idx = (vec - MSI_FIRST) as usize;
+        MSI_CTX_FN[idx].store(0, core::sync::atomic::Ordering::Release);
+        MSI_CTX_ARG[idx].store(0, core::sync::atomic::Ordering::Release);
+        MSI[idx].store(0, core::sync::atomic::Ordering::Release);
     }
 }
 
@@ -230,8 +251,17 @@ pub fn quiesce_all() {
 pub fn dispatch(vec: u8) {
     match vec {
         v if v >= MSI_FIRST && (v as usize) < MSI_FIRST as usize + MSI_COUNT => {
-            let h = MSI[(v - MSI_FIRST) as usize].load(core::sync::atomic::Ordering::Acquire);
-            if h != 0 { (unsafe { core::mem::transmute::<usize, fn()>(h) })(); }
+            let idx = (v - MSI_FIRST) as usize;
+            let h = MSI[idx].load(core::sync::atomic::Ordering::Acquire);
+            if h == 1 {
+                let cf = MSI_CTX_FN[idx].load(core::sync::atomic::Ordering::Acquire);
+                if cf != 0 {
+                    let arg = MSI_CTX_ARG[idx].load(core::sync::atomic::Ordering::Acquire);
+                    (unsafe { core::mem::transmute::<usize, fn(u8, usize)>(cf) })(v, arg);
+                }
+            } else if h != 0 {
+                (unsafe { core::mem::transmute::<usize, fn()>(h) })();
+            }
             eoi();
         }
         TIMER_VEC => { eoi(); crate::time::timer_irq(); }

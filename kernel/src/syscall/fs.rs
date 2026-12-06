@@ -202,7 +202,11 @@ pub fn open_path(dirfd: i32, p: &[u8], flags: u32, mode: u32) -> KResult<Arc<Fil
                                         check_dir_write(&td)?;
                                         let um = task::current().umask();
                                         created = true;
-                                        break (td.create(&tname, S_IFREG | (mode & 0o7777 & !um), 0)?, fs::join(&tdp, &tname).into());
+                                        let node = td.create(&tname, S_IFREG | (mode & 0o7777 & !um), 0)?;
+                                        if fs::inotify::has_watches() {
+                                            fs::inotify::notify_inode(&td, fs::inotify::IN_CREATE, 0, &tname);
+                                        }
+                                        break (node, fs::join(&tdp, &tname).into());
                                     }
                                     Err(e) => return Err(e),
                                 }
@@ -216,7 +220,11 @@ pub fn open_path(dirfd: i32, p: &[u8], flags: u32, mode: u32) -> KResult<Arc<Fil
                 check_dir_write(&dir)?;
                 let um = task::current().umask();
                 created = true;
-                (dir.create(&name, S_IFREG | (mode & 0o7777 & !um), 0)?, fs::join(&dpath, &name).into())
+                let node = dir.create(&name, S_IFREG | (mode & 0o7777 & !um), 0)?;
+                if fs::inotify::has_watches() {
+                    fs::inotify::notify_inode(&dir, fs::inotify::IN_CREATE, 0, &name);
+                }
+                (node, fs::join(&dpath, &name).into())
             }
             Err(e) => return Err(e),
         }
@@ -642,6 +650,9 @@ pub fn sys_mkdirat(dirfd: i32, path: u64, mode: u32) -> R {
     check_dir_write(&d)?;
     let um = current().umask();
     d.create(&name, S_IFDIR | (mode & 0o7777 & !um), 0)?;
+    if fs::inotify::has_watches() {
+        fs::inotify::notify_inode(&d, fs::inotify::IN_CREATE | fs::inotify::IN_ISDIR, 0, &name);
+    }
     Ok(0)
 }
 
@@ -653,6 +664,10 @@ pub fn sys_mknodat(dirfd: i32, path: u64, mode: u32, dev: u64) -> R {
     check_dir_write(&d)?;
     let um = current().umask();
     d.create(&name, typ | (mode & 0o7777 & !um), dev)?;
+    if fs::inotify::has_watches() {
+        let isdir = if typ == S_IFDIR { fs::inotify::IN_ISDIR } else { 0 };
+        fs::inotify::notify_inode(&d, fs::inotify::IN_CREATE | isdir, 0, &name);
+    }
     Ok(0)
 }
 
@@ -678,6 +693,10 @@ pub fn sys_unlinkat(dirfd: i32, path: u64, flags: u32) -> R {
         }
     }
     d.unlink(&name, flags & AT_REMOVEDIR != 0)?;
+    if fs::inotify::has_watches() {
+        let isdir = if flags & AT_REMOVEDIR != 0 { fs::inotify::IN_ISDIR } else { 0 };
+        fs::inotify::notify_inode(&d, fs::inotify::IN_DELETE | isdir, 0, &name);
+    }
     Ok(0)
 }
 
@@ -694,6 +713,11 @@ pub fn sys_renameat2(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> R {
     }
     if flags & 1 != 0 && ndir.lookup(&nname).is_ok() { return Err(EEXIST) }
     odir.rename(&oname, &ndir, &nname)?;
+    if fs::inotify::has_watches() {
+        let cookie = fs::inotify::next_cookie();
+        fs::inotify::notify_inode(&odir, fs::inotify::IN_MOVED_FROM, cookie, &oname);
+        fs::inotify::notify_inode(&ndir, fs::inotify::IN_MOVED_TO, cookie, &nname);
+    }
     Ok(0)
 }
 
