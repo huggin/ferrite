@@ -269,6 +269,8 @@ impl Task {
         core::mem::replace(&mut *g, f)
     }
     pub fn cwd(&self) -> (Arc<dyn Inode>, Vec<u8>) { let f = self.fs.lock().clone(); let g = f.lock(); (g.cwd.clone(), g.cwd_path.clone()) }
+    #[inline]
+    pub fn cwd_inode(&self) -> Arc<dyn Inode> { let f = self.fs.lock().clone(); let g = f.lock(); g.cwd.clone() }
     pub fn umask(&self) -> u32 { self.fs.lock().lock().umask }
     pub fn pid(&self) -> i32 { self.proc.pid }
     /// Accumulated CPU runtime of this thread in nanoseconds (excludes sleep).

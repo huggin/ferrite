@@ -63,8 +63,8 @@ fn mode_to_ft(mode: u32) -> u8 {
     }
 }
 
-const COMPOUND_TX_MAX_BLKS: usize = 128; // auto-commit compound JBD2 tx at 128 dirty metadata blocks (512 KiB)
-const COMPOUND_TX_MAX_NS: u64 = 1_000_000_000; // max 1 s dirty metadata age before auto-commit
+const COMPOUND_TX_MAX_BLKS: usize = 512; // auto-commit compound JBD2 tx at 512 dirty metadata blocks (2 MiB)
+const COMPOUND_TX_MAX_NS: u64 = 5_000_000_000; // max 5 s dirty metadata age (matches Linux ext4 commit=5)
 const DIRTY_DATA_MAX_BLKS: usize = 2048; // flush deferred data=ordered writes at 8 MiB
 const READAHEAD_PAGES: u32 = 64; // 256 KiB contiguous demand-paging readahead (= NVMe max_io)
 const DENTRY_CACHE_MAX: usize = 4096; // max cached dentries (positive + negative) per directory
@@ -1259,8 +1259,10 @@ impl Ext4Fs {
     }
 
     /// Allocate a free inode number and zero its on-disk inode slot (caller holds `meta_lock`).
-    fn alloc_inode(&self, is_dir: bool) -> KResult<u32> {
-        let start_g = self.next_alloc_inode_group.load(Ordering::Relaxed) % self.num_groups.max(1);
+    /// Prefers `pref_group` (parent directory's block group) for metadata cache locality.
+    fn alloc_inode(&self, is_dir: bool, pref_group: u32) -> KResult<u32> {
+        let start_g = pref_group % self.num_groups.max(1);
+        let cached_g = self.next_alloc_inode_group.load(Ordering::Relaxed);
         for step in 0..self.num_groups {
             let g = (start_g + step) % self.num_groups;
             let mut gd = self.read_gdt(g)?;
@@ -1269,7 +1271,7 @@ impl Ext4Fs {
             let max_bit = (self.inodes_per_group as usize)
                 .min(self.inodes_count.saturating_sub(g * self.inodes_per_group) as usize);
             if min_bit >= max_bit { continue; }
-            let hint_bit = if step == 0 {
+            let hint_bit = if g == cached_g {
                 (self.next_alloc_inode_bit.load(Ordering::Relaxed) as usize).clamp(min_bit, max_bit)
             } else {
                 min_bit
@@ -1479,6 +1481,7 @@ impl Ext4Fs {
             }),
             pages: RawRwLock::new(BTreeMap::new()),
             dentries: RawRwLock::new(BTreeMap::new()),
+            dir_complete: AtomicBool::new(false),
             ra_lock: SleepMutex::new(()),
             dirty_gen: AtomicU64::new(0),
         });
@@ -1544,6 +1547,9 @@ pub(crate) struct Ext4Inode {
     pages: RawRwLock<BTreeMap<u64, usize>>,
     /// Per-directory positive + negative dentry cache (`name -> Some(ino) | None`).
     dentries: RawRwLock<BTreeMap<Vec<u8>, Option<u32>>>,
+    /// True when `dentries` holds every live child of this directory (set on freshly
+    /// created empty directories, cleared if `dentries` ever evicts on overflow).
+    dir_complete: AtomicBool,
     /// Serializes cold 256 KiB readahead per-inode so concurrent threads faulting
     /// on the same file don't issue overlapping duplicate NVMe reads.
     ra_lock: SleepMutex<()>,
@@ -1574,6 +1580,7 @@ impl Ext4Inode {
             if comp.len() > 255 { return Err(ENAMETOOLONG); }
             let cached = match dir.dentries.read().get(comp) {
                 Some(&v) => v,
+                None if dir.dir_complete.load(Ordering::Acquire) => return Err(ENOENT),
                 None => return Ok(None),
             };
             let Some(child_ino) = cached else { return Err(ENOENT); };
@@ -1616,6 +1623,7 @@ impl Ext4Inode {
             return;
         }
         if d.len() >= DENTRY_CACHE_MAX {
+            self.dir_complete.store(false, Ordering::Release);
             d.clear();
         }
         d.insert(name.to_vec(), val);
@@ -2678,11 +2686,17 @@ impl Inode for Ext4Inode {
     fn lookup(&self, name: &[u8]) -> KResult<Arc<dyn Inode>> {
         let _ps = crate::prof::span(crate::prof::P::Ext4Lookup);
         if !self.is_dir() { return Err(ENOTDIR); }
-        if let Some(&cached) = self.dentries.read().get(name) {
-            return match cached {
-                Some(ino) => Ok(self.fs.load_inode(ino)? as Arc<dyn Inode>),
-                None => Err(ENOENT),
-            };
+        {
+            let d = self.dentries.read();
+            if let Some(&cached) = d.get(name) {
+                return match cached {
+                    Some(ino) => Ok(self.fs.load_inode(ino)? as Arc<dyn Inode>),
+                    None => Err(ENOENT),
+                };
+            }
+            if self.dir_complete.load(Ordering::Acquire) {
+                return Err(ENOENT);
+            }
         }
         let found = self.find_dir_entry(name)?.map(|(ino, _, _, _)| ino);
         self.dentry_set(name, found);
@@ -2707,20 +2721,24 @@ impl Inode for Ext4Inode {
         };
         let is_dir = kind == S_IFDIR;
         let full_mode = kind | (mode & 0o7777);
+        let pref_group = (self.ino - 1) / self.fs.inodes_per_group;
 
         let _mg = self.fs.meta_lock.lock();
         let (child_ino, child_meta, parent_meta) = self.fs.with_tx(|| {
-            // Skip linear directory block scan when negative dentry is already cached under meta_lock
-            let known_absent = match self.dentries.read().get(name) {
-                Some(&Some(_)) => return Err(EEXIST),
-                Some(&None) => true,
-                None => false,
+            // Skip linear directory block scan when negative dentry or complete empty dir is cached
+            let known_absent = {
+                let d = self.dentries.read();
+                match d.get(name) {
+                    Some(&Some(_)) => return Err(EEXIST),
+                    Some(&None) => true,
+                    None => self.dir_complete.load(Ordering::Acquire),
+                }
             };
             if !known_absent && self.find_dir_entry(name)?.is_some() {
                 return Err(EEXIST);
             }
 
-            let child_ino = self.fs.alloc_inode(is_dir)?;
+            let child_ino = self.fs.alloc_inode(is_dir, pref_group)?;
             let now = now_sec();
             let (uid, gid) = current_owner();
             let mut child_meta = InodeMeta {
@@ -2806,6 +2824,7 @@ impl Inode for Ext4Inode {
             inner: RawSpinLock::new(child_meta),
             pages: RawRwLock::new(BTreeMap::new()),
             dentries: RawRwLock::new(BTreeMap::new()),
+            dir_complete: AtomicBool::new(is_dir),
             ra_lock: SleepMutex::new(()),
             dirty_gen: AtomicU64::new(g),
         });
@@ -2819,13 +2838,22 @@ impl Inode for Ext4Inode {
         if name.is_empty() || name.len() > 255 || name.contains(&b'/') || name == b"." || name == b".." || target.is_empty() {
             return Err(EINVAL);
         }
+        let pref_group = (self.ino - 1) / self.fs.inodes_per_group;
 
         let _mg = self.fs.meta_lock.lock();
         let (child_ino, child_meta, parent_meta) = self.fs.with_tx(|| {
-            if self.find_dir_entry(name)?.is_some() {
+            let known_absent = {
+                let d = self.dentries.read();
+                match d.get(name) {
+                    Some(&Some(_)) => return Err(EEXIST),
+                    Some(&None) => true,
+                    None => self.dir_complete.load(Ordering::Acquire),
+                }
+            };
+            if !known_absent && self.find_dir_entry(name)?.is_some() {
                 return Err(EEXIST);
             }
-            let child_ino = self.fs.alloc_inode(false)?;
+            let child_ino = self.fs.alloc_inode(false, pref_group)?;
             let now = now_sec();
             let (uid, gid) = current_owner();
             let mut child_meta = InodeMeta {
@@ -2900,6 +2928,7 @@ impl Inode for Ext4Inode {
             inner: RawSpinLock::new(child_meta),
             pages: RawRwLock::new(BTreeMap::new()),
             dentries: RawRwLock::new(BTreeMap::new()),
+            dir_complete: AtomicBool::new(false),
             ra_lock: SleepMutex::new(()),
             dirty_gen: AtomicU64::new(g),
         });
@@ -2963,6 +2992,7 @@ impl Inode for Ext4Inode {
         child.dirty_gen.store(g, Ordering::Release);
         if unlinked {
             child.clear_all_pages();
+            child.dir_complete.store(false, Ordering::Release);
             child.dentries.write().clear();
         }
         Ok(())
@@ -2980,7 +3010,15 @@ impl Inode for Ext4Inode {
 
         let _mg = self.fs.meta_lock.lock();
         let (parent_meta, tgt_meta) = self.fs.with_tx(|| {
-            if self.find_dir_entry(name)?.is_some() {
+            let known_absent = {
+                let d = self.dentries.read();
+                match d.get(name) {
+                    Some(&Some(_)) => return Err(EEXIST),
+                    Some(&None) => true,
+                    None => self.dir_complete.load(Ordering::Acquire),
+                }
+            };
+            if !known_absent && self.find_dir_entry(name)?.is_some() {
                 return Err(EEXIST);
             }
             let mut tgt_meta = tgt.meta_copy();
@@ -3048,10 +3086,17 @@ impl Inode for Ext4Inode {
                 }
             }
 
-            let existing = if nd.dentries.read().get(new) == Some(&None) {
-                None
-            } else {
-                nd.find_dir_entry(new)?
+            let existing = {
+                let d = nd.dentries.read();
+                match d.get(new) {
+                    Some(&None) => Some(None),
+                    None if nd.dir_complete.load(Ordering::Acquire) => Some(None),
+                    _ => None,
+                }
+            };
+            let existing = match existing {
+                Some(v) => v,
+                None => nd.find_dir_entry(new)?,
             };
             let mut dst_info: Option<(Arc<Ext4Inode>, InodeMeta, bool, bool)> = None;
             if let Some((dst_ino, _, _, _)) = existing {
@@ -3197,6 +3242,7 @@ impl Inode for Ext4Inode {
                 dst.dirty_gen.store(g, Ordering::Release);
                 if unlinked {
                     dst.clear_all_pages();
+                    dst.dir_complete.store(false, Ordering::Release);
                     dst.dentries.write().clear();
                 }
             }

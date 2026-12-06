@@ -458,29 +458,60 @@ pub fn resolve(start: Option<Start>, path: &[u8], follow: bool) -> KResult<(Arc<
 /// Resolve without building the canonical path (stat, access, ...).
 pub fn resolve_inode(start: Option<Start>, path: &[u8], follow: bool) -> KResult<Arc<dyn Inode>> {
     let _p = crate::prof::span(crate::prof::P::VfsResolve);
-    if start.is_none() && path.len() >= 2 && path[0] == b'/' && path[path.len() - 1] != b'/' {
-        if let Some(root) = ROOT.get().as_any().downcast_ref::<tmpfs::TmpDir>() {
-            if let Some(inode) = root.walk_fast(&path[1..], follow, 16, |i| i.clone())? {
-                return Ok(inode);
+    if !path.is_empty() && path[path.len() - 1] != b'/' {
+        if path[0] == b'/' {
+            if path.len() >= 2 {
+                if let Some(root) = ROOT.get().as_any().downcast_ref::<tmpfs::TmpDir>() {
+                    if let Some(inode) = root.walk_fast(&path[1..], follow, 16, |i| i.clone())? {
+                        return Ok(inode);
+                    }
+                } else if let Some(root) = ROOT.get().as_any().downcast_ref::<ext4::Ext4Inode>() {
+                    if let Some(inode) = root.walk_fast(&path[1..], follow, 16, |i| i.clone() as Arc<dyn Inode>)? {
+                        return Ok(inode);
+                    }
+                }
             }
-        } else if let Some(root) = ROOT.get().as_any().downcast_ref::<ext4::Ext4Inode>() {
-            if let Some(inode) = root.walk_fast(&path[1..], follow, 16, |i| i.clone() as Arc<dyn Inode>)? {
-                return Ok(inode);
+        } else {
+            let base = match &start {
+                Some(s) => s.inode.clone(),
+                None => crate::task::current().cwd_inode(),
+            };
+            if let Some(d) = base.as_any().downcast_ref::<tmpfs::TmpDir>() {
+                if let Some(inode) = d.walk_fast(path, follow, 16, |i| i.clone())? {
+                    return Ok(inode);
+                }
+            } else if let Some(d) = base.as_any().downcast_ref::<ext4::Ext4Inode>() {
+                if let Some(inode) = d.walk_fast(path, follow, 16, |i| i.clone() as Arc<dyn Inode>)? {
+                    return Ok(inode);
+                }
             }
         }
     }
     Ok(resolve_depth(start, path, follow, 0, false)?.0)
 }
-/// Stat an absolute path in-place without cloning or dropping any `Arc<dyn Inode>`
-/// when the path stays within tmpfs or cached ext4 dentries (zero atomic refcount operations).
+/// Stat an absolute or relative path in-place without cloning or dropping intermediate
+/// `Arc<dyn Inode>`s when the path stays within tmpfs or cached ext4 dentries.
 pub fn stat_path_fast(path: &[u8], follow: bool) -> KResult<Option<Stat>> {
-    if path.len() >= 2 && path[0] == b'/' && path[path.len() - 1] != b'/' {
-        if let Some(root) = ROOT.get().as_any().downcast_ref::<tmpfs::TmpDir>() {
-            return root.walk_fast(&path[1..], follow, 16, |i| i.stat());
+    if path.is_empty() || path[path.len() - 1] == b'/' {
+        return Ok(None);
+    }
+    if path[0] == b'/' {
+        if path.len() >= 2 {
+            if let Some(root) = ROOT.get().as_any().downcast_ref::<tmpfs::TmpDir>() {
+                return root.walk_fast(&path[1..], follow, 16, |i| i.stat());
+            }
+            if let Some(root) = ROOT.get().as_any().downcast_ref::<ext4::Ext4Inode>() {
+                return root.walk_fast(&path[1..], follow, 16, |i| i.stat());
+            }
         }
-        if let Some(root) = ROOT.get().as_any().downcast_ref::<ext4::Ext4Inode>() {
-            return root.walk_fast(&path[1..], follow, 16, |i| i.stat());
-        }
+        return Ok(None);
+    }
+    let cwd = crate::task::current().cwd_inode();
+    if let Some(d) = cwd.as_any().downcast_ref::<tmpfs::TmpDir>() {
+        return d.walk_fast(path, follow, 16, |i| i.stat());
+    }
+    if let Some(d) = cwd.as_any().downcast_ref::<ext4::Ext4Inode>() {
+        return d.walk_fast(path, follow, 16, |i| i.stat());
     }
     Ok(None)
 }
@@ -642,16 +673,43 @@ pub fn resolve_parent(start: Option<Start>, path: &[u8]) -> KResult<(Arc<dyn Ino
         None => (&b"."[..], trimmed),
     };
     if name.len() > 255 { return Err(ENAMETOOLONG) }
-    if start.is_none() && dir.len() >= 2 && dir[0] == b'/' && !dir.ends_with(b"/") {
-        if let Some(root) = ROOT.get().as_any().downcast_ref::<tmpfs::TmpDir>() {
-            if let Some(d) = root.walk_fast(&dir[1..], true, 16, |i| i.clone())? {
-                if !d.is_dir() { return Err(ENOTDIR) }
-                return Ok((d, dir.to_vec(), name.to_vec()));
+    if !dir.is_empty() && !dir.ends_with(b"/") {
+        if dir[0] == b'/' {
+            if dir.len() >= 2 {
+                if let Some(root) = ROOT.get().as_any().downcast_ref::<tmpfs::TmpDir>() {
+                    if let Some(d) = root.walk_fast(&dir[1..], true, 16, |i| i.clone())? {
+                        if !d.is_dir() { return Err(ENOTDIR) }
+                        return Ok((d, dir.to_vec(), name.to_vec()));
+                    }
+                } else if let Some(root) = ROOT.get().as_any().downcast_ref::<ext4::Ext4Inode>() {
+                    if let Some(d) = root.walk_fast(&dir[1..], true, 16, |i| i.clone() as Arc<dyn Inode>)? {
+                        if !d.is_dir() { return Err(ENOTDIR) }
+                        return Ok((d, dir.to_vec(), name.to_vec()));
+                    }
+                }
             }
-        } else if let Some(root) = ROOT.get().as_any().downcast_ref::<ext4::Ext4Inode>() {
-            if let Some(d) = root.walk_fast(&dir[1..], true, 16, |i| i.clone() as Arc<dyn Inode>)? {
+        } else if dir == b"." {
+            let (d, dp) = match start {
+                Some(s) => (s.inode, s.path),
+                None => crate::task::current().cwd(),
+            };
+            if !d.is_dir() { return Err(ENOTDIR) }
+            return Ok((d, dp, name.to_vec()));
+        } else {
+            let (base, base_path) = match &start {
+                Some(s) => (s.inode.clone(), s.path.clone()),
+                None => crate::task::current().cwd(),
+            };
+            let found = if let Some(td) = base.as_any().downcast_ref::<tmpfs::TmpDir>() {
+                td.walk_fast(dir, true, 16, |i| i.clone())?
+            } else if let Some(ed) = base.as_any().downcast_ref::<ext4::Ext4Inode>() {
+                ed.walk_fast(dir, true, 16, |i| i.clone() as Arc<dyn Inode>)?
+            } else {
+                None
+            };
+            if let Some(d) = found {
                 if !d.is_dir() { return Err(ENOTDIR) }
-                return Ok((d, dir.to_vec(), name.to_vec()));
+                return Ok((d, join(&base_path, dir), name.to_vec()));
             }
         }
     }
