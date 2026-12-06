@@ -28,14 +28,14 @@ use crate::task::wait::{wait_until, WaitQueue};
 use policy::*;
 
 const ADMIN_DEPTH: usize = 64;
-const IO_DEPTH: usize = 64;
+const IO_DEPTH: usize = 128;
 const MAX_IO_QUEUES: usize = 16;
 // Maximum zero-copy DMA transfer per command (256 PRP2 entries + PRP1 = 1028 KiB; cap at 1 MiB)
 const MAX_DMA_BYTES: usize = 1024 * 1024;
-// Contiguous PRP list pool per I/O queue: 16 pages = 64 KiB = 32 x 2 KiB slots (never cross 4 KiB page boundary)
-const PRP_POOL_ORDER: usize = 4;
+// Contiguous PRP list pool per I/O queue: 32 pages = 128 KiB = 64 x 2 KiB slots (never cross 4 KiB page boundary)
+const PRP_POOL_ORDER: usize = 5;
 const PRP_SLOT_STRIDE: usize = 2048;
-const MAX_BATCH_CMDS: usize = 32;
+const MAX_BATCH_CMDS: usize = 64;
 // Per-queue contiguous DMA bounce buffer: 256 KiB (order 6 = 64 pages) for non-contiguous callers
 const DMA_ORDER: usize = 6;
 const DMA_BYTES: usize = 4096 << DMA_ORDER; // 256 KiB
@@ -99,8 +99,14 @@ struct QueueRing {
 
 impl QueueRing {
     fn new(qid: u16, depth: u16, bar_va: u64, db_stride: usize) -> Option<Self> {
-        let sq_pfn = frame::alloc_zeroed()?;
-        let cq_pfn = frame::alloc_zeroed()?;
+        let sq_pages = (depth as usize * core::mem::size_of::<Sqe>()).div_ceil(4096);
+        let sq_order = sq_pages.next_power_of_two().trailing_zeros() as usize;
+        let sq_pfn = frame::alloc_pages(sq_order)?;
+        frame::zero_pages(sq_pfn, 1 << sq_order);
+        let cq_pages = (depth as usize * core::mem::size_of::<Cqe>()).div_ceil(4096);
+        let cq_order = cq_pages.next_power_of_two().trailing_zeros() as usize;
+        let cq_pfn = frame::alloc_pages(cq_order)?;
+        frame::zero_pages(cq_pfn, 1 << cq_order);
         let sq_pa = (sq_pfn as u64) << 12;
         let cq_pa = (cq_pfn as u64) << 12;
         let sq_db = bar_va + (REG_DBS + (2 * qid as usize) * db_stride) as u64;
@@ -221,8 +227,8 @@ struct IoQueue {
 }
 
 impl IoQueue {
-    fn new(qid: u16, bar_va: u64, db_stride: usize) -> Option<Self> {
-        let ring = QueueRing::new(qid, IO_DEPTH as u16, bar_va, db_stride)?;
+    fn new(qid: u16, depth: u16, bar_va: u64, db_stride: usize) -> Option<Self> {
+        let ring = QueueRing::new(qid, depth, bar_va, db_stride)?;
         let dma_pfn = frame::alloc_pages(DMA_ORDER)?;
         let prp_pfn = frame::alloc_pages(PRP_POOL_ORDER)?;
         frame::zero_pages(prp_pfn, 1 << PRP_POOL_ORDER);
@@ -478,7 +484,7 @@ impl NvmeCtrl {
             }
         };
         q.busy = true;
-        let max_per_batch = MAX_BATCH_CMDS.min(IO_DEPTH - 1);
+        let max_per_batch = MAX_BATCH_CMDS.min(q.ring.depth as usize - 1);
         let mut first_err: Option<Errno> = None;
         let mut off = 0usize;
 
@@ -581,7 +587,7 @@ impl NvmeCtrl {
                 core::hint::spin_loop();
             }
         };
-        if pfns.is_empty() || pfns.len() * 4096 > DMA_BYTES { return Err(EINVAL) }
+        if pfns.is_empty() || pfns.len() * 4096 > MAX_DMA_BYTES { return Err(EINVAL) }
         q.setup_prp_pages(&mut sqe, pfns);
         let cid = q.ring.submit(sqe)?;
         (q.busy, q.cid, q.done) = (true, cid, None);
@@ -698,7 +704,7 @@ impl BlockDevice for NvmeNamespace {
         let bs = self.block_size as usize;
         if bs == 0 || 4096 % bs != 0 { return Err(EINVAL); }
         let spb = (4096 / bs) as u64;
-        let max_pages = (self.ctrl.max_transfer.min(DMA_BYTES) / 4096).max(1);
+        let max_pages = (self.ctrl.max_transfer.min(MAX_DMA_BYTES) / 4096).max(1);
         let qidx = gdt::cpu_id_safe() as usize % self.ctrl.io_queues.len();
         let mut off = 0usize;
         while off < pfns.len() {
@@ -887,17 +893,18 @@ fn init_one(ctrl_idx: usize, pci: &crate::pci::Dev) {
     }
 
     // 5. Create I/O CQ + SQ pairs (qid 1..=num_q)
+    let io_depth = IO_DEPTH.min(mqes).max(16) as u16;
     let mut io_queues = Vec::with_capacity(num_q);
     let mut waiters = Vec::with_capacity(num_q);
     for i in 0..num_q {
         let qid = (i + 1) as u16;
-        let Some(iq) = IoQueue::new(qid, bar_va, db_stride) else { break };
+        let Some(iq) = IoQueue::new(qid, io_depth, bar_va, db_stride) else { break };
         let ien = if has_irq { 1u32 << 1 } else { 0 };
-        let cq_cdw10 = (((IO_DEPTH - 1) as u32) << 16) | (qid as u32);
+        let cq_cdw10 = (((io_depth - 1) as u32) << 16) | (qid as u32);
         let cq_cdw11 = (0u32 << 16) | ien | 1; // IV=0, IEN, PC=1
         if admin_cmd(&mut admin, Sqe { cdw0: ADM_CREATE_IOCQ as u32, prp1: iq.ring.cq_pa, cdw10: cq_cdw10, cdw11: cq_cdw11, ..Default::default() }).is_err() { break }
 
-        let sq_cdw10 = (((IO_DEPTH - 1) as u32) << 16) | (qid as u32);
+        let sq_cdw10 = (((io_depth - 1) as u32) << 16) | (qid as u32);
         let sq_cdw11 = ((qid as u32) << 16) | 1; // CQID=qid, PC=1
         if admin_cmd(&mut admin, Sqe { cdw0: ADM_CREATE_IOSQ as u32, prp1: iq.ring.sq_pa, cdw10: sq_cdw10, cdw11: sq_cdw11, ..Default::default() }).is_err() { break }
 
