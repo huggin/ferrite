@@ -60,6 +60,15 @@ fn put_u32(b: &mut [u8], o: usize, v: u32) { b[o..o + 4].copy_from_slice(&v.to_l
 #[inline]
 fn dir_rec_len(name_len: usize) -> usize { (8 + name_len + 3) & !3 }
 #[inline]
+fn current_owner() -> (u32, u32) {
+    if crate::arch::gdt::percpu().current != 0 {
+        let c = crate::task::current().proc.creds();
+        (c.euid, c.egid)
+    } else {
+        (0, 0)
+    }
+}
+#[inline]
 fn now_sec() -> i64 { (crate::time::realtime() / 1_000_000_000) as i64 }
 
 #[derive(Clone, Copy)]
@@ -1545,10 +1554,11 @@ impl Inode for Ext4Inode {
 
             let child_ino = self.fs.alloc_inode(is_dir)?;
             let now = now_sec();
+            let (uid, gid) = current_owner();
             let mut child_meta = InodeMeta {
                 mode: full_mode,
-                uid: 0,
-                gid: 0,
+                uid,
+                gid,
                 nlink: if is_dir { 2 } else { 1 },
                 size: 0,
                 blocks: 0,
@@ -1643,10 +1653,11 @@ impl Inode for Ext4Inode {
             }
             let child_ino = self.fs.alloc_inode(false)?;
             let now = now_sec();
+            let (uid, gid) = current_owner();
             let mut child_meta = InodeMeta {
                 mode: S_IFLNK | 0o777,
-                uid: 0,
-                gid: 0,
+                uid,
+                gid,
                 nlink: 1,
                 size: target.len() as u64,
                 blocks: 0,

@@ -19,15 +19,27 @@ struct Buddy {
     meta: *mut PageMeta,
     npages: usize,
     free_pages: usize,
+    /// Contiguous RAM ranges `[start_pfn, end_pfn)` deferred from boot-time buddy
+    /// insertion so large-RAM boots (16–128 GiB) don't touch every 4 MiB block up front.
+    deferred: [(usize, usize); 128],
+    ndeferred: usize,
 }
 unsafe impl Send for Buddy {}
 
 const NONE: usize = usize::MAX;
+const CARVE_CHUNK_PAGES: usize = 16384; // 64 MiB per on-demand buddy refill
 
 #[repr(C)]
 struct Link { next: usize, prev: usize }
 
-static BUDDY: SpinLock<Buddy> = SpinLock::new(Buddy { heads: [NONE; MAX_ORDER], meta: core::ptr::null_mut(), npages: 0, free_pages: 0 });
+static BUDDY: SpinLock<Buddy> = SpinLock::new(Buddy {
+    heads: [NONE; MAX_ORDER],
+    meta: core::ptr::null_mut(),
+    npages: 0,
+    free_pages: 0,
+    deferred: [(0, 0); 128],
+    ndeferred: 0,
+});
 static mut META: *mut PageMeta = core::ptr::null_mut();
 static mut NPAGES: usize = 0;
 
@@ -51,7 +63,52 @@ impl Buddy {
         if n != NONE { link(n).prev = p }
         self.m(pfn).free = 0;
     }
-    fn alloc(&mut self, order: usize) -> Option<usize> {
+    fn defer_range(&mut self, s: usize, e: usize) {
+        if s >= e { return }
+        if self.ndeferred < self.deferred.len() {
+            self.deferred[self.ndeferred] = (s, e);
+            self.ndeferred += 1;
+            self.free_pages += e - s;
+        } else {
+            add_range_eager(self, s, e);
+        }
+    }
+    /// Carve up to `CARVE_CHUNK_PAGES` (64 MiB) from any deferred range overlapping
+    /// `[min_pfn, max_pfn)` into the live buddy free lists.
+    fn carve_in_range(&mut self, min_pfn: usize, max_pfn: usize) -> bool {
+        for i in 0..self.ndeferred {
+            let (s, e) = self.deferred[i];
+            let lo = s.max(min_pfn);
+            let hi = e.min(max_pfn);
+            if lo >= hi { continue }
+            let take_hi = hi.min(lo + CARVE_CHUNK_PAGES);
+            // Replace deferred[i] with up to two leftover pieces [s, lo) and [take_hi, e)
+            let left = (s, lo);
+            let right = (take_hi, e);
+            self.ndeferred -= 1;
+            self.deferred[i] = self.deferred[self.ndeferred];
+            if left.0 < left.1 {
+                if self.ndeferred < self.deferred.len() {
+                    self.deferred[self.ndeferred] = left;
+                    self.ndeferred += 1;
+                } else {
+                    add_range_uncounted(self, left.0, left.1);
+                }
+            }
+            if right.0 < right.1 {
+                if self.ndeferred < self.deferred.len() {
+                    self.deferred[self.ndeferred] = right;
+                    self.ndeferred += 1;
+                } else {
+                    add_range_uncounted(self, right.0, right.1);
+                }
+            }
+            add_range_uncounted(self, lo, take_hi);
+            return true;
+        }
+        false
+    }
+    fn alloc_raw(&mut self, order: usize) -> Option<usize> {
         if order >= MAX_ORDER { return None }
         let mut o = order;
         while o < MAX_ORDER && self.heads[o] == NONE { o += 1 }
@@ -65,7 +122,13 @@ impl Buddy {
         self.free_pages -= 1 << order;
         Some(pfn)
     }
-    fn alloc_in_range(&mut self, order: usize, min_pfn: usize, max_pfn: usize) -> Option<usize> {
+    fn alloc(&mut self, order: usize) -> Option<usize> {
+        loop {
+            if let Some(pfn) = self.alloc_raw(order) { return Some(pfn) }
+            if !self.carve_in_range(0, usize::MAX) { return None }
+        }
+    }
+    fn alloc_in_range_raw(&mut self, order: usize, min_pfn: usize, max_pfn: usize) -> Option<usize> {
         if order >= MAX_ORDER { return None }
         let want = 1usize << order;
         if min_pfn.checked_add(want).is_none_or(|e| e > max_pfn) { return None }
@@ -100,8 +163,13 @@ impl Buddy {
         }
         None
     }
-    fn free(&mut self, mut pfn: usize, mut order: usize) {
-        self.free_pages += 1 << order;
+    fn alloc_in_range(&mut self, order: usize, min_pfn: usize, max_pfn: usize) -> Option<usize> {
+        loop {
+            if let Some(pfn) = self.alloc_in_range_raw(order, min_pfn, max_pfn) { return Some(pfn) }
+            if !self.carve_in_range(min_pfn, max_pfn) { return None }
+        }
+    }
+    fn free_uncounted(&mut self, mut pfn: usize, mut order: usize) {
         while order + 1 < MAX_ORDER {
             let buddy = pfn ^ (1 << order);
             if buddy >= self.npages { break }
@@ -112,6 +180,10 @@ impl Buddy {
             order += 1;
         }
         self.push(pfn, order);
+    }
+    fn free(&mut self, pfn: usize, order: usize) {
+        self.free_pages += 1 << order;
+        self.free_uncounted(pfn, order);
     }
 }
 
@@ -165,11 +237,13 @@ pub fn init(regions: &[(u64, u64)]) {
         if s >= e { continue }
         let (a, z) = ((ms >> 12) as usize, (me >> 12) as usize);
         if s < z && e > a {
-            add_range(&mut b, s, a.max(s));
+            b.defer_range(s, a.max(s));
             s = z.max(s);
         }
-        add_range(&mut b, s, e);
+        b.defer_range(s, e);
     }
+    // Seed one initial 64 MiB chunk below 4 GiB so early boot allocations hit hot lists
+    b.carve_in_range(0, LOW_LIMIT_PFN);
 }
 
 /// Register RAM pages at or above 4 GiB after `paging::init` has installed
@@ -210,20 +284,29 @@ pub fn init_high(regions: &[(u64, u64)]) {
         if s >= e { continue }
         let (a, z) = skip_high;
         if z > a && s < z && e > a {
-            add_range(&mut b, s, a.max(s));
+            b.defer_range(s, a.max(s));
             s = z.max(s);
         }
         if s < e {
-            add_range(&mut b, s, e);
+            b.defer_range(s, e);
         }
     }
 }
 
-fn add_range(b: &mut Buddy, mut s: usize, e: usize) {
+fn add_range_eager(b: &mut Buddy, mut s: usize, e: usize) {
     while s < e {
         let mut order = 0;
         while order + 1 < MAX_ORDER && s & ((1 << (order + 1)) - 1) == 0 && s + (1 << (order + 1)) <= e { order += 1 }
         b.free(s, order);
+        s += 1 << order;
+    }
+}
+
+fn add_range_uncounted(b: &mut Buddy, mut s: usize, e: usize) {
+    while s < e {
+        let mut order = 0;
+        while order + 1 < MAX_ORDER && s & ((1 << (order + 1)) - 1) == 0 && s + (1 << (order + 1)) <= e { order += 1 }
+        b.free_uncounted(s, order);
         s += 1 << order;
     }
 }
