@@ -458,24 +458,42 @@ pub fn resolve(start: Option<Start>, path: &[u8], follow: bool) -> KResult<(Arc<
 /// Resolve without building the canonical path (stat, access, ...).
 pub fn resolve_inode(start: Option<Start>, path: &[u8], follow: bool) -> KResult<Arc<dyn Inode>> {
     let _p = crate::prof::span(crate::prof::P::VfsResolve);
+    if start.is_none() && path.len() >= 2 && path[0] == b'/' && path[path.len() - 1] != b'/' {
+        if let Some(root) = ROOT.get().as_any().downcast_ref::<tmpfs::TmpDir>() {
+            if let Some(inode) = root.walk_fast(&path[1..], follow, 16, |i| i.clone())? {
+                return Ok(inode);
+            }
+        } else if let Some(root) = ROOT.get().as_any().downcast_ref::<ext4::Ext4Inode>() {
+            if let Some(inode) = root.walk_fast(&path[1..], follow, 16, |i| i.clone() as Arc<dyn Inode>)? {
+                return Ok(inode);
+            }
+        }
+    }
     Ok(resolve_depth(start, path, follow, 0, false)?.0)
 }
 /// Stat an absolute path in-place without cloning or dropping any `Arc<dyn Inode>`
-/// when the path stays within tmpfs (zero atomic refcount operations).
+/// when the path stays within tmpfs or cached ext4 dentries (zero atomic refcount operations).
 pub fn stat_path_fast(path: &[u8], follow: bool) -> KResult<Option<Stat>> {
     if path.len() >= 2 && path[0] == b'/' && path[path.len() - 1] != b'/' {
         if let Some(root) = ROOT.get().as_any().downcast_ref::<tmpfs::TmpDir>() {
+            return root.walk_fast(&path[1..], follow, 16, |i| i.stat());
+        }
+        if let Some(root) = ROOT.get().as_any().downcast_ref::<ext4::Ext4Inode>() {
             return root.walk_fast(&path[1..], follow, 16, |i| i.stat());
         }
     }
     Ok(None)
 }
 /// Resolve `path`, returning a stack-backed `SmallPath` with zero heap allocation
-/// and zero intermediate `Arc` refcount churn in the common tmpfs case.
+/// and zero intermediate `Arc` refcount churn in the common tmpfs / cached ext4 cases.
 pub fn resolve_small(start: Option<Start>, path: &[u8], follow: bool) -> KResult<(Arc<dyn Inode>, SmallPath)> {
     if start.is_none() && path.len() >= 2 && path[0] == b'/' && path[path.len() - 1] != b'/' {
         if let Some(root) = ROOT.get().as_any().downcast_ref::<tmpfs::TmpDir>() {
             if let Some(inode) = root.walk_fast(&path[1..], follow, 16, |i| i.clone())? {
+                return Ok((inode, SmallPath::from_slice(path)));
+            }
+        } else if let Some(root) = ROOT.get().as_any().downcast_ref::<ext4::Ext4Inode>() {
+            if let Some(inode) = root.walk_fast(&path[1..], follow, 16, |i| i.clone() as Arc<dyn Inode>)? {
                 return Ok((inode, SmallPath::from_slice(path)));
             }
         }
