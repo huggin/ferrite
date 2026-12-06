@@ -247,7 +247,10 @@ pub struct Task {
     /// Sticky `PR_SET_NO_NEW_PRIVS` flag (survives fork/clone/exec).
     pub no_new_privs: AtomicBool,
     /// Immutable COW seccomp filter chain (`None` when `seccomp_mode != 2`).
+    /// Append-only for the lifetime of the task, so `seccomp_head` is safe for
+    /// lock-free owner reads on every syscall.
     pub seccomp: SpinLock<Option<Arc<crate::seccomp::SeccompFilter>>>,
+    pub seccomp_head: AtomicPtr<crate::seccomp::SeccompFilter>,
     /// Namespace proxy (`mnt_ns`, `pid_ns_for_children`, `net_ns`).
     pub ns: SpinLock<Arc<crate::ns::NsProxy>>,
     /// Packed return-to-user work flags (signal hint + deferred FPU restore).
@@ -312,7 +315,8 @@ impl Task {
             files: SpinLock::new(files), files_ptr, files_shared: AtomicBool::new(false),
             fs_shared: AtomicBool::new(false), custom_vfs: AtomicBool::new(custom_vfs),
             seccomp_mode: AtomicU8::new(0), no_new_privs: AtomicBool::new(false),
-            seccomp: SpinLock::new(None), ns: SpinLock::new(ns),
+            seccomp: SpinLock::new(None), seccomp_head: AtomicPtr::new(core::ptr::null_mut()),
+            ns: SpinLock::new(ns),
             user_flags: UserFlags::new(), exec_killed: AtomicBool::new(false), fs: SpinLock::new(fs),
             sig: SpinLock::new(ThreadSig::new()),
             fpu: UnsafeCell::new(MaybeUninit::uninit()),

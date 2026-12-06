@@ -108,7 +108,16 @@ struct SockFprog {
 }
 
 /// Immutable, shareable filter chain node (COW across `fork`/`clone`).
+/// Append-only for the lifetime of a task: every new filter holds `prev`, keeping
+/// all ancestor nodes alive until the task exits.
 pub struct SeccompFilter {
+    /// Cumulative 512-bit nr-only allow bitmap across this filter and all ancestors.
+    /// Kept at offset 0 so the syscall fast-path touches a single L1 cache line.
+    pub allow_bitmap: [u64; 8],
+    /// This filter's own nr-only allow bitmap (lets stacked slow-path skip allowed layers).
+    pub self_allow_bitmap: [u64; 8],
+    /// True when every instruction is in the 9-opcode fast subset (no `x`, no `mem`, no div/mod).
+    pub simple_only: bool,
     pub prog: Box<[BpfInsn]>,
     pub prev: Option<Arc<SeccompFilter>>,
 }
@@ -128,12 +137,19 @@ impl SeccompFilter {
 }
 
 /// Validate a classic BPF seccomp program per Linux `seccomp_check_filter`.
-pub fn validate_bpf(prog: &[BpfInsn]) -> KResult<()> {
+/// Returns `Ok(simple_only)` where `simple_only` is true if all opcodes belong
+/// to the tight register-only fast subset.
+pub fn validate_bpf(prog: &[BpfInsn]) -> KResult<bool> {
     let n = prog.len();
     if n == 0 || n > BPF_MAXINSNS {
         return Err(EINVAL);
     }
+    let mut simple_only = true;
     for (i, insn) in prog.iter().enumerate() {
+        simple_only &= matches!(
+            insn.code,
+            0x20 | 0x06 | 0x16 | 0x05 | 0x15 | 0x25 | 0x35 | 0x45 | 0x54
+        );
         let class = insn.code & 0x07;
         match class {
             BPF_LD => {
@@ -235,7 +251,133 @@ pub fn validate_bpf(prog: &[BpfInsn]) -> KResult<()> {
     if (prog[n - 1].code & 0x07) != BPF_RET {
         return Err(EINVAL);
     }
-    Ok(())
+    Ok(simple_only)
+}
+
+/// Emulate a validated BPF filter for `(nr, AUDIT_ARCH_X86_64)` without any
+/// argument or instruction-pointer access (`SECCOMP_CACHE_NR_ONLY`).
+/// Returns `true` iff the filter deterministically returns `SECCOMP_RET_ALLOW`
+/// without reading `seccomp_data` at offset >= 8.
+fn eval_bpf_nr_only(prog: &[BpfInsn], nr: u32) -> bool {
+    let mut a: u32 = 0;
+    let mut x: u32 = 0;
+    let mut mem = [0u32; BPF_MEMWORDS];
+    let mut pc: usize = 0;
+    while pc < prog.len() {
+        let insn = prog[pc];
+        pc += 1;
+        match insn.code {
+            0x20 => match insn.k {
+                0 => a = nr,
+                4 => a = AUDIT_ARCH_X86_64,
+                _ => return false, // touches rip or args[0..5]: not nr-only cacheable
+            },
+            0x06 => return insn.k == SECCOMP_RET_ALLOW,
+            0x16 => return a == SECCOMP_RET_ALLOW,
+            0x05 => pc += insn.k as usize,
+            0x15 => pc += if a == insn.k { insn.jt } else { insn.jf } as usize,
+            0x25 => pc += if a > insn.k { insn.jt } else { insn.jf } as usize,
+            0x35 => pc += if a >= insn.k { insn.jt } else { insn.jf } as usize,
+            0x45 => pc += if (a & insn.k) != 0 { insn.jt } else { insn.jf } as usize,
+            0x54 => a &= insn.k,
+            code => match code & 0x07 {
+                BPF_LD => match code & 0xe0 {
+                    BPF_IMM => a = insn.k,
+                    BPF_MEM => a = mem[insn.k as usize],
+                    BPF_LEN => a = 64,
+                    _ => return false,
+                },
+                BPF_LDX => match code & 0xe0 {
+                    BPF_IMM => x = insn.k,
+                    BPF_MEM => x = mem[insn.k as usize],
+                    BPF_LEN => x = 64,
+                    _ => return false,
+                },
+                BPF_ST => mem[insn.k as usize] = a,
+                BPF_STX => mem[insn.k as usize] = x,
+                BPF_ALU => {
+                    let rhs = if (code & 0x08) == BPF_X { x } else { insn.k };
+                    match code & 0xf0 {
+                        BPF_ADD => a = a.wrapping_add(rhs),
+                        BPF_SUB => a = a.wrapping_sub(rhs),
+                        BPF_MUL => a = a.wrapping_mul(rhs),
+                        BPF_DIV => {
+                            if rhs == 0 { return false; }
+                            a /= rhs;
+                        }
+                        BPF_MOD => {
+                            if rhs == 0 { return false; }
+                            a %= rhs;
+                        }
+                        BPF_OR => a |= rhs,
+                        BPF_AND => a &= rhs,
+                        BPF_LSH => a = a.wrapping_shl(rhs),
+                        BPF_RSH => a = a.wrapping_shr(rhs),
+                        BPF_NEG => a = a.wrapping_neg(),
+                        BPF_XOR => a ^= rhs,
+                        _ => return false,
+                    }
+                }
+                BPF_JMP => {
+                    let rhs = if (code & 0x08) == BPF_X { x } else { insn.k };
+                    let cond = match code & 0xf0 {
+                        BPF_JEQ => a == rhs,
+                        BPF_JGT => a > rhs,
+                        BPF_JGE => a >= rhs,
+                        BPF_JSET => (a & rhs) != 0,
+                        _ => false,
+                    };
+                    pc += if cond { insn.jt } else { insn.jf } as usize;
+                }
+                BPF_MISC => match code & 0xf8 {
+                    BPF_TAX => x = a,
+                    BPF_TXA => a = x,
+                    _ => return false,
+                },
+                _ => return false,
+            },
+        }
+    }
+    false
+}
+
+fn build_allow_bitmap(prog: &[BpfInsn]) -> [u64; 8] {
+    let mut bm = [0u64; 8];
+    for nr in 0u32..512 {
+        if eval_bpf_nr_only(prog, nr) {
+            bm[(nr >> 6) as usize] |= 1u64 << (nr & 63);
+        }
+    }
+    bm
+}
+
+/// Tight zero-spill evaluator for validated filters using only the 9 common
+/// Chromium/libseccomp opcodes (`LD|ABS`, `RET`, `JA/JEQ/JGT/JGE/JSET`, `AND`).
+/// SAFETY: `validate_bpf` statically verified all jump targets are strictly
+/// forward and in-bounds, the last instruction is `BPF_RET`, and all `BPF_ABS`
+/// offsets satisfy `(k & 3) == 0 && k < 64`.
+#[inline(always)]
+fn eval_bpf_fast(prog: &[BpfInsn], data: &[u32; 16]) -> u32 {
+    let mut a: u32 = 0;
+    let mut pc: usize = 0;
+    let base = prog.as_ptr();
+    let dptr = data.as_ptr();
+    loop {
+        let insn = unsafe { *base.add(pc) };
+        pc += 1;
+        match insn.code {
+            0x20 => a = unsafe { *dptr.add((insn.k >> 2) as usize) },
+            0x06 => return insn.k,
+            0x16 => return a,
+            0x05 => pc += insn.k as usize,
+            0x15 => pc += if a == insn.k { insn.jt } else { insn.jf } as usize,
+            0x25 => pc += if a > insn.k { insn.jt } else { insn.jf } as usize,
+            0x35 => pc += if a >= insn.k { insn.jt } else { insn.jf } as usize,
+            0x45 => pc += if (a & insn.k) != 0 { insn.jt } else { insn.jf } as usize,
+            0x54 => a &= insn.k,
+            _ => unsafe { core::hint::unreachable_unchecked() },
+        }
+    }
 }
 
 /// Evaluate a verified classic BPF program against `seccomp_data` (16 x u32 words).
@@ -245,12 +387,14 @@ pub fn eval_bpf(prog: &[BpfInsn], data: &[u32; 16]) -> u32 {
     let mut x: u32 = 0;
     let mut mem = [0u32; BPF_MEMWORDS];
     let mut pc: usize = 0;
+    let base = prog.as_ptr();
+    let dptr = data.as_ptr();
     while pc < prog.len() {
-        let insn = prog[pc];
+        let insn = unsafe { *base.add(pc) };
         pc += 1;
         match insn.code {
             // Fast common opcodes Chromium emits first
-            0x20 => a = data[(insn.k >> 2) as usize],                       // BPF_LD|BPF_W|BPF_ABS
+            0x20 => a = unsafe { *dptr.add((insn.k >> 2) as usize) },        // BPF_LD|BPF_W|BPF_ABS
             0x06 => return insn.k,                                          // BPF_RET|BPF_K
             0x16 => return a,                                               // BPF_RET|BPF_A
             0x05 => pc += insn.k as usize,                                  // BPF_JMP|BPF_JA
@@ -328,11 +472,14 @@ fn action_rank(ret: u32) -> i32 {
     (ret & SECCOMP_RET_ACTION_FULL) as i32
 }
 
-/// Evaluate seccomp for the current syscall. Returns `true` to proceed with
-/// normal syscall dispatch, or `false` if seccomp intercepted/handled it.
+/// Slow path for seccomp when the O(1) nr-only allow bitmap did not match
+/// (either `SECCOMP_MODE_STRICT`, syscall >= 512, or arg-inspected / denied syscall).
+/// Called with IRQs disabled; keeps IRQs disabled on ALLOW/ERRNO so the caller
+/// avoids a redundant `sti`/`cli` roundtrip.
 #[cold]
 #[inline(never)]
-pub fn check_syscall(f: &mut TrapFrame) -> bool {
+pub fn check_syscall_slow(f: &mut TrapFrame, mut head_ptr: *const SeccompFilter) -> bool {
+    let _prof = crate::prof::span(crate::prof::P::SeccompSlow);
     let cur = current();
     let mode = cur.seccomp_mode.load(Ordering::Acquire);
     let nr = f.err;
@@ -341,16 +488,23 @@ pub fn check_syscall(f: &mut TrapFrame) -> bool {
         if matches!(nr, 0 | 1 | 15 | 60) {
             return true;
         }
+        crate::arch::cpu::irq_enable();
         process::exit_group(signal::SIGKILL as i32);
     }
     if mode != SECCOMP_MODE_FILTER {
         return true;
     }
 
-    let head = cur.seccomp.lock().clone();
-    let Some(head) = head else {
-        return true;
-    };
+    if head_ptr.is_null() {
+        head_ptr = cur.seccomp_head.load(Ordering::Acquire);
+        if head_ptr.is_null() {
+            let g = cur.seccomp.lock();
+            head_ptr = g.as_ref().map_or(core::ptr::null(), |a| Arc::as_ptr(a));
+            if head_ptr.is_null() {
+                return true;
+            }
+        }
+    }
 
     // Build 64-byte struct seccomp_data as 16 little-endian u32 words
     let args = [f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9];
@@ -374,17 +528,30 @@ pub fn check_syscall(f: &mut TrapFrame) -> bool {
     ];
 
     // Evaluate newest-to-oldest; lowest action rank wins, tie keeps newest filter's data.
+    // SAFETY: `head_ptr` and its `prev` chain stay alive until `cur` exits.
     let mut best = SECCOMP_RET_ALLOW;
     let mut best_rank = action_rank(best);
-    let mut node = Some(&head);
+    let mut node: Option<&SeccompFilter> = Some(unsafe { &*head_ptr });
+    let nr_word = (nr >> 6) as usize;
+    let nr_mask = 1u64 << (nr & 63);
     while let Some(flt) = node {
-        let r = eval_bpf(&flt.prog, &data);
-        let rk = action_rank(r);
-        if rk < best_rank {
-            best = r;
-            best_rank = rk;
+        // Skip any layer whose own nr-only bitmap unconditionally allows this syscall.
+        if nr >= 512 || (flt.self_allow_bitmap[nr_word] & nr_mask) == 0 {
+            let r = if flt.simple_only {
+                eval_bpf_fast(&flt.prog, &data)
+            } else {
+                eval_bpf(&flt.prog, &data)
+            };
+            let rk = action_rank(r);
+            if rk < best_rank {
+                best = r;
+                best_rank = rk;
+                if best_rank == i32::MIN {
+                    break;
+                }
+            }
         }
-        node = flt.prev.as_ref();
+        node = flt.prev.as_deref();
     }
 
     match best & SECCOMP_RET_ACTION_FULL {
@@ -392,9 +559,11 @@ pub fn check_syscall(f: &mut TrapFrame) -> bool {
         SECCOMP_RET_ERRNO => {
             let e = (best & 0x0fff) as i64;
             f.rax = if e == 0 { 0 } else { (-e) as u64 };
+            crate::task::exit_to_user_fast(f, false, false);
             false
         }
         SECCOMP_RET_TRAP => {
+            crate::arch::cpu::irq_enable();
             // Rollback syscall: leave f.rax = orig syscall nr (Chromium Trap::SigSys asserts this!)
             f.rax = nr;
             let info = signal::SigInfo {
@@ -413,12 +582,15 @@ pub fn check_syscall(f: &mut TrapFrame) -> bool {
             false
         }
         SECCOMP_RET_KILL_PROCESS => {
+            crate::arch::cpu::irq_enable();
             process::exit_group(signal::SIGSYS as i32 | 0x80);
         }
         SECCOMP_RET_KILL_THREAD => {
+            crate::arch::cpu::irq_enable();
             process::exit_thread(signal::SIGSYS as i32 | 0x80);
         }
         _ => {
+            crate::arch::cpu::irq_enable();
             // Unknown return action kills thread per Linux ABI.
             process::exit_thread(signal::SIGSYS as i32 | 0x80);
         }
@@ -469,7 +641,7 @@ pub fn attach_filter(fprog_ptr: u64, flags: u32) -> KResult<i64> {
             k: u32::from_ne_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
         });
     }
-    validate_bpf(&raw)?;
+    let simple_only = validate_bpf(&raw)?;
 
     let cur_mode = cur.seccomp_mode.load(Ordering::Acquire);
     if cur_mode == SECCOMP_MODE_STRICT {
@@ -477,10 +649,21 @@ pub fn attach_filter(fprog_ptr: u64, flags: u32) -> KResult<i64> {
     }
 
     let prev = cur.seccomp.lock().clone();
+    let self_allow_bitmap = build_allow_bitmap(&raw);
+    let mut allow_bitmap = self_allow_bitmap;
+    if let Some(ref p) = prev {
+        for w in 0..8 {
+            allow_bitmap[w] &= p.allow_bitmap[w];
+        }
+    }
     let new_flt = Arc::new(SeccompFilter {
+        allow_bitmap,
+        self_allow_bitmap,
+        simple_only,
         prog: raw.into_boxed_slice(),
         prev: prev.clone(),
     });
+    let new_ptr = Arc::as_ptr(&new_flt) as *mut SeccompFilter;
 
     if (flags & SECCOMP_FILTER_FLAG_TSYNC) != 0 {
         let threads = cur.proc.inner.lock().threads.clone();
@@ -512,10 +695,12 @@ pub fn attach_filter(fprog_ptr: u64, flags: u32) -> KResult<i64> {
                 t.no_new_privs.store(true, Ordering::Release);
             }
             *t.seccomp.lock() = Some(new_flt.clone());
+            t.seccomp_head.store(new_ptr, Ordering::Release);
             t.seccomp_mode.store(SECCOMP_MODE_FILTER, Ordering::Release);
         }
     } else {
         *cur.seccomp.lock() = Some(new_flt);
+        cur.seccomp_head.store(new_ptr, Ordering::Release);
         cur.seccomp_mode.store(SECCOMP_MODE_FILTER, Ordering::Release);
     }
     Ok(0)

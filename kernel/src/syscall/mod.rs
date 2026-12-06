@@ -46,12 +46,19 @@ extern "C" fn syscall_handler(f: &mut TrapFrame) {
         syscall_handler_strace(f);
         return;
     }
-    if task::current().seccomp_mode.load(core::sync::atomic::Ordering::Relaxed) != 0 {
-        crate::arch::cpu::irq_enable();
-        if !crate::seccomp::check_syscall(f) {
+    let cur = task::current();
+    if cur.seccomp_mode.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+        let nr = f.rax;
+        let ptr = cur.seccomp_head.load(core::sync::atomic::Ordering::Acquire);
+        // O(1) lock-free SECCOMP_CACHE_NR_ONLY bitmap fast path (no SpinLock, no Arc, no sti/cli).
+        let allowed = !ptr.is_null() && nr < 512 && unsafe {
+            ((*ptr).allow_bitmap[(nr >> 6) as usize] >> (nr & 63)) & 1 != 0
+        };
+        if allowed {
+            crate::prof::add(crate::prof::P::SeccompFast, 1);
+        } else if !crate::seccomp::check_syscall_slow(f, ptr) {
             return;
         }
-        crate::arch::cpu::irq_disable();
     }
     let nr = f.rax;
     // Fast inline lane for the hottest syscalls so `syscall_handler` needs

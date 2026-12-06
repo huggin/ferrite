@@ -9,7 +9,7 @@ use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use crate::errno::*;
 use crate::sync::{Once, SpinLock};
@@ -68,6 +68,15 @@ pub struct UserNs {
     pub parent: Option<Arc<UserNs>>,
     pub owner_kuid: u32,
     pub owner_kgid: u32,
+    // Lock-free single-extent cache (write-once; 0=unmapped, 1=single extent, 2=multi-extent).
+    uid_fast_state: AtomicU8,
+    uid_fast_ns: AtomicU32,
+    uid_fast_host: AtomicU32,
+    uid_fast_cnt: AtomicU32,
+    gid_fast_state: AtomicU8,
+    gid_fast_ns: AtomicU32,
+    gid_fast_host: AtomicU32,
+    gid_fast_cnt: AtomicU32,
     uid_map: SpinLock<Option<Vec<IdExtent>>>,
     gid_map: SpinLock<Option<Vec<IdExtent>>>,
     setgroups_denied: AtomicBool,
@@ -82,6 +91,14 @@ impl UserNs {
             parent: None,
             owner_kuid: 0,
             owner_kgid: 0,
+            uid_fast_state: AtomicU8::new(0),
+            uid_fast_ns: AtomicU32::new(0),
+            uid_fast_host: AtomicU32::new(0),
+            uid_fast_cnt: AtomicU32::new(0),
+            gid_fast_state: AtomicU8::new(0),
+            gid_fast_ns: AtomicU32::new(0),
+            gid_fast_host: AtomicU32::new(0),
+            gid_fast_cnt: AtomicU32::new(0),
             uid_map: SpinLock::new(None),
             gid_map: SpinLock::new(None),
             setgroups_denied: AtomicBool::new(false),
@@ -99,6 +116,14 @@ impl UserNs {
             parent: Some(parent),
             owner_kuid,
             owner_kgid,
+            uid_fast_state: AtomicU8::new(0),
+            uid_fast_ns: AtomicU32::new(0),
+            uid_fast_host: AtomicU32::new(0),
+            uid_fast_cnt: AtomicU32::new(0),
+            gid_fast_state: AtomicU8::new(0),
+            gid_fast_ns: AtomicU32::new(0),
+            gid_fast_host: AtomicU32::new(0),
+            gid_fast_cnt: AtomicU32::new(0),
             uid_map: SpinLock::new(None),
             gid_map: SpinLock::new(None),
             setgroups_denied: AtomicBool::new(false),
@@ -110,7 +135,19 @@ impl UserNs {
         if self.is_init {
             return kuid;
         }
-        Self::map_from_host(&self.uid_map, kuid)
+        match self.uid_fast_state.load(Ordering::Acquire) {
+            0 => OVERFLOW_ID,
+            1 => {
+                let h = self.uid_fast_host.load(Ordering::Relaxed);
+                let c = self.uid_fast_cnt.load(Ordering::Relaxed);
+                if kuid >= h && (kuid - h) < c {
+                    self.uid_fast_ns.load(Ordering::Relaxed) + (kuid - h)
+                } else {
+                    OVERFLOW_ID
+                }
+            }
+            _ => Self::map_from_host(&self.uid_map, kuid),
+        }
     }
 
     #[inline]
@@ -118,7 +155,19 @@ impl UserNs {
         if self.is_init {
             return kgid;
         }
-        Self::map_from_host(&self.gid_map, kgid)
+        match self.gid_fast_state.load(Ordering::Acquire) {
+            0 => OVERFLOW_ID,
+            1 => {
+                let h = self.gid_fast_host.load(Ordering::Relaxed);
+                let c = self.gid_fast_cnt.load(Ordering::Relaxed);
+                if kgid >= h && (kgid - h) < c {
+                    self.gid_fast_ns.load(Ordering::Relaxed) + (kgid - h)
+                } else {
+                    OVERFLOW_ID
+                }
+            }
+            _ => Self::map_from_host(&self.gid_map, kgid),
+        }
     }
 
     #[inline]
@@ -126,7 +175,19 @@ impl UserNs {
         if self.is_init {
             return Some(ns_uid);
         }
-        Self::map_to_host(&self.uid_map, ns_uid)
+        match self.uid_fast_state.load(Ordering::Acquire) {
+            0 => None,
+            1 => {
+                let n = self.uid_fast_ns.load(Ordering::Relaxed);
+                let c = self.uid_fast_cnt.load(Ordering::Relaxed);
+                if ns_uid >= n && (ns_uid - n) < c {
+                    Some(self.uid_fast_host.load(Ordering::Relaxed) + (ns_uid - n))
+                } else {
+                    None
+                }
+            }
+            _ => Self::map_to_host(&self.uid_map, ns_uid),
+        }
     }
 
     #[inline]
@@ -134,7 +195,19 @@ impl UserNs {
         if self.is_init {
             return Some(ns_gid);
         }
-        Self::map_to_host(&self.gid_map, ns_gid)
+        match self.gid_fast_state.load(Ordering::Acquire) {
+            0 => None,
+            1 => {
+                let n = self.gid_fast_ns.load(Ordering::Relaxed);
+                let c = self.gid_fast_cnt.load(Ordering::Relaxed);
+                if ns_gid >= n && (ns_gid - n) < c {
+                    Some(self.gid_fast_host.load(Ordering::Relaxed) + (ns_gid - n))
+                } else {
+                    None
+                }
+            }
+            _ => Self::map_to_host(&self.gid_map, ns_gid),
+        }
     }
 
     #[inline]
@@ -142,9 +215,17 @@ impl UserNs {
         if self.is_init {
             return true;
         }
-        self.uid_map.lock().as_ref().map_or(false, |v| {
-            v.iter().any(|e| kuid >= e.host_id && (kuid - e.host_id) < e.count)
-        })
+        match self.uid_fast_state.load(Ordering::Acquire) {
+            0 => false,
+            1 => {
+                let h = self.uid_fast_host.load(Ordering::Relaxed);
+                let c = self.uid_fast_cnt.load(Ordering::Relaxed);
+                kuid >= h && (kuid - h) < c
+            }
+            _ => self.uid_map.lock().as_ref().map_or(false, |v| {
+                v.iter().any(|e| kuid >= e.host_id && (kuid - e.host_id) < e.count)
+            }),
+        }
     }
 
     fn map_from_host(lock: &SpinLock<Option<Vec<IdExtent>>>, host_id: u32) -> u32 {
@@ -328,7 +409,25 @@ impl UserNs {
         if g.is_some() {
             return Err(EPERM);
         }
+        let fast_single = if translated.len() == 1 { Some(translated[0]) } else { None };
         *g = Some(translated);
+        if is_gid {
+            if let Some(e) = fast_single {
+                self.gid_fast_ns.store(e.ns_id, Ordering::Relaxed);
+                self.gid_fast_host.store(e.host_id, Ordering::Relaxed);
+                self.gid_fast_cnt.store(e.count, Ordering::Relaxed);
+                self.gid_fast_state.store(1, Ordering::Release);
+            } else {
+                self.gid_fast_state.store(2, Ordering::Release);
+            }
+        } else if let Some(e) = fast_single {
+            self.uid_fast_ns.store(e.ns_id, Ordering::Relaxed);
+            self.uid_fast_host.store(e.host_id, Ordering::Relaxed);
+            self.uid_fast_cnt.store(e.count, Ordering::Relaxed);
+            self.uid_fast_state.store(1, Ordering::Release);
+        } else {
+            self.uid_fast_state.store(2, Ordering::Release);
+        }
         Ok(())
     }
 }

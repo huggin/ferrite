@@ -20,8 +20,9 @@ pub enum P {
     NvmeRead, NvmeWrite, NvmeFlush,
     PageFault, TlbShootdown,
     VfsResolve, Fork, Execve, MmDrop, Mmap, Munmap,
+    SeccompFast, SeccompSlow,
 }
-const COUNT: usize = 46;
+const COUNT: usize = 48;
 const NAMES: [&str; COUNT] = [
     "inet send", "inet recv", "  blocked in recv/send", "poll", "  iface.poll", "  wake sockets", "softirq poll",
     "schedule before switch", "schedule after switch", "sched::wake", "udp recv copy", "tcp recv copy", "tcp send copy",
@@ -32,6 +33,7 @@ const NAMES: [&str; COUNT] = [
     "nvme read_blocks", "nvme write_blocks", "nvme flush",
     "mm page_fault", "mm tlb_shootdown",
     "vfs resolve", "proc clone/fork", "proc execve", "mm drop", "mm mmap", "mm munmap",
+    "seccomp bitmap hit", "seccomp bpf slow",
 ];
 static CYC: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
 static CNT: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];

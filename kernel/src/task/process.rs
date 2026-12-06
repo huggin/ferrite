@@ -366,7 +366,11 @@ pub fn clone(f: &TrapFrame, a: CloneArgs) -> KResult<i32> {
     let sm = cur.seccomp_mode.load(Ordering::Acquire);
     if sm != 0 {
         if sm == crate::seccomp::SECCOMP_MODE_FILTER {
-            *t.seccomp.lock() = cur.seccomp.lock().clone();
+            let flt = cur.seccomp.lock().clone();
+            if let Some(ref f) = flt {
+                t.seccomp_head.store(Arc::as_ptr(f) as *mut _, Ordering::Release);
+            }
+            *t.seccomp.lock() = flt;
         }
         t.seccomp_mode.store(sm, Ordering::Release);
     }
