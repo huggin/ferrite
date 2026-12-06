@@ -65,7 +65,6 @@ fn mode_to_ft(mode: u32) -> u8 {
 
 const COMPOUND_TX_MAX_BLKS: usize = 512; // auto-commit compound JBD2 tx at 512 dirty metadata blocks (2 MiB)
 const COMPOUND_TX_MAX_NS: u64 = 5_000_000_000; // max 5 s dirty metadata age (matches Linux ext4 commit=5)
-const DIRTY_DATA_MAX_BLKS: usize = 2048; // flush deferred data=ordered writes at 8 MiB
 const READAHEAD_PAGES: u32 = 64; // 256 KiB contiguous demand-paging readahead (= NVMe max_io)
 const DENTRY_CACHE_MAX: usize = 4096; // max cached dentries (positive + negative) per directory
 const EXT4_MAX_INIT_EXTENT: u32 = 32768;
@@ -99,6 +98,11 @@ impl BlockBuf {
         debug_assert!(len <= 4096);
         let pfn = frame::alloc_zeroed().ok_or(ENOMEM)?;
         Ok(Self { pfn, len: len as u16 })
+    }
+    #[inline]
+    fn from_pfn(pfn: usize, len: usize) -> Self {
+        debug_assert!(len <= 4096);
+        Self { pfn, len: len as u16 }
     }
     #[inline]
     fn as_slice(&self) -> &[u8] {
@@ -428,6 +432,7 @@ struct Ext4Fs {
     tx: RawSpinLock<TxState>,
     cache: RawRwLock<BlockCache>,
     cache_max_blocks: usize,
+    dirty_data_max_blocks: usize,
     inodes: RawRwLock<BTreeMap<u32, Arc<Ext4Inode>>>,
 }
 
@@ -632,10 +637,11 @@ impl Ext4Fs {
         Ok(false)
     }
 
-    /// Flush all deferred `data=ordered` file data blocks to NVMe in coalesced contiguous
-    /// runs (up to 256 KiB per command). When `use_fua` is true (data-only sync with no
-    /// pending JBD2 metadata), writes with NVMe FUA so no separate `FLUSH` barrier is needed.
-    /// Returns `Ok((flushed_any, all_durable_via_fua))`. Caller MUST hold `meta_lock`.
+    /// Flush all deferred `data=ordered` file data blocks to NVMe via pipelined
+    /// zero-copy `write_phys_batch` (coalescing physically contiguous runs up to 1 MiB
+    /// and ringing the NVMe SQ doorbell once per batch). When `use_fua` is true
+    /// (data-only sync with no pending JBD2 metadata), writes with NVMe FUA so no
+    /// separate `FLUSH` barrier is needed. Caller MUST hold `meta_lock`.
     fn flush_dirty_data_locked(&self, use_fua: bool) -> KResult<(bool, bool)> {
         let entries: Vec<(u64, BlockBuf)> = {
             let tx = self.tx.lock();
@@ -643,38 +649,58 @@ impl Ext4Fs {
             tx.dirty_data.iter().map(|(&k, v)| (k, v.clone())).collect()
         };
         let bs = self.block_size;
-        let max_run = ((256 * 1024) / bs).max(1);
-        let mut run_buf: Vec<u8> = Vec::new();
+        let dev_bs = self.dev.block_size() as u64;
         let mut all_fua = use_fua;
-        let mut i = 0usize;
-        while i < entries.len() {
-            let start_blk = entries[i].0;
-            let mut j = i + 1;
-            while j < entries.len() && entries[j].0 == start_blk + (j - i) as u64 && (j - i) < max_run {
-                j += 1;
+        if bs == 4096 && dev_bs > 0 && 4096 % dev_bs == 0 {
+            let spb = 4096 / dev_bs;
+            let max_run = 256usize; // 1 MiB per NVMe command
+            let mut batch: Vec<(u64, u64, usize)> = Vec::new();
+            let mut i = 0usize;
+            while i < entries.len() {
+                let start_blk = entries[i].0;
+                let start_pfn = entries[i].1.pfn;
+                let mut j = i + 1;
+                while j < entries.len()
+                    && (j - i) < max_run
+                    && entries[j].0 == start_blk + (j - i) as u64
+                    && entries[j].1.pfn == start_pfn + (j - i)
+                {
+                    j += 1;
+                }
+                batch.push((start_blk * spb, (start_pfn as u64) << 12, (j - i) * 4096));
+                i = j;
             }
-            if j == i + 1 {
-                let dev_bs = self.dev.block_size() as u64;
-                if bs == 4096 && 4096 % dev_bs == 0 {
-                    self.dev.write_phys_dma((start_blk * 4096) / dev_bs, (entries[i].1.pfn as u64) << 12, 4096, use_fua)?;
-                } else if use_fua {
-                    if !self.write_bytes_raw_fua(start_blk * bs as u64, &entries[i].1)? { all_fua = false; }
+            self.dev.write_phys_batch(&batch, use_fua)?;
+        } else {
+            let max_run = ((256 * 1024) / bs).max(1);
+            let mut run_buf: Vec<u8> = Vec::new();
+            let mut i = 0usize;
+            while i < entries.len() {
+                let start_blk = entries[i].0;
+                let mut j = i + 1;
+                while j < entries.len() && entries[j].0 == start_blk + (j - i) as u64 && (j - i) < max_run {
+                    j += 1;
+                }
+                if j == i + 1 {
+                    if use_fua {
+                        if !self.write_bytes_raw_fua(start_blk * bs as u64, &entries[i].1)? { all_fua = false; }
+                    } else {
+                        self.write_bytes_raw(start_blk * bs as u64, &entries[i].1)?;
+                    }
                 } else {
-                    self.write_bytes_raw(start_blk * bs as u64, &entries[i].1)?;
+                    run_buf.clear();
+                    run_buf.reserve((j - i) * bs);
+                    for k in i..j {
+                        run_buf.extend_from_slice(&entries[k].1);
+                    }
+                    if use_fua {
+                        if !self.write_bytes_raw_fua(start_blk * bs as u64, &run_buf)? { all_fua = false; }
+                    } else {
+                        self.write_bytes_raw(start_blk * bs as u64, &run_buf)?;
+                    }
                 }
-            } else {
-                run_buf.clear();
-                run_buf.reserve((j - i) * bs);
-                for k in i..j {
-                    run_buf.extend_from_slice(&entries[k].1);
-                }
-                if use_fua {
-                    if !self.write_bytes_raw_fua(start_blk * bs as u64, &run_buf)? { all_fua = false; }
-                } else {
-                    self.write_bytes_raw(start_blk * bs as u64, &run_buf)?;
-                }
+                i = j;
             }
-            i = j;
         }
         let mut tx = self.tx.lock();
         for (blk, _) in entries {
@@ -692,7 +718,44 @@ impl Ext4Fs {
         let need_flush = {
             let mut tx = self.tx.lock();
             tx.dirty_data.insert(blk, arc);
-            tx.dirty_data.len() >= DIRTY_DATA_MAX_BLKS
+            tx.dirty_data.len() >= self.dirty_data_max_blocks
+        };
+        if need_flush {
+            self.flush_dirty_data_locked(false)?;
+        }
+        Ok(())
+    }
+
+    /// Zero-copy handoff of `count` physically contiguous 4 KiB pages starting at
+    /// `base_pfn` (each already initialized with refcount == 1) directly into the block
+    /// cache and deferred `data=ordered` writeback queue. Caller MUST hold `meta_lock`.
+    fn write_data_contig_pages(&self, start_blk: u64, base_pfn: usize, count: usize) -> KResult<()> {
+        if count == 0 { return Ok(()); }
+        if !self.journaled {
+            let dev_bs = self.dev.block_size() as u64;
+            let bytes = count * 4096;
+            if dev_bs > 0 && 4096 % dev_bs == 0 {
+                self.dev.write_phys_dma((start_blk * 4096) / dev_bs, (base_pfn as u64) << 12, bytes, false)?;
+            } else {
+                let slice = unsafe { core::slice::from_raw_parts(p2v((base_pfn as u64) << 12) as *const u8, bytes) };
+                self.write_bytes_raw(start_blk * 4096, slice)?;
+            }
+            let mut c = self.cache.write();
+            for i in 0..count {
+                self.cache_insert_locked(&mut c, start_blk + i as u64, BlockBuf::from_pfn(base_pfn + i, 4096));
+            }
+            return Ok(());
+        }
+        let need_flush = {
+            let mut c = self.cache.write();
+            let mut tx = self.tx.lock();
+            for i in 0..count {
+                let blk = start_blk + i as u64;
+                let b = BlockBuf::from_pfn(base_pfn + i, 4096);
+                self.cache_insert_locked(&mut c, blk, b.clone());
+                tx.dirty_data.insert(blk, b);
+            }
+            tx.dirty_data.len() >= self.dirty_data_max_blocks
         };
         if need_flush {
             self.flush_dirty_data_locked(false)?;
@@ -712,22 +775,13 @@ impl Ext4Fs {
     }
 
     /// Multi-block contiguous data write (`data.len() == count * block_size`, up to 1 MiB).
-    /// Large writes (>= 64 KiB) stream directly to NVMe via zero-bounce `write_phys_dma`
-    /// when backed by a page-aligned contiguous `RawChunk` (`phys_base`), while populating
-    /// the block cache OUTSIDE the cache lock; smaller writes buffer in `dirty_data`.
+    /// Buffers in RAM (`dirty_data`) on journaled mounts so `fsync()` flushes via pipelined
+    /// NVMe batches and temporary unlinked files incur zero disk I/O.
     fn write_data_run(&self, start_blk: u64, data: &[u8], phys_base: Option<u64>) -> KResult<()> {
         let bs = self.block_size;
         if data.is_empty() || data.len() % bs != 0 { return Err(EINVAL); }
         let nblks = data.len() / bs;
-        if !self.journaled || nblks >= 16 {
-            if self.journaled {
-                let mut tx = self.tx.lock();
-                if !tx.dirty_data.is_empty() {
-                    for i in 0..nblks {
-                        tx.dirty_data.remove(&(start_blk + i as u64));
-                    }
-                }
-            }
+        if !self.journaled {
             let dev_bs = self.dev.block_size() as u64;
             if let Some(pa) = phys_base.filter(|&p| (p & 4095) == 0 && bs == 4096 && 4096 % dev_bs == 0) {
                 self.dev.write_phys_dma((start_blk * 4096) / dev_bs, pa, data.len(), false)?;
@@ -756,7 +810,7 @@ impl Ext4Fs {
                 self.cache_insert_locked(&mut c, blk, b.clone());
                 tx.dirty_data.insert(blk, b);
             }
-            tx.dirty_data.len() >= DIRTY_DATA_MAX_BLKS
+            tx.dirty_data.len() >= self.dirty_data_max_blocks
         };
         if need_flush {
             self.flush_dirty_data_locked(false)?;
@@ -2313,18 +2367,115 @@ impl Inode for Ext4Inode {
 
         let bs = self.fs.block_size;
         let max_io_blks = ((1024 * 1024) / bs).max(1) as u32;
+        let mut written = 0usize;
+
+        // Zero-double-copy fast path for 4 KiB-aligned full-block writes (up to 1 MiB/chunk):
+        // allocate physically contiguous individual-refcount pages once, copy from user ONCE,
+        // and hand page ownership straight into block cache + deferred writeback (zero RawChunk
+        // bounce, zero second memcpy, physically contiguous for 1 MiB NVMe DMA & merged reads).
+        if bs == 4096 && (off & 4095) == 0 && total >= 4096 {
+            struct ContigGuard { base: usize, count: usize, consumed: usize }
+            impl Drop for ContigGuard {
+                fn drop(&mut self) {
+                    for i in self.consumed..self.count {
+                        frame::put(self.base + i);
+                    }
+                }
+            }
+            while total - written >= 4096 {
+                let want_blks = ((total - written) / 4096).min(256);
+                let Some(base_pfn) = frame::alloc_contig_individual(want_blks) else {
+                    break; // fragmented RAM: fall through to standard RawChunk path
+                };
+                let mut guard = ContigGuard { base: base_pfn, count: want_blks, consumed: 0 };
+                let chunk_len = want_blks * 4096;
+                let dst_slice = unsafe {
+                    core::slice::from_raw_parts_mut(p2v((base_pfn as u64) << 12) as *mut u8, chunk_len)
+                };
+                // Copy from user ONCE before acquiring meta_lock
+                src.get(written, dst_slice)?;
+                let chunk_off = off + written as u64;
+
+                let _mg = self.fs.meta_lock.lock();
+                // Sync mmap pages (rare) while guard still owns all frames exclusively
+                self.sync_pages_write(chunk_off, dst_slice);
+                let meta = self.fs.with_tx(|| {
+                    let mut meta = self.meta_copy();
+                    let mut meta_changed = false;
+                    let mut pg_idx = 0usize;
+                    while pg_idx < want_blks {
+                        let lblock = ((chunk_off / 4096) as u32) + pg_idx as u32;
+                        let rem_blks = (want_blks - pg_idx) as u32;
+                        if let Some((pblk, run)) = self.resolve_run_from(meta.flags, &meta.i_block, lblock, rem_blks)? {
+                            let n = run as usize;
+                            self.fs.write_data_contig_pages(pblk, base_pfn + pg_idx, n)?;
+                            pg_idx += n;
+                            guard.consumed = pg_idx;
+                        } else {
+                            let max_run = rem_blks.min(EXT4_MAX_INIT_EXTENT);
+                            let mut run_want = 1u32;
+                            while run_want < max_run {
+                                if self.resolve_block_from(meta.flags, &meta.i_block, lblock + run_want)?.is_some() {
+                                    break;
+                                }
+                                run_want += 1;
+                            }
+                            let (pblk, got) = self.fs.alloc_blocks(run_want)?;
+                            let n = got as usize;
+                            let write_res: KResult<()> = (|| {
+                                self.fs.write_data_contig_pages(pblk, base_pfn + pg_idx, n)?;
+                                pg_idx += n;
+                                guard.consumed = pg_idx;
+                                self.insert_extent_locked(&mut meta, lblock, pblk, got as u16)
+                            })();
+                            if let Err(e) = write_res {
+                                let _ = self.fs.free_blocks(pblk, got);
+                                return Err(e);
+                            }
+                            meta.blocks += (got as u64) * self.fs.sectors_per_block();
+                            meta_changed = true;
+                        }
+                    }
+                    let now = now_sec();
+                    let end_off = chunk_off + chunk_len as u64;
+                    if end_off > meta.size {
+                        meta.size = end_off;
+                        meta_changed = true;
+                    }
+                    if meta.mtime != now || meta.ctime != now {
+                        meta.mtime = now;
+                        meta.ctime = now;
+                        meta_changed = true;
+                    }
+                    if meta_changed {
+                        self.fs.write_inode_disk(self.ino, &meta)?;
+                    }
+                    Ok((meta, meta_changed))
+                })?;
+                if meta.1 {
+                    *self.inner.lock() = meta.0;
+                }
+                self.mark_dirty();
+                drop(_mg);
+                written += chunk_len;
+            }
+            if written == total {
+                return Ok(written);
+            }
+        }
+
+        let rem_total = total - written;
         let mut stack_buf = core::mem::MaybeUninit::<[u8; 4096]>::uninit();
-        let mut heap_chunk: Option<RawChunk> = if total > 4096 {
-            Some(RawChunk::new(total.min(1024 * 1024))?)
+        let mut heap_chunk: Option<RawChunk> = if rem_total > 4096 {
+            Some(RawChunk::new(rem_total.min(1024 * 1024))?)
         } else {
             None
         };
         let chunk_phys_base = heap_chunk.as_ref().map(|rc| rc.phys());
         let kbuf: &mut [u8] = match heap_chunk.as_mut() {
             Some(rc) => rc.as_mut_slice(),
-            None => unsafe { core::slice::from_raw_parts_mut(stack_buf.as_mut_ptr() as *mut u8, total) },
+            None => unsafe { core::slice::from_raw_parts_mut(stack_buf.as_mut_ptr() as *mut u8, rem_total) },
         };
-        let mut written = 0usize;
 
         while written < total {
             let chunk_len = (total - written).min(kbuf.len());
@@ -3528,6 +3679,7 @@ pub fn mount(dev: Arc<dyn BlockDevice>) -> KResult<Arc<dyn Inode>> {
         tx: RawSpinLock::new(TxState::default()),
         cache: RawRwLock::new(BlockCache::default()),
         cache_max_blocks,
+        dirty_data_max_blocks: (cache_max_blocks / 4).clamp(1024, 32_768),
         inodes: RawRwLock::new(BTreeMap::new()),
     };
 

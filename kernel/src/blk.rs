@@ -44,6 +44,15 @@ pub trait BlockDevice: Send + Sync {
         let src = unsafe { core::slice::from_raw_parts(p2v(phys) as *const u8, len) };
         if fua { self.write_blocks_fua(lba, src) } else { self.write_blocks(lba, src) }
     }
+    /// Pipelined multi-command zero-bounce write of `(lba, phys, len)` runs (single doorbell per batch on NVMe).
+    fn write_phys_batch(&self, items: &[(u64, u64, usize)], fua: bool) -> KResult<()> {
+        for &(lba, phys, len) in items {
+            if len > 0 {
+                self.write_phys_dma(lba, phys, len, fua)?;
+            }
+        }
+        Ok(())
+    }
     /// Flush volatile device write caches to durable storage.
     fn flush(&self) -> KResult<()> { Ok(()) }
     /// Whether `count` blocks from `lba` may be written (NVMe: the write grant).
@@ -101,6 +110,17 @@ impl BlockDevice for PartDev {
         if len == 0 { return Ok(()); }
         let start = self.check_range(lba, len)?;
         self.parent.write_phys_dma(start, phys, len, fua)
+    }
+    fn write_phys_batch(&self, items: &[(u64, u64, usize)], fua: bool) -> KResult<()> {
+        if items.is_empty() { return Ok(()); }
+        let mut translated: Vec<(u64, u64, usize)> = Vec::with_capacity(items.len());
+        for &(lba, phys, len) in items {
+            if len == 0 { continue; }
+            let start = self.check_range(lba, len)?;
+            translated.push((start, phys, len));
+        }
+        if translated.is_empty() { return Ok(()); }
+        self.parent.write_phys_batch(&translated, fua)
     }
     fn flush(&self) -> KResult<()> { self.parent.flush() }
     fn writable(&self, lba: u64, count: u64) -> bool {

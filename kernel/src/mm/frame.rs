@@ -364,6 +364,34 @@ pub fn alloc_pages_in_range(order: usize, min_pfn: usize, max_pfn: usize) -> Opt
 }
 
 pub fn alloc_page() -> Option<usize> { alloc_pages(0) }
+/// Allocate `count` physically contiguous 4 KiB pages (`1..=512`), each initialized
+/// with its own refcount == 1 so every page can be independently `get`/`put` while
+/// supporting contiguous zero-bounce DMA and merged user-copies. Unused buddy tail
+/// pages are returned immediately to the buddy allocator.
+pub fn alloc_contig_individual(count: usize) -> Option<usize> {
+    if count == 0 || count > (1 << (MAX_ORDER - 1)) { return None; }
+    if count == 1 { return alloc_page(); }
+    let order = count.next_power_of_two().trailing_zeros() as usize;
+    let base = BUDDY.lock().alloc(order)?;
+    let total = 1usize << order;
+    for i in 0..count {
+        meta(base + i).refcount.store(1, Ordering::Relaxed);
+    }
+    if count < total {
+        let mut p = base + count;
+        let end = base + total;
+        let mut b = BUDDY.lock();
+        while p < end {
+            let mut o = 0;
+            while o + 1 < MAX_ORDER && (p & ((1 << (o + 1)) - 1)) == 0 && p + (1 << (o + 1)) <= end {
+                o += 1;
+            }
+            b.free(p, o);
+            p += 1 << o;
+        }
+    }
+    Some(base)
+}
 pub fn alloc_zeroed() -> Option<usize> {
     let pfn = alloc_page()?;
     zero_page(pfn);

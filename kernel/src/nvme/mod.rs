@@ -30,8 +30,12 @@ use policy::*;
 const ADMIN_DEPTH: usize = 64;
 const IO_DEPTH: usize = 64;
 const MAX_IO_QUEUES: usize = 16;
-// Maximum zero-copy DMA transfer per command (1 PRP list page = 512 entries = 2 MiB; cap at 1 MiB)
+// Maximum zero-copy DMA transfer per command (256 PRP2 entries + PRP1 = 1028 KiB; cap at 1 MiB)
 const MAX_DMA_BYTES: usize = 1024 * 1024;
+// Contiguous PRP list pool per I/O queue: 16 pages = 64 KiB = 32 x 2 KiB slots (never cross 4 KiB page boundary)
+const PRP_POOL_ORDER: usize = 4;
+const PRP_SLOT_STRIDE: usize = 2048;
+const MAX_BATCH_CMDS: usize = 32;
 // Per-queue contiguous DMA bounce buffer: 256 KiB (order 6 = 64 pages) for non-contiguous callers
 const DMA_ORDER: usize = 6;
 const DMA_BYTES: usize = 4096 << DMA_ORDER; // 256 KiB
@@ -118,8 +122,8 @@ impl QueueRing {
         })
     }
 
-    /// The only path to the drive: refuses what `policy::allowed` does not permit.
-    fn submit(&mut self, mut sqe: Sqe) -> KResult<u16> {
+    /// Stage one command into the SQ without ringing the doorbell (enforces `policy::allowed`).
+    fn stage(&mut self, mut sqe: Sqe) -> KResult<u16> {
         let cmd = Cmd { cdw0: sqe.cdw0, nsid: sqe.nsid, mptr: sqe.mptr, cdw10: sqe.cdw10, cdw11: sqe.cdw11, cdw12: sqe.cdw12 };
         if !allowed(self.qid == 0, &cmd, self.fence) {
             crate::println!("nvme: refused {} opcode {:#04x} (nsid {}, cdw10 {:#x}, cdw12 {:#x})",
@@ -135,8 +139,19 @@ impl QueueRing {
             core::ptr::write_volatile(slot, sqe);
         }
         self.sq_tail = (self.sq_tail + 1) % self.depth;
+        Ok(cid)
+    }
+
+    #[inline]
+    fn ring_sq(&self) {
         fence(Ordering::Release);
         unsafe { core::ptr::write_volatile(self.sq_db as *mut u32, self.sq_tail as u32) };
+    }
+
+    /// The only path to the drive: refuses what `policy::allowed` does not permit.
+    fn submit(&mut self, sqe: Sqe) -> KResult<u16> {
+        let cid = self.stage(sqe)?;
+        self.ring_sq();
         Ok(cid)
     }
 
@@ -152,14 +167,25 @@ impl QueueRing {
     }
 
     #[inline]
-    fn pop_cqe(&mut self) -> Option<Cqe> {
+    fn pop_cqe_no_db(&mut self) -> Option<Cqe> {
         let cqe = self.peek_cqe()?;
         self.cq_head += 1;
         if self.cq_head >= self.depth {
             self.cq_head = 0;
             self.phase ^= 1;
         }
+        Some(cqe)
+    }
+
+    #[inline]
+    fn ring_cq(&self) {
         unsafe { core::ptr::write_volatile(self.cq_db as *mut u32, self.cq_head as u32) };
+    }
+
+    #[inline]
+    fn pop_cqe(&mut self) -> Option<Cqe> {
+        let cqe = self.pop_cqe_no_db()?;
+        self.ring_cq();
         Some(cqe)
     }
 
@@ -198,7 +224,8 @@ impl IoQueue {
     fn new(qid: u16, bar_va: u64, db_stride: usize) -> Option<Self> {
         let ring = QueueRing::new(qid, IO_DEPTH as u16, bar_va, db_stride)?;
         let dma_pfn = frame::alloc_pages(DMA_ORDER)?;
-        let prp_pfn = frame::alloc_zeroed()?;
+        let prp_pfn = frame::alloc_pages(PRP_POOL_ORDER)?;
+        frame::zero_pages(prp_pfn, 1 << PRP_POOL_ORDER);
         let dma_pa = (dma_pfn as u64) << 12;
         let prp_pa = (prp_pfn as u64) << 12;
         Some(Self {
@@ -239,8 +266,8 @@ impl IoQueue {
         }
     }
 
-    /// Build PRP1/PRP2 for a physically contiguous DMA buffer at `phys` (`bytes <= MAX_DMA_BYTES`).
-    fn setup_prp_phys(&self, sqe: &mut Sqe, phys: u64, bytes: usize) {
+    /// Build PRP1/PRP2 for a physically contiguous DMA buffer at `phys` using PRP slot `slot`.
+    fn setup_prp_phys_slot(&self, slot: usize, sqe: &mut Sqe, phys: u64, bytes: usize) {
         let pages = bytes.div_ceil(4096);
         if pages == 0 { return }
         sqe.prp1 = phys;
@@ -249,12 +276,18 @@ impl IoQueue {
         } else if pages == 2 {
             sqe.prp2 = phys + 4096;
         } else {
-            let list = unsafe { core::slice::from_raw_parts_mut(self.prp_va as *mut u64, pages - 1) };
+            let off = (slot * PRP_SLOT_STRIDE) as u64;
+            let list = unsafe { core::slice::from_raw_parts_mut((self.prp_va + off) as *mut u64, pages - 1) };
             for i in 0..(pages - 1) {
                 list[i] = phys + ((i + 1) as u64) * 4096;
             }
-            sqe.prp2 = self.prp_pa;
+            sqe.prp2 = self.prp_pa + off;
         }
+    }
+
+    /// Build PRP1/PRP2 for a physically contiguous DMA buffer at `phys` (`bytes <= MAX_DMA_BYTES`).
+    fn setup_prp_phys(&self, sqe: &mut Sqe, phys: u64, bytes: usize) {
+        self.setup_prp_phys_slot(0, sqe, phys, bytes);
     }
 
     /// Build PRP1/PRP2 scatter-gather list directly from caller physical page frames (zero-copy DMA).
@@ -418,6 +451,113 @@ impl NvmeCtrl {
         if ok { Ok(cqe) } else {
             crate::println!("nvme: phys DMA error op={:#x} lba={:#x} nlb={} sc={:#x}", sqe.cdw0 as u8, ((sqe.cdw11 as u64) << 32) | sqe.cdw10 as u64, sqe.cdw12 & 0xffff, (cqe.status >> 1) & 0x7fff);
             Err(EIO)
+        }
+    }
+
+    /// Pipelined multi-command zero-bounce submission on I/O queue `qidx`:
+    /// stages up to `MAX_BATCH_CMDS` (32) SQEs with a single SQ doorbell write,
+    /// then reaps all completions in one CQ doorbell pass.
+    fn run_phys_batch(&self, qidx: usize, cmds: &[(Sqe, u64, usize)]) -> KResult<()> {
+        if cmds.is_empty() { return Ok(()); }
+        let wq = &self.waiters[qidx];
+        let lock = || self.io_queues[qidx].0.lock();
+        let can_sleep = self.has_irq && gdt::percpu().current != 0 && crate::arch::cpu::irqs_enabled();
+        let deadline = crate::time::now() + IO_TIMEOUT_NS;
+
+        let mut q = loop {
+            let q = lock();
+            if q.dead { return Err(EIO) }
+            if !q.busy { break q }
+            drop(q);
+            if can_sleep {
+                wait_io(wq, deadline, || { let q = lock(); (!q.busy || q.dead).then_some(()) }).ok_or(ETIMEDOUT)?;
+            } else if crate::time::now() >= deadline {
+                return Err(ETIMEDOUT);
+            } else {
+                core::hint::spin_loop();
+            }
+        };
+        q.busy = true;
+        let max_per_batch = MAX_BATCH_CMDS.min(IO_DEPTH - 1);
+        let mut first_err: Option<Errno> = None;
+        let mut off = 0usize;
+
+        while off < cmds.len() && first_err.is_none() {
+            let take = (cmds.len() - off).min(max_per_batch);
+            let mut staged = 0usize;
+            for i in 0..take {
+                let (mut sqe, phys, bytes) = cmds[off + i];
+                if bytes == 0 || bytes > MAX_DMA_BYTES {
+                    first_err = Some(EINVAL);
+                    break;
+                }
+                q.setup_prp_phys_slot(i, &mut sqe, phys, bytes);
+                match q.ring.stage(sqe) {
+                    Ok(_) => staged += 1,
+                    Err(e) => {
+                        first_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            if staged == 0 {
+                break;
+            }
+            q.ring.ring_sq();
+            let mut completed = 0usize;
+            let spin_until = crate::time::now() + 200_000;
+            let mut reap_all = |q: &mut IoQueue| -> usize {
+                let mut got = 0usize;
+                while let Some(cqe) = q.ring.pop_cqe_no_db() {
+                    got += 1;
+                    if (cqe.status >> 1) & 0x7fff != 0 && first_err.is_none() {
+                        first_err = Some(EIO);
+                    }
+                }
+                if got > 0 {
+                    q.ring.ring_cq();
+                }
+                got
+            };
+            while completed < staged && crate::time::now() < spin_until {
+                let got = reap_all(&mut q);
+                if got > 0 {
+                    completed += got;
+                } else {
+                    core::hint::spin_loop();
+                }
+            }
+            while completed < staged {
+                let got = reap_all(&mut q);
+                if got > 0 {
+                    completed += got;
+                    continue;
+                }
+                if crate::time::now() >= deadline {
+                    q.dead = true;
+                    drop(q);
+                    wq.wake_all();
+                    return Err(ETIMEDOUT);
+                }
+                if can_sleep {
+                    drop(q);
+                    let _ = wait_io(wq, deadline, || {
+                        let q = lock();
+                        q.ring.peek_cqe().map(|_| ())
+                    });
+                    q = lock();
+                } else {
+                    core::hint::spin_loop();
+                }
+            }
+            off += staged;
+        }
+        q.busy = false;
+        drop(q);
+        wq.wake_all();
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
         }
     }
 
@@ -588,6 +728,38 @@ impl BlockDevice for NvmeNamespace {
             off += chunk;
         }
         Ok(())
+    }
+    fn write_phys_batch(&self, items: &[(u64, u64, usize)], fua: bool) -> KResult<()> {
+        let _ps = crate::prof::span(crate::prof::P::NvmeWrite);
+        if items.is_empty() { return Ok(()); }
+        let bs = self.block_size as usize;
+        if bs == 0 { return Err(EINVAL); }
+        let max_bytes = self.ctrl.max_transfer.min(MAX_DMA_BYTES) & !4095;
+        if max_bytes == 0 { return Err(EINVAL); }
+        let fua_bit = if fua { 1u32 << 30 } else { 0 };
+        let qidx = gdt::cpu_id_safe() as usize % self.ctrl.io_queues.len();
+        let mut cmds: Vec<(Sqe, u64, usize)> = Vec::with_capacity(items.len());
+        for &(lba, phys, len) in items {
+            if len == 0 { continue; }
+            if len % bs != 0 || (phys & 4095) != 0 { return Err(EINVAL); }
+            let mut off = 0usize;
+            while off < len {
+                let chunk = (len - off).min(max_bytes);
+                let nblks = (chunk / bs) as u32;
+                let cur = lba + (off / bs) as u64;
+                let sqe = Sqe {
+                    cdw0: NVM_WRITE as u32,
+                    nsid: self.nsid,
+                    cdw10: cur as u32,
+                    cdw11: (cur >> 32) as u32,
+                    cdw12: (nblks - 1) | fua_bit,
+                    ..Default::default()
+                };
+                cmds.push((sqe, phys + off as u64, chunk));
+                off += chunk;
+            }
+        }
+        self.ctrl.run_phys_batch(qidx, &cmds)
     }
     fn flush(&self) -> KResult<()> {
         let _ps = crate::prof::span(crate::prof::P::NvmeFlush);
