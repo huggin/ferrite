@@ -926,4 +926,9 @@ pub fn sys_mount(src: u64, target: u64, fstype: u64, _flags: u64, _data: u64) ->
     fs::mount(&t, root, name, &source)?;
     Ok(0)
 }
-pub fn sys_umount(target: u64, _flags: u32) -> R { let t = path_arg(target)?; fs::umount(&t)?; Ok(0) }
+pub fn sys_umount(target: u64, _flags: u32) -> R {
+    let t = path_arg(target)?;
+    crate::fs::ext4::sync_all(true);
+    fs::umount(&t)?;
+    Ok(0)
+}

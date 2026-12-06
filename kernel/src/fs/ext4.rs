@@ -12,7 +12,7 @@
 //!   `METADATA_CSUM` or dirty `INCOMPAT_RECOVER` mount read-only (`EROFS` on writes)
 //!   so existing checksummed/journaled disks remain safe for read + direct ELF exec.
 //! - Bounded per-mount block cache + coherent `get_page()` page cache for `mmap`/`execve`.
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -63,7 +63,8 @@ fn mode_to_ft(mode: u32) -> u8 {
     }
 }
 
-const CACHE_MAX_BLOCKS: usize = 4096; // 16 MiB at 4 KiB blocks
+const COMPOUND_TX_MAX_BLKS: usize = 128; // auto-commit compound JBD2 tx at 128 dirty metadata blocks (512 KiB)
+const COMPOUND_TX_MAX_NS: u64 = 1_000_000_000; // max 1 s dirty metadata age before auto-commit
 const EXT4_MAX_INIT_EXTENT: u32 = 32768;
 
 #[inline]
@@ -242,34 +243,52 @@ fn merge_or_insert_extent(exts: &mut Vec<Extent>, new_ext: Extent) {
 
 #[derive(Default)]
 struct TxState {
-    active: bool,
-    dirty: BTreeMap<u64, Vec<u8>>,
-    freed_blocks: bool,
+    op_active: bool,
+    op_dirty: BTreeMap<u64, Vec<u8>>,
+    op_freed: Vec<u64>,
+    pending_dirty: BTreeMap<u64, Vec<u8>>,
+    pending_freed: BTreeSet<u64>,
+    pending_since_ns: u64,
 }
 
 static MOUNTED_EXT4: SpinLock<Vec<Weak<Ext4Fs>>> = SpinLock::new(Vec::new());
 
-/// Checkpoint all mounted journaled ext4 filesystems. When `clear_recover` is
-/// true (clean shutdown / reboot / kexec), also clears `EXT4_INCOMPAT_RECOVER`
+/// Flush all mounted journaled ext4 filesystems (committing any open compound
+/// JBD2 transaction). When `clear_recover` is true (clean unmount / shutdown /
+/// reboot / kexec), also checkpoints the journal and clears `EXT4_INCOMPAT_RECOVER`
 /// in the superblock so Linux `e2fsck` sees a cleanly unmounted volume.
-pub fn sync_all(clear_recover: bool) {
+/// Returns `true` if at least one writable ext4 filesystem was flushed.
+pub fn sync_all(clear_recover: bool) -> bool {
     let live: Vec<Arc<Ext4Fs>> = {
         let mut m = MOUNTED_EXT4.lock();
         m.retain(|w| w.strong_count() > 0);
         m.iter().filter_map(|w| w.upgrade()).collect()
     };
+    let mut flushed_any = false;
     for fs in live {
         if fs.read_only { continue; }
         let _mg = fs.meta_lock.lock();
-        if let Some(j) = fs.journal.lock().as_mut() {
-            let _ = j.checkpoint();
-        }
-        if clear_recover && fs.recover_set.load(Ordering::Relaxed) {
-            if fs.set_incompat_recover(false).is_ok() {
-                fs.recover_set.store(false, Ordering::Relaxed);
+        let committed = fs.flush_pending_locked(clear_recover).unwrap_or(false);
+        if clear_recover {
+            if let Some(j) = fs.journal.lock().as_mut() {
+                let _ = j.checkpoint();
             }
+            if fs.recover_set.load(Ordering::Relaxed) {
+                if fs.set_incompat_recover(false).is_ok() {
+                    fs.recover_set.store(false, Ordering::Relaxed);
+                }
+            }
+            flushed_any = true;
+        } else if !committed {
+            // Data-only fsync/sync with no pending metadata: single NVMe flush suffices
+            let _ = fs.dev.flush();
+            flushed_any = true;
+        } else {
+            // commit_tx() already issued durable NVMe flush barriers
+            flushed_any = true;
         }
     }
+    flushed_any
 }
 
 struct Ext4Fs {
@@ -290,11 +309,13 @@ struct Ext4Fs {
     read_only: bool,
     gdt_block: u64,
     next_alloc_group: AtomicU32,
+    next_alloc_inode_group: AtomicU32,
     recover_set: AtomicBool,
     meta_lock: SleepMutex<()>,
     journal: SleepMutex<Option<jbd2::Journal>>,
     tx: SpinLock<TxState>,
     cache: SpinLock<BTreeMap<u64, Arc<[u8]>>>,
+    cache_max_blocks: usize,
     cache_evict: AtomicU64,
     inodes: SpinLock<BTreeMap<u32, Arc<Ext4Inode>>>,
 }
@@ -350,9 +371,8 @@ impl Ext4Fs {
         Ok(())
     }
 
-    fn cache_insert(&self, blk: u64, arc: Arc<[u8]>) {
-        let mut c = self.cache.lock();
-        if c.len() >= CACHE_MAX_BLOCKS && !c.contains_key(&blk) {
+    fn cache_insert_locked(&self, c: &mut BTreeMap<u64, Arc<[u8]>>, blk: u64, arc: Arc<[u8]>) {
+        if c.len() >= self.cache_max_blocks && !c.contains_key(&blk) {
             // Sweep eviction cursor above low metadata blocks (superblock/GDT/group 0)
             let cur = self.cache_evict.load(Ordering::Relaxed).max(256);
             let victim = c.range(cur..).next().map(|(&k, _)| k)
@@ -366,15 +386,23 @@ impl Ext4Fs {
         c.insert(blk, arc);
     }
 
+    fn cache_insert(&self, blk: u64, arc: Arc<[u8]>) {
+        let mut c = self.cache.lock();
+        self.cache_insert_locked(&mut c, blk, arc);
+    }
+
     fn read_block(&self, blk: u64) -> KResult<Arc<[u8]>> {
-        // Always serve uncommitted JBD2 metadata from the active transaction first,
-        // even if the block cache evicted it during a large write.
+        // Always serve uncommitted JBD2 metadata (in-flight op, then compound batch)
+        // before the block cache or disk.
         {
             let tx = self.tx.lock();
-            if tx.active {
-                if let Some(b) = tx.dirty.get(&blk) {
+            if tx.op_active {
+                if let Some(b) = tx.op_dirty.get(&blk) {
                     return Ok(Arc::from(b.as_slice()));
                 }
+            }
+            if let Some(b) = tx.pending_dirty.get(&blk) {
+                return Ok(Arc::from(b.as_slice()));
             }
         }
         if let Some(b) = self.cache.lock().get(&blk) {
@@ -387,12 +415,26 @@ impl Ext4Fs {
         Ok(arc)
     }
 
-    /// Direct block write (bypasses JBD2): used for `data=ordered` file data
+    /// Direct single-block write (bypasses JBD2): used for `data=ordered` file data
     /// blocks and direct superblock flag updates.
     fn write_data_block(&self, blk: u64, data: &[u8]) -> KResult<()> {
         if data.len() != self.block_size { return Err(EINVAL); }
         self.write_bytes_raw(blk * self.block_size as u64, data)?;
         self.cache_insert(blk, Arc::from(data));
+        Ok(())
+    }
+
+    /// Multi-block contiguous data write (`data.len() == count * block_size`, up to 256 KiB):
+    /// issues one NVMe WRITE command and populates the block cache under one lock.
+    fn write_data_run(&self, start_blk: u64, data: &[u8]) -> KResult<()> {
+        let bs = self.block_size;
+        if data.is_empty() || data.len() % bs != 0 { return Err(EINVAL); }
+        self.write_bytes_raw(start_blk * bs as u64, data)?;
+        let mut c = self.cache.lock();
+        let nblks = data.len() / bs;
+        for i in 0..nblks {
+            self.cache_insert_locked(&mut c, start_blk + i as u64, Arc::from(&data[i * bs..(i + 1) * bs]));
+        }
         Ok(())
     }
 
@@ -402,8 +444,8 @@ impl Ext4Fs {
         if data.len() != self.block_size { return Err(EINVAL); }
         {
             let mut tx = self.tx.lock();
-            if tx.active {
-                tx.dirty.insert(blk, data.to_vec());
+            if tx.op_active {
+                tx.op_dirty.insert(blk, data.to_vec());
                 self.cache_insert(blk, Arc::from(data));
                 return Ok(());
             }
@@ -427,7 +469,41 @@ impl Ext4Fs {
         Ok(())
     }
 
-    /// Run a metadata mutation inside an atomic JBD2 transaction (caller holds `meta_lock`).
+    /// Commit any buffered compound JBD2 transaction to disk (caller holds `meta_lock`).
+    /// Keeps `pending_dirty` visible to concurrent `read_block()` until home blocks
+    /// are written. Returns `Ok(true)` if a transaction was committed.
+    fn flush_pending_locked(&self, checkpoint_now: bool) -> KResult<bool> {
+        let (dirty, has_freed) = {
+            let tx = self.tx.lock();
+            if tx.pending_dirty.is_empty() {
+                return Ok(false);
+            }
+            (tx.pending_dirty.clone(), !tx.pending_freed.is_empty())
+        };
+        let commit_res = {
+            let mut jg = self.journal.lock();
+            if let Some(j) = jg.as_mut() {
+                j.commit_tx(&dirty, checkpoint_now || has_freed)
+            } else {
+                Ok(())
+            }
+        };
+        {
+            let mut tx = self.tx.lock();
+            tx.pending_dirty.clear();
+            tx.pending_freed.clear();
+            tx.pending_since_ns = 0;
+        }
+        if let Err(e) = commit_res {
+            for &blk in dirty.keys() { self.invalidate_block(blk); }
+            return Err(e);
+        }
+        Ok(true)
+    }
+
+    /// Run a metadata mutation inside an atomic JBD2 compound transaction (caller holds `meta_lock`).
+    /// Failed ops roll back cleanly without disturbing previously merged ops; completed ops
+    /// batch into the open compound transaction and auto-commit on size/age thresholds or sync/fsync.
     fn with_tx<R>(&self, f: impl FnOnce() -> KResult<R>) -> KResult<R> {
         if self.journal.lock().is_none() {
             return f();
@@ -438,50 +514,54 @@ impl Ext4Fs {
         }
         {
             let mut tx = self.tx.lock();
-            tx.active = true;
-            tx.dirty.clear();
-            tx.freed_blocks = false;
+            tx.op_active = true;
+            tx.op_dirty.clear();
+            tx.op_freed.clear();
         }
         let res = f();
         match res {
             Ok(v) => {
-                // Keep tx.active + tx.dirty visible to concurrent read_block()
-                // until commit_tx() finishes writing all home-location blocks.
-                let (dirty, freed) = {
-                    let tx = self.tx.lock();
-                    (tx.dirty.clone(), tx.freed_blocks)
-                };
-                let commit_res = if !dirty.is_empty() {
-                    let mut jg = self.journal.lock();
-                    if let Some(j) = jg.as_mut() {
-                        j.commit_tx(&dirty, freed)
-                    } else {
-                        Ok(())
-                    }
-                } else {
-                    Ok(())
-                };
-                {
+                let now = crate::time::now();
+                let should_commit = {
                     let mut tx = self.tx.lock();
-                    tx.active = false;
-                    tx.dirty.clear();
-                    tx.freed_blocks = false;
-                }
-                if let Err(e) = commit_res {
-                    for &blk in dirty.keys() { self.invalidate_block(blk); }
-                    return Err(e);
+                    tx.op_active = false;
+                    let op_dirty = core::mem::take(&mut tx.op_dirty);
+                    let op_freed = core::mem::take(&mut tx.op_freed);
+                    if !op_dirty.is_empty() {
+                        if tx.pending_dirty.is_empty() {
+                            tx.pending_since_ns = now;
+                        }
+                        tx.pending_dirty.extend(op_dirty);
+                    }
+                    for b in op_freed {
+                        tx.pending_freed.insert(b);
+                    }
+                    !tx.pending_dirty.is_empty()
+                        && (tx.pending_dirty.len() >= COMPOUND_TX_MAX_BLKS
+                            || now.saturating_sub(tx.pending_since_ns) >= COMPOUND_TX_MAX_NS)
+                };
+                if should_commit {
+                    self.flush_pending_locked(false)?;
                 }
                 Ok(v)
             }
             Err(e) => {
-                // Roll back cached metadata blocks from the aborted transaction
-                let dirty = {
+                // Roll back only the aborted operation's cached metadata blocks
+                let (op_dirty, restore) = {
                     let mut tx = self.tx.lock();
-                    tx.active = false;
-                    tx.freed_blocks = false;
-                    core::mem::take(&mut tx.dirty)
+                    tx.op_active = false;
+                    tx.op_freed.clear();
+                    let op_dirty = core::mem::take(&mut tx.op_dirty);
+                    let mut restore = Vec::new();
+                    for &blk in op_dirty.keys() {
+                        if let Some(prev) = tx.pending_dirty.get(&blk) {
+                            restore.push((blk, Arc::from(prev.as_slice())));
+                        }
+                    }
+                    (op_dirty, restore)
                 };
-                for &blk in dirty.keys() { self.invalidate_block(blk); }
+                for &blk in op_dirty.keys() { self.invalidate_block(blk); }
+                for (blk, arc) in restore { self.cache_insert(blk, arc); }
                 Err(e)
             }
         }
@@ -606,59 +686,94 @@ impl Ext4Fs {
     }
 
     /// Allocate a contiguous run of `1..=want` physical blocks (caller holds `meta_lock`).
+    /// Never reallocates blocks freed in an uncommitted compound JBD2 transaction
+    /// (preserves `data=ordered` crash safety); flushes & retries once if needed.
     fn alloc_blocks(&self, want: u32) -> KResult<(u64, u32)> {
         if want == 0 { return Err(EINVAL); }
-        let start_g = self.next_alloc_group.load(Ordering::Relaxed) % self.num_groups.max(1);
-        for step in 0..self.num_groups {
-            let g = (start_g + step) % self.num_groups;
-            let mut gd = self.read_gdt(g)?;
-            if gd.free_blocks == 0 { continue; }
-            let group_start = self.first_data_block as u64 + (g as u64) * (self.blocks_per_group as u64);
-            if group_start >= self.blocks_count { continue; }
-            let group_blocks = ((self.blocks_count - group_start).min(self.blocks_per_group as u64)) as usize;
-            let mut bmp = if (gd.flags & EXT4_BG_BLOCK_UNINIT) != 0 {
-                vec![0u8; self.block_size]
-            } else {
-                self.read_block(gd.block_bitmap)?.to_vec()
-            };
+        for attempt in 0..2 {
+            let start_g = self.next_alloc_group.load(Ordering::Relaxed) % self.num_groups.max(1);
+            for step in 0..self.num_groups {
+                let g = (start_g + step) % self.num_groups;
+                let mut gd = self.read_gdt(g)?;
+                if gd.free_blocks == 0 { continue; }
+                let group_start = self.first_data_block as u64 + (g as u64) * (self.blocks_per_group as u64);
+                if group_start >= self.blocks_count { continue; }
+                let group_blocks = ((self.blocks_count - group_start).min(self.blocks_per_group as u64)) as usize;
+                let mut bmp = if (gd.flags & EXT4_BG_BLOCK_UNINIT) != 0 {
+                    vec![0u8; self.block_size]
+                } else {
+                    self.read_block(gd.block_bitmap)?.to_vec()
+                };
 
-            // Find first 0 bit in `0..group_blocks`
-            let mut first_bit = None;
-            let full_bytes = group_blocks / 8;
-            for byte_i in 0..full_bytes {
-                if bmp[byte_i] != 0xff {
-                    let tz = (!bmp[byte_i]).trailing_zeros() as usize;
-                    first_bit = Some(byte_i * 8 + tz);
-                    break;
+                // Mask out blocks freed in the open compound tx during scan only
+                let group_end = group_start + group_blocks as u64;
+                let mut scan_copy: Option<Vec<u8>> = None;
+                {
+                    let tx = self.tx.lock();
+                    let has_p = tx.pending_freed.range(group_start..group_end).next().is_some();
+                    let has_o = tx.op_freed.iter().any(|&b| b >= group_start && b < group_end);
+                    if has_p || has_o {
+                        let mut s = bmp.clone();
+                        for &b in tx.pending_freed.range(group_start..group_end) {
+                            let bit = (b - group_start) as usize;
+                            s[bit / 8] |= 1u8 << (bit % 8);
+                        }
+                        for &b in &tx.op_freed {
+                            if b >= group_start && b < group_end {
+                                let bit = (b - group_start) as usize;
+                                s[bit / 8] |= 1u8 << (bit % 8);
+                            }
+                        }
+                        scan_copy = Some(s);
+                    }
                 }
-            }
-            if first_bit.is_none() {
-                for bit in (full_bytes * 8)..group_blocks {
-                    if (bmp[bit / 8] & (1u8 << (bit % 8))) == 0 {
-                        first_bit = Some(bit);
+                let scan_bmp: &[u8] = scan_copy.as_deref().unwrap_or(&bmp);
+
+                // Find first 0 bit in `0..group_blocks`
+                let mut first_bit = None;
+                let full_bytes = group_blocks / 8;
+                for byte_i in 0..full_bytes {
+                    if scan_bmp[byte_i] != 0xff {
+                        let tz = (!scan_bmp[byte_i]).trailing_zeros() as usize;
+                        first_bit = Some(byte_i * 8 + tz);
                         break;
                     }
                 }
-            }
-            let Some(start_bit) = first_bit else { continue };
+                if first_bit.is_none() {
+                    for bit in (full_bytes * 8)..group_blocks {
+                        if (scan_bmp[bit / 8] & (1u8 << (bit % 8))) == 0 {
+                            first_bit = Some(bit);
+                            break;
+                        }
+                    }
+                }
+                let Some(start_bit) = first_bit else { continue };
 
-            // Extend contiguous run up to `want`
-            let max_end = group_blocks.min(start_bit + want as usize);
-            let mut end_bit = start_bit;
-            while end_bit < max_end && (bmp[end_bit / 8] & (1u8 << (end_bit % 8))) == 0 {
-                bmp[end_bit / 8] |= 1u8 << (end_bit % 8);
-                end_bit += 1;
-            }
-            let got = (end_bit - start_bit) as u32;
-            if got == 0 { continue; }
+                // Extend contiguous run up to `want`
+                let max_end = group_blocks.min(start_bit + want as usize);
+                let mut end_bit = start_bit;
+                while end_bit < max_end && (scan_bmp[end_bit / 8] & (1u8 << (end_bit % 8))) == 0 {
+                    end_bit += 1;
+                }
+                let got = (end_bit - start_bit) as u32;
+                if got == 0 { continue; }
+                for bit in start_bit..end_bit {
+                    bmp[bit / 8] |= 1u8 << (bit % 8);
+                }
 
-            self.write_block(gd.block_bitmap, &bmp)?;
-            gd.free_blocks = gd.free_blocks.saturating_sub(got);
-            gd.flags &= !EXT4_BG_BLOCK_UNINIT;
-            self.write_gdt(g, &gd)?;
-            self.adjust_sb_counts(-(got as i64), 0)?;
-            self.next_alloc_group.store(g, Ordering::Relaxed);
-            return Ok((group_start + start_bit as u64, got));
+                self.write_block(gd.block_bitmap, &bmp)?;
+                gd.free_blocks = gd.free_blocks.saturating_sub(got);
+                gd.flags &= !EXT4_BG_BLOCK_UNINIT;
+                self.write_gdt(g, &gd)?;
+                self.adjust_sb_counts(-(got as i64), 0)?;
+                self.next_alloc_group.store(g, Ordering::Relaxed);
+                return Ok((group_start + start_bit as u64, got));
+            }
+            if attempt == 0 && !self.tx.lock().pending_freed.is_empty() {
+                let _ = self.flush_pending_locked(true)?;
+                continue;
+            }
+            break;
         }
         Err(ENOSPC)
     }
@@ -677,19 +792,22 @@ impl Ext4Fs {
             let mut gd = self.read_gdt(g)?;
             let mut bmp = self.read_block(gd.block_bitmap)?.to_vec();
             let mut freed = 0u32;
+            let mut freed_blks = Vec::new();
             for b in bit..(bit + n) {
                 let bi = (b / 8) as usize;
                 let mask = 1u8 << (b % 8);
+                let pblk = start + (b - bit) as u64;
                 if (bmp[bi] & mask) != 0 {
                     bmp[bi] &= !mask;
                     freed += 1;
+                    freed_blks.push(pblk);
                 }
-                self.invalidate_block(start + (b - bit) as u64);
+                self.invalidate_block(pblk);
             }
             if freed > 0 {
                 {
                     let mut tx = self.tx.lock();
-                    if tx.active { tx.freed_blocks = true; }
+                    if tx.op_active { tx.op_freed.extend(freed_blks); }
                 }
                 self.write_block(gd.block_bitmap, &bmp)?;
                 gd.free_blocks = gd.free_blocks.saturating_add(freed);
@@ -704,7 +822,9 @@ impl Ext4Fs {
 
     /// Allocate a free inode number and zero its on-disk inode slot (caller holds `meta_lock`).
     fn alloc_inode(&self, is_dir: bool) -> KResult<u32> {
-        for g in 0..self.num_groups {
+        let start_g = self.next_alloc_inode_group.load(Ordering::Relaxed) % self.num_groups.max(1);
+        for step in 0..self.num_groups {
+            let g = (start_g + step) % self.num_groups;
             let mut gd = self.read_gdt(g)?;
             if gd.free_inodes == 0 { continue; }
             let mut bmp = if (gd.flags & EXT4_BG_INODE_UNINIT) != 0 {
@@ -746,6 +866,7 @@ impl Ext4Fs {
             let mut raw = self.read_block(blk)?.to_vec();
             raw[off..off + self.inode_size].fill(0);
             self.write_block(blk, &raw)?;
+            self.next_alloc_inode_group.store(g, Ordering::Relaxed);
             return Ok(ino);
         }
         Err(ENOSPC)
@@ -942,18 +1063,24 @@ impl Ext4Inode {
     fn meta_copy(&self) -> InodeMeta { self.inner.lock().clone() }
 
     fn resolve_block_from(&self, flags: u32, i_block: &[u8; 60], lblock: u32) -> KResult<Option<u64>> {
+        Ok(self.resolve_run_from(flags, i_block, lblock, 1)?.map(|(p, _)| p))
+    }
+
+    /// Resolve `lblock` and return `(phys_block, contiguous_blocks)` clamped to `max_blks`.
+    fn resolve_run_from(&self, flags: u32, i_block: &[u8; 60], lblock: u32, max_blks: u32) -> KResult<Option<(u64, u32)>> {
         if (flags & EXT4_EXTENTS_FL) != 0 {
-            self.resolve_extent(i_block, lblock)
+            self.resolve_extent_run(i_block, lblock, max_blks)
         } else if (lblock as usize) < 12 {
             let b = u32_le(i_block, (lblock as usize) * 4) as u64;
-            Ok(if b == 0 { None } else { Some(b) })
+            Ok(if b == 0 { None } else { Some((b, 1)) })
         } else {
             Err(EOPNOTSUPP)
         }
     }
 
-    /// Iterative descent through the ext4 extent tree (`eh_magic == 0xF30A`).
-    fn resolve_extent(&self, root_block: &[u8; 60], lblock: u32) -> KResult<Option<u64>> {
+    /// Iterative descent through the ext4 extent tree (`eh_magic == 0xF30A`),
+    /// returning `(phys_start, contiguous_run_len)` clamped to `max_blks`.
+    fn resolve_extent_run(&self, root_block: &[u8; 60], lblock: u32, max_blks: u32) -> KResult<Option<(u64, u32)>> {
         let mut node_buf: Vec<u8> = root_block.to_vec();
         loop {
             if node_buf.len() < 12 { return Err(EIO); }
@@ -983,7 +1110,9 @@ impl Ext4Inode {
                         let start_hi = u16_le(&node_buf, off + 6) as u64;
                         let start_lo = u32_le(&node_buf, off + 8) as u64;
                         let phys = (start_hi << 32) | start_lo;
-                        return Ok(Some(phys + (lblock - ee_block) as u64));
+                        let delta = lblock - ee_block;
+                        let avail = (len - delta).min(max_blks.max(1));
+                        return Ok(Some((phys + delta as u64, avail)));
                     }
                 }
                 return Ok(None);
@@ -1168,13 +1297,60 @@ impl Ext4Inode {
         };
         if off >= size || dst.is_empty() { return Ok(0); }
         let want = dst.len().min((size - off) as usize);
-        let bs = self.fs.block_size as u64;
+        let bs = self.fs.block_size;
+        let max_io_blks = ((256 * 1024) / bs).max(1) as u32;
         let mut done = 0usize;
         while done < want {
             let cur = off + done as u64;
-            let lblock = (cur / bs) as u32;
-            let in_blk = (cur % bs) as usize;
-            let take = (want - done).min(self.fs.block_size - in_blk);
+            let lblock = (cur / bs as u64) as u32;
+            let in_blk = (cur % bs as u64) as usize;
+            let rem = want - done;
+
+            if in_blk == 0 && rem >= bs {
+                let want_blks = (rem / bs).min(max_io_blks as usize) as u32;
+                match self.resolve_run_from(flags, &i_block, lblock, want_blks)? {
+                    Some((pblk, run)) if run > 1 => {
+                        let nblks = run as usize;
+                        // Fast path: check if the whole run is already in block cache (one lock)
+                        let all_cached = {
+                            let c = self.fs.cache.lock();
+                            let mut hit = true;
+                            for i in 0..nblks {
+                                if let Some(b) = c.get(&(pblk + i as u64)) {
+                                    dst[done + i * bs..done + (i + 1) * bs].copy_from_slice(b);
+                                } else {
+                                    hit = false;
+                                    break;
+                                }
+                            }
+                            hit
+                        };
+                        let bytes = nblks * bs;
+                        if !all_cached {
+                            self.fs.read_bytes_raw(pblk * bs as u64, &mut dst[done..done + bytes])?;
+                            let mut c = self.fs.cache.lock();
+                            for i in 0..nblks {
+                                self.fs.cache_insert_locked(&mut c, pblk + i as u64, Arc::from(&dst[done + i * bs..done + (i + 1) * bs]));
+                            }
+                        }
+                        done += bytes;
+                        continue;
+                    }
+                    Some((pblk, _)) => {
+                        let b = self.fs.read_block(pblk)?;
+                        dst[done..done + bs].copy_from_slice(&b);
+                        done += bs;
+                        continue;
+                    }
+                    None => {
+                        dst[done..done + bs].fill(0);
+                        done += bs;
+                        continue;
+                    }
+                }
+            }
+
+            let take = rem.min(bs - in_blk);
             match self.resolve_block_from(flags, &i_block, lblock)? {
                 Some(pblk) => {
                     let b = self.fs.read_block(pblk)?;
@@ -1365,12 +1541,14 @@ impl Inode for Ext4Inode {
 
     fn fs_stats(&self) -> Option<crate::fs::FsStats> {
         let fs = &self.fs;
-        let (mut bfree, mut ffree) = (0u64, 0u64);
-        for g in 0..fs.num_groups {
-            let gd = fs.read_gdt(g).ok()?;
-            bfree += gd.free_blocks as u64;
-            ffree += gd.free_inodes as u64;
-        }
+        let sb_blk = 1024u64 / fs.block_size as u64;
+        let sb_off = (1024u64 % fs.block_size as u64) as usize;
+        let blk = fs.read_block(sb_blk).ok()?;
+        let sb = &blk[sb_off..sb_off + 1024];
+        let bfree_lo = u32_le(sb, 12) as u64;
+        let bfree_hi = if fs.is_64bit { u32_le(sb, 344) as u64 } else { 0 };
+        let bfree = bfree_lo | (bfree_hi << 32);
+        let ffree = u32_le(sb, 16) as u64;
         Some(crate::fs::FsStats { bsize: fs.block_size as u64, blocks: fs.blocks_count, bfree, files: fs.inodes_count as u64, ffree, read_only: fs.read_only })
     }
 
@@ -1385,7 +1563,7 @@ impl Inode for Ext4Inode {
         let size = self.inner.lock().size;
         if off >= size || buf.len() == 0 { return Ok(0); }
         let want = buf.len().min((size - off) as usize);
-        let mut tmp = vec![0u8; want.min(64 * 1024)];
+        let mut tmp = vec![0u8; want.min(256 * 1024)];
         let mut done = 0usize;
         while done < want {
             let chunk = (want - done).min(tmp.len());
@@ -1423,7 +1601,8 @@ impl Inode for Ext4Inode {
         if total == 0 { return Ok(0); }
 
         let bs = self.fs.block_size;
-        let mut kbuf = vec![0u8; total.min(64 * 1024)];
+        let max_io_blks = ((256 * 1024) / bs).max(1) as u32;
+        let mut kbuf = vec![0u8; total.min(256 * 1024)];
         let mut written = 0usize;
 
         while written < total {
@@ -1443,16 +1622,19 @@ impl Inode for Ext4Inode {
                     let in_blk = (cur_off % bs as u64) as usize;
                     let rem = chunk_len - pos;
 
-                    if let Some(pblk) = self.resolve_block_from(meta.flags, &meta.i_block, lblock)? {
-                        let take = rem.min(bs - in_blk);
-                        if in_blk == 0 && take == bs {
-                            self.fs.write_data_block(pblk, &chunk[pos..pos + bs])?;
+                    let want_blks = if in_blk == 0 && rem >= bs { (rem / bs).min(max_io_blks as usize) as u32 } else { 1 };
+                    if let Some((pblk, run)) = self.resolve_run_from(meta.flags, &meta.i_block, lblock, want_blks)? {
+                        if in_blk == 0 && rem >= bs {
+                            let bytes = (run as usize) * bs;
+                            self.fs.write_data_run(pblk, &chunk[pos..pos + bytes])?;
+                            pos += bytes;
                         } else {
+                            let take = rem.min(bs - in_blk);
                             let mut b = self.fs.read_block(pblk)?.to_vec();
                             b[in_blk..in_blk + take].copy_from_slice(&chunk[pos..pos + take]);
                             self.fs.write_data_block(pblk, &b)?;
+                            pos += take;
                         }
-                        pos += take;
                     } else {
                         // Count consecutive unallocated logical blocks covered by this chunk
                         let max_run = ((in_blk + rem + bs - 1) / bs).min(EXT4_MAX_INIT_EXTENT as usize) as u32;
@@ -1465,17 +1647,24 @@ impl Inode for Ext4Inode {
                         }
                         let (pblk, got) = self.fs.alloc_blocks(run_want)?;
                         let write_res: KResult<()> = (|| {
-                            for i in 0..got as usize {
-                                let cur_in = if i == 0 { in_blk } else { 0 };
-                                let take = (chunk_len - pos).min(bs - cur_in);
-                                if cur_in == 0 && take == bs {
-                                    self.fs.write_data_block(pblk + i as u64, &chunk[pos..pos + bs])?;
+                            let mut bi = 0usize;
+                            while bi < got as usize {
+                                let cur_in = if bi == 0 { in_blk } else { 0 };
+                                let cur_rem = chunk_len - pos;
+                                if cur_in == 0 && cur_rem >= bs {
+                                    let full_blks = (cur_rem / bs).min(got as usize - bi).min(max_io_blks as usize);
+                                    let bytes = full_blks * bs;
+                                    self.fs.write_data_run(pblk + bi as u64, &chunk[pos..pos + bytes])?;
+                                    pos += bytes;
+                                    bi += full_blks;
                                 } else {
+                                    let take = cur_rem.min(bs - cur_in);
                                     let mut b = vec![0u8; bs];
                                     b[cur_in..cur_in + take].copy_from_slice(&chunk[pos..pos + take]);
-                                    self.fs.write_data_block(pblk + i as u64, &b)?;
+                                    self.fs.write_data_block(pblk + bi as u64, &b)?;
+                                    pos += take;
+                                    bi += 1;
                                 }
-                                pos += take;
                             }
                             self.insert_extent_locked(&mut meta, lblock, pblk, got as u16)
                         })();
@@ -1612,9 +1801,9 @@ impl Inode for Ext4Inode {
         sorted.sort_unstable_by_key(|&(idx, _)| idx);
         sorted.dedup_by_key(|p| p.0);
 
-        // Coalesce consecutive dirty pages into <=64 KiB writes (clips cleanly to file_size)
+        // Coalesce consecutive dirty pages into <=256 KiB writes (clips cleanly to file_size)
         let mut i = 0usize;
-        let mut buf = Vec::with_capacity(64 * 1024);
+        let mut buf = Vec::with_capacity(256 * 1024);
         while i < sorted.len() {
             let start_idx = sorted[i].0;
             let start_off = start_idx.saturating_mul(4096);
@@ -1622,7 +1811,7 @@ impl Inode for Ext4Inode {
 
             buf.clear();
             let mut cur_idx = start_idx;
-            while i < sorted.len() && sorted[i].0 == cur_idx && buf.len() < 64 * 1024 {
+            while i < sorted.len() && sorted[i].0 == cur_idx && buf.len() < 256 * 1024 {
                 let page_off = cur_idx.saturating_mul(4096);
                 if page_off >= file_size { break; }
                 let take = ((file_size - page_off) as usize).min(4096);
@@ -2209,6 +2398,15 @@ pub fn mount(dev: Arc<dyn BlockDevice>) -> KResult<Arc<dyn Inode>> {
     let csum_ro = (ro_compat & EXT4_RO_COMPAT_METADATA_CSUM) != 0;
     let needs_recover = (incompat & EXT4_INCOMPAT_RECOVER) != 0;
 
+    let total_pages = frame::npages();
+    let cache_max_blocks = if total_pages >= 524_288 {
+        32768 // 128 MiB block cache on >= 2 GiB RAM
+    } else if total_pages >= 131_072 {
+        8192  // 32 MiB block cache on >= 512 MiB RAM
+    } else {
+        2048  // 8 MiB block cache on small VMs
+    };
+
     let mut fs_inner = Ext4Fs {
         dev: dev.clone(),
         dev_id: fs::alloc_ino(),
@@ -2227,11 +2425,13 @@ pub fn mount(dev: Arc<dyn BlockDevice>) -> KResult<Arc<dyn Inode>> {
         read_only: dev_ro || csum_ro,
         gdt_block,
         next_alloc_group: AtomicU32::new(0),
+        next_alloc_inode_group: AtomicU32::new(0),
         recover_set: AtomicBool::new(needs_recover),
         meta_lock: SleepMutex::new(()),
         journal: SleepMutex::new(None),
         tx: SpinLock::new(TxState::default()),
         cache: SpinLock::new(BTreeMap::new()),
+        cache_max_blocks,
         cache_evict: AtomicU64::new(256),
         inodes: SpinLock::new(BTreeMap::new()),
     };
