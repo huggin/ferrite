@@ -94,12 +94,6 @@ impl BlockBuf {
         Ok(Self { pfn, len: len as u16 })
     }
     #[inline]
-    fn new_zeroed(len: usize) -> KResult<Self> {
-        debug_assert!(len <= 4096);
-        let pfn = frame::alloc_zeroed().ok_or(ENOMEM)?;
-        Ok(Self { pfn, len: len as u16 })
-    }
-    #[inline]
     fn from_pfn(pfn: usize, len: usize) -> Self {
         debug_assert!(len <= 4096);
         Self { pfn, len: len as u16 }
@@ -535,6 +529,34 @@ impl Ext4Fs {
             let off = ((blk - start_blk) as usize) * bs;
             buf[off..off + bs].copy_from_slice(dbuf);
         }
+    }
+
+    /// Read-only zero-copy borrow of block `blk`: invokes `f(&[u8])` directly on
+    /// `tx.op_dirty`, `tx.pending_dirty`, `tx.dirty_data`, or `cache` without allocating
+    /// a temporary `BlockBuf` or copying 4 KiB. Falls back to `read_block` on disk miss.
+    fn with_block_read<R>(&self, blk: u64, f: impl FnOnce(&[u8]) -> R) -> KResult<R> {
+        {
+            let tx = self.tx.lock();
+            if tx.op_active {
+                if let Some(b) = tx.op_dirty.get(&blk) {
+                    return Ok(f(b));
+                }
+            }
+            if let Some(b) = tx.pending_dirty.get(&blk) {
+                return Ok(f(b));
+            }
+            if let Some(b) = tx.dirty_data.get(&blk) {
+                return Ok(f(b));
+            }
+        }
+        {
+            let c = self.cache.read();
+            if let Some(b) = c.map.get(&blk) {
+                return Ok(f(b));
+            }
+        }
+        let b = self.read_block(blk)?;
+        Ok(f(&b))
     }
 
     fn read_block(&self, blk: u64) -> KResult<BlockBuf> {
@@ -1698,6 +1720,17 @@ impl Ext4Inode {
         self.dentries.write().remove(name);
     }
 
+    /// Remove `name` from the dentry cache when `dir_complete` is true (absence already
+    /// proves ENOENT with zero heap allocation), else record a negative `None` entry.
+    #[inline]
+    fn dentry_remove_or_neg(&self, name: &[u8]) {
+        if self.dir_complete.load(Ordering::Acquire) {
+            self.dentries.write().remove(name);
+        } else {
+            self.dentry_set(name, None);
+        }
+    }
+
     fn resolve_block_from(&self, flags: u32, i_block: &[u8; 60], lblock: u32) -> KResult<Option<u64>> {
         Ok(self.resolve_run_from(flags, i_block, lblock, 1)?.map(|(p, _)| p))
     }
@@ -2054,21 +2087,26 @@ impl Ext4Inode {
         let nblks = meta.size.div_ceil(bs);
         for lblk in 0..nblks {
             let Some(pblk) = self.resolve_block_from(meta.flags, &meta.i_block, lblk as u32)? else { continue };
-            let b = self.fs.read_block(pblk)?;
-            let mut off = 0usize;
-            let mut prev: Option<usize> = None;
-            while off + 8 <= b.len() {
-                let ino = u32_le(&b, off);
-                let rec_len = u16_le(&b, off + 4) as usize;
-                let name_len = b[off + 6] as usize;
-                if rec_len < 8 || off + rec_len > b.len() { break; }
-                if ino != 0 && name_len == target.len() && off + 8 + name_len <= b.len() {
-                    if &b[off + 8..off + 8 + name_len] == target {
-                        return Ok(Some((ino, pblk, off, prev)));
+            let hit = self.fs.with_block_read(pblk, |b| {
+                let mut off = 0usize;
+                let mut prev: Option<usize> = None;
+                while off + 8 <= b.len() {
+                    let ino = u32_le(b, off);
+                    let rec_len = u16_le(b, off + 4) as usize;
+                    let name_len = b[off + 6] as usize;
+                    if rec_len < 8 || off + rec_len > b.len() { break; }
+                    if ino != 0 && name_len == target.len() && off + 8 + name_len <= b.len() {
+                        if &b[off + 8..off + 8 + name_len] == target {
+                            return Some((ino, pblk, off, prev));
+                        }
                     }
+                    prev = Some(off);
+                    off += rec_len;
                 }
-                prev = Some(off);
-                off += rec_len;
+                None
+            })?;
+            if hit.is_some() {
+                return Ok(hit);
             }
         }
         Ok(None)
@@ -2563,8 +2601,11 @@ impl Inode for Ext4Inode {
                                     bi += full_blks;
                                 } else {
                                     let take = cur_rem.min(bs - cur_in);
-                                    let mut b = BlockBuf::new_zeroed(bs)?;
-                                    b.as_mut_slice_unique()[cur_in..cur_in + take].copy_from_slice(&chunk[pos..pos + take]);
+                                    let mut b = BlockBuf::new_uninit(bs)?;
+                                    let s = b.as_mut_slice_unique();
+                                    if cur_in > 0 { s[..cur_in].fill(0); }
+                                    s[cur_in..cur_in + take].copy_from_slice(&chunk[pos..pos + take]);
+                                    if cur_in + take < bs { s[cur_in + take..].fill(0); }
                                     self.fs.write_data_block_buf(pblk + bi as u64, b)?;
                                     pos += take;
                                     bi += 1;
@@ -2992,6 +3033,7 @@ impl Inode for Ext4Inode {
             }
 
             let mut parent_meta = self.meta_copy();
+            let prev_parent = (parent_meta.size, parent_meta.nlink, parent_meta.flags, parent_meta.mtime, parent_meta.ctime);
             let ftype = if is_dir { EXT4_FT_DIR } else { EXT4_FT_REG_FILE };
             if let Err(e) = self.dir_add_entry_locked(&mut parent_meta, child_ino, name, ftype) {
                 if let Some(b) = alloc_dir_blk { let _ = self.fs.free_blocks(b, 1); }
@@ -3003,7 +3045,9 @@ impl Inode for Ext4Inode {
             }
             parent_meta.mtime = now;
             parent_meta.ctime = now;
-            self.fs.write_inode_disk(self.ino, &parent_meta)?;
+            if (parent_meta.size, parent_meta.nlink, parent_meta.flags, parent_meta.mtime, parent_meta.ctime) != prev_parent {
+                self.fs.write_inode_disk(self.ino, &parent_meta)?;
+            }
             Ok((child_ino, child_meta, parent_meta))
         })?;
         *self.inner.lock() = parent_meta;
@@ -3153,13 +3197,16 @@ impl Inode for Ext4Inode {
 
             let now = now_sec();
             let mut parent_meta = self.meta_copy();
+            let prev_parent = (parent_meta.nlink, parent_meta.flags, parent_meta.mtime, parent_meta.ctime);
             parent_meta.flags &= !EXT4_INDEX_FL;
             if dir {
                 parent_meta.nlink = parent_meta.nlink.saturating_sub(1);
             }
             parent_meta.mtime = now;
             parent_meta.ctime = now;
-            self.fs.write_inode_disk(self.ino, &parent_meta)?;
+            if (parent_meta.nlink, parent_meta.flags, parent_meta.mtime, parent_meta.ctime) != prev_parent {
+                self.fs.write_inode_disk(self.ino, &parent_meta)?;
+            }
 
             // Update child link count and reclaim extents + inode if nlink drops to 0
             let mut child_meta = child.meta_copy();
@@ -3179,11 +3226,12 @@ impl Inode for Ext4Inode {
         })?;
         *self.inner.lock() = parent_meta;
         *child.inner.lock() = child_meta;
-        self.dentry_set(name, None);
+        self.dentry_remove_or_neg(name);
         let g = self.fs.next_dirty_gen();
         self.dirty_gen.store(g, Ordering::Release);
         child.dirty_gen.store(g, Ordering::Release);
         if unlinked {
+            self.fs.inodes.write().remove(&child.ino);
             child.clear_all_pages();
             child.dir_complete.store(false, Ordering::Release);
             child.dentries.write().clear();
@@ -3307,7 +3355,9 @@ impl Inode for Ext4Inode {
 
             let now = now_sec();
             let mut old_parent_meta = self.meta_copy();
+            let prev_old_parent = (old_parent_meta.size, old_parent_meta.nlink, old_parent_meta.flags, old_parent_meta.mtime, old_parent_meta.ctime);
             let mut new_parent_meta = if same_dir { None } else { Some(nd.meta_copy()) };
+            let prev_new_parent = new_parent_meta.as_ref().map(|m| (m.size, m.nlink, m.flags, m.mtime, m.ctime));
 
             // Fast path: same-directory rename to a non-existent name that fits in the existing dirent slot
             let mut renamed_in_place = false;
@@ -3384,15 +3434,21 @@ impl Inode for Ext4Inode {
             }
             old_parent_meta.mtime = now;
             old_parent_meta.ctime = now;
-            self.fs.write_inode_disk(self.ino, &old_parent_meta)?;
+            if (old_parent_meta.size, old_parent_meta.nlink, old_parent_meta.flags, old_parent_meta.mtime, old_parent_meta.ctime) != prev_old_parent {
+                self.fs.write_inode_disk(self.ino, &old_parent_meta)?;
+            }
             if let Some(ref mut npm) = new_parent_meta {
                 npm.mtime = now;
                 npm.ctime = now;
-                self.fs.write_inode_disk(nd.ino, npm)?;
+                if Some((npm.size, npm.nlink, npm.flags, npm.mtime, npm.ctime)) != prev_new_parent {
+                    self.fs.write_inode_disk(nd.ino, npm)?;
+                }
             }
 
-            src_meta.ctime = now;
-            self.fs.write_inode_disk(src_ino, &src_meta)?;
+            if src_meta.ctime != now {
+                src_meta.ctime = now;
+                self.fs.write_inode_disk(src_ino, &src_meta)?;
+            }
 
             // 5. Decrement / reclaim replaced destination inode if any
             if let Some((ref dst, ref mut dst_meta, dst_is_dir, ref mut unlinked)) = dst_info {
@@ -3421,7 +3477,7 @@ impl Inode for Ext4Inode {
                 *nd.inner.lock() = npm;
             }
             *src.inner.lock() = src_meta;
-            self.dentry_set(old, None);
+            self.dentry_remove_or_neg(old);
             nd.dentry_set(new, Some(src_ino));
             if src_is_dir && !same_dir {
                 src.dentry_remove(b"..");
@@ -3434,6 +3490,7 @@ impl Inode for Ext4Inode {
                 *dst.inner.lock() = dst_meta;
                 dst.dirty_gen.store(g, Ordering::Release);
                 if unlinked {
+                    self.fs.inodes.write().remove(&dst.ino);
                     dst.clear_all_pages();
                     dst.dir_complete.store(false, Ordering::Release);
                     dst.dentries.write().clear();
