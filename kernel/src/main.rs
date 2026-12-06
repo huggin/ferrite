@@ -7,6 +7,7 @@ extern crate alloc;
 #[macro_use]
 mod console;
 mod arch;
+mod drm;
 mod blk;
 mod bootinfo;
 mod errno;
@@ -99,6 +100,8 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     syscall::fs::set_devtmpfs(devdir.clone());
     sysfs::init();
     pci::sysfs(&sysfs::root());
+    fb::sysfs();
+    drm::init();
     console::port80(0x50);
     nv_rs::probe();
     nvme::init();

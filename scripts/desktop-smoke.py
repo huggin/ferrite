@@ -2,9 +2,9 @@
 """Arch disk root + Sway desktop on ferrite, end to end in QEMU.
 
 Boots ferrite with root= on an image from `scripts/mkrootfs.sh -i` (Bochs
-/dev/fb0, USB keyboard and mouse on xHCI, user networking), then:
+framebuffer under /dev/dri/card0, USB keyboard and mouse on xHCI, user networking), then:
   1. console: gcc, cargo, python, pacman, git, curl over HTTPS
-  2. `desktop`: Sway + fbbridge on /dev/fb0; real USB keystrokes (QMP
+  2. `desktop`: Sway on /dev/dri/card0 + inputbridge; real USB keystrokes (QMP
      send-key) open a terminal and type into it, USB mouse motion and clicks
      move focus; screenshots go to build/desktop-*.png
   3. Super+Shift+E exits Sway; the text console must come back, and the
@@ -118,7 +118,7 @@ try:
     run("cd /tmp && cargo new -q hello && cd hello && cargo run -q 2>&1 | sed 's/^/CARGO_OK /'; cd /root", r"CARGO_OK Hello", 300) or fails.append("cargo")
     run("python3 -c 'import sys,sqlite3,ssl; print(\"PY_OK\", sys.version.split()[0])'", r"PY_OK 3", 60) or fails.append("python")
     run("echo PKGS $(pacman -Q | wc -l)", r"PKGS \d{3}", 60) or fails.append("pacman")
-    run("echo nameserver 10.0.2.3 > /etc/resolv.conf; curl -sI https://archlinux.org | head -1 | sed 's/^/CURL_OK /'", r"CURL_OK HTTP", 60) or fails.append("curl https")
+    run("curl -sI https://archlinux.org | head -1 | sed 's/^/CURL_OK /'", r"CURL_OK HTTP", 60) or fails.append("curl https")
     run("git ls-remote https://gitlab.archlinux.org/pacman/pacman.git HEAD | sed 's/^/GIT_OK /'", r"GIT_OK [0-9a-f]{40}", 90) or fails.append("git https")
 
     # 2. desktop
@@ -141,7 +141,7 @@ try:
     out = buf.decode(errors="replace")
     "typed-in-foot" in out or fails.append("typing into foot did not reach the terminal")
     re.search(r"^[1-9]\d*\r?$", out, re.M) or fails.append("fastfetch typed into the clicked terminal did not run")
-    run("cat $XDG_RUNTIME_DIR/sway.log /run/user/0/sway.log 2>/dev/null | grep -E 'fbbridge|error' | head -5; echo LOGDONE", r"LOGDONE", 15)
+    run("cat $XDG_RUNTIME_DIR/sway.log /run/user/0/sway.log 2>/dev/null | grep -E 'inputbridge|ERROR' | head -5; echo LOGDONE", r"LOGDONE", 15)
     print(re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", buf.decode(errors="replace"))[-1500:])
 finally:
     try:
@@ -150,5 +150,5 @@ finally:
         qemu.kill()
     qemu.wait(10)
 
-print("FAIL: " + "; ".join(fails) if fails else "PASS: Arch disk root (gcc, cargo, python, pacman, curl/git HTTPS) + Sway on /dev/fb0 with USB keyboard and mouse")
+print("FAIL: " + "; ".join(fails) if fails else "PASS: Arch disk root (gcc, cargo, python, pacman, curl/git HTTPS) + Sway on /dev/dri/card0 with USB keyboard and mouse")
 sys.exit(1 if fails else 0)

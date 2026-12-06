@@ -657,8 +657,55 @@ fn recvmsg(fd: i32, mh: u64, flags: u32) -> KResult<usize> {
     Ok(if flags & MSG_TRUNC != 0 && r.msg_len > 0 { r.msg_len } else { r.n })
 }
 
+/// NETLINK_KOBJECT_UEVENT socket that never delivers: devices are fixed at
+/// boot, so there are no hotplug events, but libudev's monitor (wlroots,
+/// libinput) needs one it can bind, filter and poll.
+pub struct Uevent { ino: u64, wq: WaitQueue }
+impl Inode for Uevent {
+    fn stat(&self) -> Stat { Stat { dev: 8, ino: self.ino, mode: 0o140777, nlink: 1, ..Default::default() } }
+    fn seekable(&self) -> bool { false }
+    fn poll(&self, _f: &File) -> u32 { POLLOUT }
+    fn wait_queue(&self) -> Option<&WaitQueue> { Some(&self.wq) }
+    fn as_any(&self) -> &dyn Any { self }
+}
+const AF_NETLINK: u64 = 16;
+
+fn uevent(nr: u64, a: [u64; 6], f: &File, s: &Uevent) -> KResult<i64> {
+    match nr {
+        49 | 42 | 48 | 54 => Ok(0), // bind, connect, shutdown, setsockopt (filters, buffer sizes)
+        51 | 52 => { // getsockname, getpeername: sockaddr_nl { AF_NETLINK, pid, groups }
+            let mut sa = [0u8; 12];
+            sa[..2].copy_from_slice(&(AF_NETLINK as u16).to_ne_bytes());
+            if nr == 51 { sa[4..8].copy_from_slice(&(crate::task::current().proc.pid as u32).to_ne_bytes()); }
+            let len: u32 = uaccess::read(a[2])?;
+            uaccess::copy_to_user(a[1], &sa[..(len as usize).min(12)])?;
+            uaccess::write(a[2], &12u32)?;
+            Ok(0)
+        }
+        55 => { uaccess::write(a[3], &212_992i32)?; uaccess::write(a[4], &4u32)?; Ok(0) } // getsockopt
+        44 | 46 => Err(EPERM),
+        45 | 47 | 299 => {
+            if f.nonblock() || a[3] as u32 & MSG_DONTWAIT != 0 { return Err(EAGAIN) }
+            wait_until(&[&s.wq], None, || None::<()>)?;
+            Err(EAGAIN)
+        }
+        _ => Err(EOPNOTSUPP),
+    }
+}
+
 pub fn dispatch(nr: u64, a: [u64; 6]) -> KResult<i64> {
     let fd = a[0] as i32;
+    if nr == 41 && a[0] == AF_NETLINK {
+        if a[2] != 15 { return Err(EPROTONOSUPPORT) } // NETLINK_KOBJECT_UEVENT only
+        let ty = a[1] as u32;
+        let f = File::new(Arc::new(Uevent { ino: crate::fs::alloc_ino(), wq: WaitQueue::new() }), O_RDWR | if ty & SOCK_NONBLOCK != 0 { O_NONBLOCK } else { 0 }, b"socket:[netlink]".to_vec())?;
+        return Ok(current().fdt().lock().alloc(f, ty & SOCK_CLOEXEC != 0)? as i64);
+    }
+    if nr != 41 && nr != 53 {
+        if let Ok(f) = crate::syscall::fs::file(fd) {
+            if let Some(s) = f.inode.as_any().downcast_ref::<Uevent>() { return uevent(nr, a, &f, s) }
+        }
+    }
     if nr == 41 && (a[0] == crate::inet::AF_INET as u64 || a[0] == crate::inet::AF_INET6 as u64) {
         let ty = a[1] as u32;
         if ty & !(0xf | SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 { return Err(EINVAL) }

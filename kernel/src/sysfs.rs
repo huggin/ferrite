@@ -5,7 +5,7 @@ use crate::fs::{Inode, IoSrc, S_IFDIR, S_IFREG, tmpfs::TmpDir};
 
 static ROOT: crate::sync::Once<Arc<TmpDir>> = crate::sync::Once::new();
 
-fn put_file(dir: &Arc<dyn Inode>, name: &[u8], data: &[u8]) {
+pub fn put_file(dir: &Arc<dyn Inode>, name: &[u8], data: &[u8]) {
     if let Ok(f) = dir.create(name, S_IFREG | 0o444, 0) {
         let _ = f.write_at(0, &IoSrc::K(data), None);
     }
@@ -42,3 +42,12 @@ pub fn init() {
 }
 
 pub fn root() -> Arc<dyn Inode> { ROOT.get().clone() }
+
+/// The directory at `path` under /sys (components split on '/'), created as needed.
+pub fn mkdirs(path: &str) -> Arc<dyn Inode> {
+    let mut d = root();
+    for c in path.split('/').filter(|c| !c.is_empty()) {
+        d = d.lookup(c.as_bytes()).or_else(|_| d.create(c.as_bytes(), S_IFDIR | 0o755, 0)).unwrap();
+    }
+    d
+}

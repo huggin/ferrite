@@ -212,6 +212,20 @@ impl Inode for FbState {
     fn as_any(&self) -> &dyn Any { self }
 }
 
+/// The firmware framebuffer for a DRM driver to present into:
+/// (kernel virtual address, width, height, stride in bytes), XRGB8888.
+pub fn scanout() -> Option<(u64, u32, u32, u32)> {
+    FB.try_get().map(|f| (f.va, f.width, f.height, f.stride_bytes))
+}
+
+/// /sys/class/graphics/fb0/virtual_size ("W,H"), as on Linux.
+pub fn sysfs() {
+    if let Some(f) = FB.try_get() {
+        let d = crate::sysfs::mkdirs("class/graphics/fb0");
+        crate::sysfs::put_file(&d, b"virtual_size", alloc::format!("{},{}\n", f.width, f.height).as_bytes());
+    }
+}
+
 // ---- Full VT102 / `TERM=linux` framebuffer console (`fbcon`) ----
 const FBC_BG: u32 = 0x0011_111b; // Catppuccin Mocha Crust
 const FBC_FG: u32 = 0x00cd_d6f4; // Catppuccin Mocha Text

@@ -1,13 +1,13 @@
 #!/bin/sh
-# desktop: Sway on ferrite's framebuffer. Sway draws a headless output with its
-# CPU renderer (pixman); fbbridge (started from the Sway config) shows it on
-# /dev/fb0 and feeds Sway the USB keyboard and mouse. Super+Shift+E exits back
-# to the text console.
+# desktop: Sway on ferrite's display. Sway's DRM backend drives /dev/dri/card0
+# (the kernel's KMS driver on the firmware framebuffer) with its CPU renderer
+# (pixman); inputbridge (started from the Sway config) feeds it the USB keyboard
+# and mouse. Super+Shift+E exits back to the text console.
 set -e
-SIZE=$(fbbridge --size)
+W=$(cut -d, -f1 /sys/class/graphics/fb0/virtual_size)
 export XDG_RUNTIME_DIR=/run/user/$(id -u) XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=sway
 mkdir -p -m 700 "$XDG_RUNTIME_DIR"
-SCALE=1; [ "${SIZE%x*}" -ge 3200 ] && SCALE=2
-printf 'output HEADLESS-1 mode %s scale %s\n' "$SIZE" "$SCALE" > /tmp/sway-output.conf
-export WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1
+SCALE=1; [ "$W" -ge 3200 ] && SCALE=2
+printf 'output * scale %s\n' "$SCALE" > /tmp/sway-output.conf
+export WLR_BACKENDS=drm WLR_DRM_DEVICES=/dev/dri/card0 WLR_RENDERER=pixman LIBSEAT_BACKEND=noop
 exec sway "$@" 2>"$XDG_RUNTIME_DIR/sway.log"
