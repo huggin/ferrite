@@ -1659,8 +1659,8 @@ impl Inode for NvDrmFile {
                 Ok(0)
             }
             0x40..=0x5f => self.nvidia_ioctl(nr, b),
-            0xC0..=0xCA => self.syncobjs.ioctl(nr, b),
-            0xCE => Err(EOPNOTSUPP), // DRM_IOCTL_SYNCOBJ_EVENTFD
+            0xBF..=0xC5 | 0xCA..=0xCD => self.syncobjs.ioctl(nr, b),
+            0xC6..=0xC9 | 0xCF => Err(EOPNOTSUPP), // MODE_*_LEASE / SYNCOBJ_EVENTFD
             _ => self.mode_ioctl(nr, b),
         };
         r?;

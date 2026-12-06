@@ -295,26 +295,27 @@ impl SyncObjTable {
         h
     }
 
-    /// Dispatch `DRM_IOCTL_SYNCOBJ_*` (`nr = 0xC0..=0xCA`).
+    /// Dispatch `DRM_IOCTL_SYNCOBJ_*` (`nr = 0xBF..=0xC5 | 0xCA..=0xCD`).
     pub fn ioctl(&self, nr: u32, b: &mut [u8]) -> KResult<i64> {
         let g32 = |o: usize| u32::from_ne_bytes(b[o..o + 4].try_into().unwrap());
         let g64 = |o: usize| u64::from_ne_bytes(b[o..o + 8].try_into().unwrap());
         let p32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_ne_bytes());
         match nr {
-            0xC0 => { // SYNCOBJ_CREATE { u32 handle; u32 flags; }
+            0xBF => { // DRM_IOCTL_SYNCOBJ_CREATE { u32 handle; u32 flags; }
                 let flags = g32(4);
                 let h = self.insert(SyncObj::new((flags & 1) != 0));
                 p32(b, 0, h);
             }
-            0xC1 => { // SYNCOBJ_DESTROY { u32 handle; u32 pad; }
+            0xC0 => { // DRM_IOCTL_SYNCOBJ_DESTROY { u32 handle; u32 pad; }
                 self.map.lock().remove(&g32(0)).ok_or(ENOENT)?;
             }
-            0xC2 => { // SYNCOBJ_HANDLE_TO_FD { u32 handle; u32 flags; s32 fd; u32 pad; }
+            0xC1 => { // DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD { u32 handle; u32 flags; s32 fd; u32 pad; [u64 point;] }
                 let obj = self.get(g32(0))?;
                 let flags = g32(4);
+                let point = if (flags & 2) != 0 && b.len() >= 24 { g64(16) } else { 0 };
                 let fd = if (flags & 1) != 0 {
                     // DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE
-                    let fence = obj.find_fence(0).unwrap_or_else(|| DrmFence::new(true));
+                    let fence = obj.find_fence(point).unwrap_or_else(|| DrmFence::new(true));
                     SyncFile::create_fd(fence, true)?
                 } else {
                     let f = File::new(Arc::new(SyncObjFile { obj, ino: alloc_ino() }), O_RDWR, b"anon_inode:syncobj".to_vec())?;
@@ -322,24 +323,25 @@ impl SyncObjTable {
                 };
                 p32(b, 8, fd as u32);
             }
-            0xC3 => { // SYNCOBJ_FD_TO_HANDLE { s32 fd; u32 flags; u32 handle; u32 pad; }
-                let fd = g32(0) as i32;
+            0xC2 => { // DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE { u32 handle; u32 flags; s32 fd; u32 pad; [u64 point;] }
+                let handle = g32(0);
                 let flags = g32(4);
+                let fd = g32(8) as i32;
+                let point = if (flags & 2) != 0 && b.len() >= 24 { g64(16) } else { 0 };
                 let h = if (flags & 1) != 0 {
                     // DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE
                     let fence = SyncFile::from_fd(fd)?;
-                    let handle = g32(8);
                     let obj = self.get(handle)?;
-                    obj.add_point(0, fence);
+                    obj.add_point(point, fence);
                     handle
                 } else {
                     let f = crate::syscall::fs::file(fd)?;
                     let obj = f.inode.as_any().downcast_ref::<SyncObjFile>().ok_or(EINVAL)?.obj.clone();
                     self.insert(obj)
                 };
-                p32(b, 8, h);
+                p32(b, 0, h);
             }
-            0xC4 => { // SYNCOBJ_WAIT { u64 handles; s64 timeout_nsec; u32 count_handles; u32 flags; u32 first_signaled; u32 pad; }
+            0xC3 => { // DRM_IOCTL_SYNCOBJ_WAIT { u64 handles; s64 timeout_nsec; u32 count_handles; u32 flags; u32 first_signaled; u32 pad; [u64 deadline_nsec;] }
                 let h_ptr = g64(0);
                 let timeout = g64(8) as i64;
                 let count = g32(16) as usize;
@@ -354,7 +356,7 @@ impl SyncObjTable {
                 let first = wait_syncobjs(&objs, None, timeout, flags)?;
                 p32(b, 24, first);
             }
-            0xC5 => { // SYNCOBJ_RESET { u64 handles; u32 count_handles; u32 pad; }
+            0xC4 => { // DRM_IOCTL_SYNCOBJ_RESET { u64 handles; u32 count_handles; u32 pad; }
                 let count = g32(8) as usize;
                 if count > 1024 { return Err(EINVAL) }
                 let mut hbytes = alloc::vec![0u8; count * 4];
@@ -363,7 +365,7 @@ impl SyncObjTable {
                     self.get(u32::from_ne_bytes(c.try_into().unwrap()))?.reset();
                 }
             }
-            0xC6 => { // SYNCOBJ_SIGNAL { u64 handles; u32 count_handles; u32 pad; }
+            0xC5 => { // DRM_IOCTL_SYNCOBJ_SIGNAL { u64 handles; u32 count_handles; u32 pad; }
                 let count = g32(8) as usize;
                 if count > 1024 { return Err(EINVAL) }
                 let mut hbytes = alloc::vec![0u8; count * 4];
@@ -372,7 +374,7 @@ impl SyncObjTable {
                     self.get(u32::from_ne_bytes(c.try_into().unwrap()))?.signal_point(0);
                 }
             }
-            0xC7 => { // SYNCOBJ_TIMELINE_WAIT { u64 handles; u64 points; s64 timeout_nsec; u32 count_handles; u32 flags; u32 first_signaled; u32 pad; }
+            0xCA => { // DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT { u64 handles; u64 points; s64 timeout_nsec; u32 count_handles; u32 flags; u32 first_signaled; u32 pad; [u64 deadline_nsec;] }
                 let h_ptr = g64(0);
                 let p_ptr = g64(8);
                 let timeout = g64(16) as i64;
@@ -392,7 +394,7 @@ impl SyncObjTable {
                 let first = wait_syncobjs(&objs, Some(&pts), timeout, flags)?;
                 p32(b, 32, first);
             }
-            0xC8 => { // SYNCOBJ_QUERY { u64 handles; u64 points; u32 handle_count; u32 flags; }
+            0xCB => { // DRM_IOCTL_SYNCOBJ_QUERY { u64 handles; u64 points; u32 handle_count; u32 flags; }
                 let count = g32(16) as usize;
                 let flags = g32(20);
                 if count > 1024 { return Err(EINVAL) }
@@ -406,7 +408,7 @@ impl SyncObjTable {
                 }
                 uaccess::copy_to_user(g64(8), &out)?;
             }
-            0xC9 => { // SYNCOBJ_TRANSFER { u32 src_handle; u32 dst_handle; u64 src_point; u64 dst_point; u32 flags; u32 pad; }
+            0xCC => { // DRM_IOCTL_SYNCOBJ_TRANSFER { u32 src_handle; u32 dst_handle; u64 src_point; u64 dst_point; u32 flags; u32 pad; }
                 let src = self.get(g32(0))?;
                 let dst = self.get(g32(4))?;
                 let src_pt = g64(8);
@@ -414,7 +416,7 @@ impl SyncObjTable {
                 let fence = src.find_fence(src_pt).unwrap_or_else(|| DrmFence::new(true));
                 dst.add_point(dst_pt, fence);
             }
-            0xCA => { // SYNCOBJ_TIMELINE_SIGNAL { u64 handles; u64 points; u32 count_handles; u32 flags; }
+            0xCD => { // DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL { u64 handles; u64 points; u32 count_handles; u32 flags; }
                 let count = g32(16) as usize;
                 if count > 1024 { return Err(EINVAL) }
                 let mut hbytes = alloc::vec![0u8; count * 4];

@@ -715,7 +715,8 @@ impl Inode for DrmFile {
                 put32(&mut b, 0, self.add_handle(bo));
                 Ok(0)
             }
-            0xC0..=0xCA => self.syncobjs.ioctl(nr, &mut b),
+            0xBF..=0xC5 | 0xCA..=0xCD => self.syncobjs.ioctl(nr, &mut b),
+            0xC6..=0xC9 | 0xCF => Err(EOPNOTSUPP), // MODE_*_LEASE / SYNCOBJ_EVENTFD
             _ => self.mode_ioctl(f, nr, &mut b),
         };
         r?;
