@@ -32,6 +32,14 @@ fi
     lsusb 2>/dev/null || true
     echo "=== input ==="
     ls -la /dev/input 2>/dev/null || true
+    echo "=== nvidia/drm ==="
+    ls -la /dev/nvidia* /dev/dri/* 2>/dev/null || true
+    if [ -e /dev/nvidia0 ]; then
+      echo "=== nvidia-smi ==="
+      timeout 8 nvidia-smi 2>&1 || true
+      echo "=== vulkaninfo ==="
+      VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json timeout 8 vulkaninfo --summary 2>&1 || true
+    fi
   } > /var/log/ferrite-boot.log 2>&1
   sync
   # a test boot entry (the RTX 5090 GSP boot test) only wants this log: power off
@@ -63,10 +71,18 @@ if [ -n "$DEF_LINE" ] && command -v chroot >/dev/null 2>&1; then
   DEF_HOME=${DEF_LINE#*:}
   mkdir -p -m 700 /run/user/1000
   chown 1000:1000 /run/user/1000
+  if grep -qw ferrite.desktop /proc/cmdline && ! grep -qw ferrite.poweroff /proc/cmdline; then
+    setsid -c chroot --userspec="$DEF_USER:$DEF_USER" / \
+      env HOME="$DEF_HOME" USER="$DEF_USER" LOGNAME="$DEF_USER" TERM=linux LANG=en_US.UTF-8 \
+      PATH="$DEF_HOME/.local/bin:$DEF_HOME/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/bin" \
+      /usr/local/bin/desktop </dev/ttyS0 >/var/log/ferrite-desktop.log 2>&1 || true
+    cp /run/user/1000/sway.log /var/log/ferrite-sway.log 2>/dev/null || true
+    sync
+  fi
   while :; do
     setsid -c chroot --userspec="$DEF_USER:$DEF_USER" / \
       env HOME="$DEF_HOME" USER="$DEF_USER" LOGNAME="$DEF_USER" TERM=linux LANG=en_US.UTF-8 \
-      PATH="$DEF_HOME/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/bin" \
+      PATH="$DEF_HOME/.local/bin:$DEF_HOME/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/bin" \
       /usr/bin/zsh -c "cd '$DEF_HOME' && exec /usr/bin/zsh -l" </dev/ttyS0 >/dev/ttyS0 2>&1
     sleep 1
   done

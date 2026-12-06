@@ -107,10 +107,16 @@ fn load_options() -> Option<String> {
 /// CloseProtocol after ExitBootServices.
 fn prepare() -> Result<Prepared, String> {
     // --- files from the volume the loader was loaded from (LoadedImage -> SimpleFileSystem)
+    let boot_opts = load_options();
     let mut sfs = boot::get_image_file_system(boot::image_handle()).map_err(|e| alloc::format!("no file system on the boot volume: {e:?}"))?;
     let mut root = sfs.open_volume().map_err(|e| alloc::format!("open_volume: {e:?}"))?;
-    let kernel = read_file(&mut root, KERNEL_PATH)?.ok_or_else(|| alloc::format!("{KERNEL_PATH} not found"))?;
-    println!("ferrite-loader: read {} ({} bytes)", KERNEL_PATH, kernel.len());
+    let custom_kpath = boot_opts.as_deref()
+        .and_then(|o| o.split_ascii_whitespace().find_map(|t| t.strip_prefix("ferrite.kernel=")))
+        .filter(|n| !n.is_empty() && !n.contains('/') && !n.contains('\\') && !n.contains(".."))
+        .and_then(|n| uefi::CString16::try_from(alloc::format!("\\EFI\\ferrite\\{n}").as_str()).ok());
+    let kpath: &CStr16 = custom_kpath.as_deref().unwrap_or(KERNEL_PATH);
+    let kernel = read_file(&mut root, kpath)?.ok_or_else(|| alloc::format!("{kpath} not found"))?;
+    println!("ferrite-loader: read {} ({} bytes)", kpath, kernel.len());
     // initramfs.cpio.zst wins over initramfs.cpio when both are present
     let t = Timer::start();
     let (initrd, compressed) = match read_file(&mut root, INITRD_ZST_PATH)? {
@@ -166,7 +172,7 @@ fn prepare() -> Result<Prepared, String> {
 
     // --- command line: the boot manager's options, else cmdline.txt (whitespace-trimmed), + efifb=...
     let mut cmdline = String::new();
-    if let Some(o) = load_options() {
+    if let Some(o) = boot_opts {
         println!("ferrite-loader: using the boot entry's options instead of {}", CMDLINE_PATH);
         cmdline.push_str(o.trim());
     } else if let Some(c) = &cmdline_file {
