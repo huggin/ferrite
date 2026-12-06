@@ -128,6 +128,16 @@ impl Journal {
         self.write_fs_block(p, src)
     }
 
+    fn write_jblk_fua(&self, jblk: u32, src: &[u8]) -> KResult<()> {
+        let p = self.map_jblk(jblk)?;
+        let dev_bs = self.dev.block_size() as u64;
+        let byte_off = p * self.block_size as u64;
+        if byte_off % dev_bs != 0 || (src.len() as u64) % dev_bs != 0 {
+            return Err(EIO);
+        }
+        self.dev.write_blocks_fua(byte_off / dev_bs, src)
+    }
+
     #[inline]
     pub fn is_journaled(&self, fs_blk: u64) -> bool {
         self.journaled_blks.contains(&fs_blk)
@@ -451,14 +461,14 @@ impl Journal {
         // 2. Barrier #1: ensure all data blocks + descriptor + payload blocks are durable
         { let _f = crate::prof::span(crate::prof::P::Jbd2Flush); self.dev.flush()?; }
 
-        // 3. Write commit block + Barrier #2: transaction is now atomic & recoverable
+        // 3. Write commit block with FUA (Force Unit Access): commits atomically
+        //    to durable media in a single NVMe command (saves a full FLUSH barrier).
         desc_buf.fill(0);
         put_be32(&mut desc_buf, 0, JBD2_MAGIC);
         put_be32(&mut desc_buf, 4, JBD2_COMMIT_BLOCK);
         put_be32(&mut desc_buf, 8, seq);
-        self.write_jblk(cursor, &desc_buf)?;
+        self.write_jblk_fua(cursor, &desc_buf)?;
         cursor = self.next_jblk(cursor);
-        { let _f = crate::prof::span(crate::prof::P::Jbd2Flush); self.dev.flush()?; }
 
         self.sequence = seq.wrapping_add(1);
         if self.sequence == 0 { self.sequence = 1; }

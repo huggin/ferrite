@@ -371,17 +371,18 @@ struct NvmeNamespace {
 }
 
 impl NvmeNamespace {
-    fn do_io(&self, opcode: u8, lba: u64, out: Option<&[u8]>, mut inp: Option<&mut [u8]>) -> KResult<()> {
+    fn do_io(&self, opcode: u8, lba: u64, out: Option<&[u8]>, mut inp: Option<&mut [u8]>, fua: bool) -> KResult<()> {
         let bs = self.block_size as usize;
         let len = out.map_or_else(|| inp.as_ref().map_or(0, |b| b.len()), |b| b.len());
         if len == 0 || len % bs != 0 { return Err(EINVAL) }
         let max_blks = (self.ctrl.max_transfer.min(DMA_BYTES) / bs).max(1);
         let qidx = gdt::cpu_id_safe() as usize % self.ctrl.io_queues.len();
+        let fua_bit = if fua { 1u32 << 30 } else { 0 };
         let mut off = 0usize;
         while off < len {
             let nblks = ((len - off) / bs).min(max_blks);
             let (bytes, cur) = (nblks * bs, lba + (off / bs) as u64);
-            let sqe = Sqe { cdw0: opcode as u32, nsid: self.nsid, cdw10: cur as u32, cdw11: (cur >> 32) as u32, cdw12: nblks as u32 - 1, ..Default::default() };
+            let sqe = Sqe { cdw0: opcode as u32, nsid: self.nsid, cdw10: cur as u32, cdw11: (cur >> 32) as u32, cdw12: (nblks as u32 - 1) | fua_bit, ..Default::default() };
             let chunk_out = out.map(|b| &b[off..off + bytes]);
             let chunk_in = inp.as_mut().map(|b| &mut b[off..off + bytes]);
             self.ctrl.run(qidx, sqe, chunk_out, chunk_in)?;
@@ -397,12 +398,17 @@ impl BlockDevice for NvmeNamespace {
     fn num_blocks(&self) -> u64 { self.num_blocks }
     fn read_blocks(&self, lba: u64, buf: &mut [u8]) -> KResult<()> {
         let _ps = crate::prof::span(crate::prof::P::NvmeRead);
-        self.do_io(NVM_READ, lba, None, Some(buf))
+        self.do_io(NVM_READ, lba, None, Some(buf), false)
     }
     /// Refused in `QueueRing::submit` outside the write grant.
     fn write_blocks(&self, lba: u64, buf: &[u8]) -> KResult<()> {
         let _ps = crate::prof::span(crate::prof::P::NvmeWrite);
-        self.do_io(NVM_WRITE, lba, Some(buf), None)
+        self.do_io(NVM_WRITE, lba, Some(buf), None, false)
+    }
+    /// Write with NVMe FUA (Force Unit Access, CDW12 bit 30 — permitted by `policy`).
+    fn write_blocks_fua(&self, lba: u64, buf: &[u8]) -> KResult<()> {
+        let _ps = crate::prof::span(crate::prof::P::NvmeWrite);
+        self.do_io(NVM_WRITE, lba, Some(buf), None, true)
     }
     fn flush(&self) -> KResult<()> {
         let _ps = crate::prof::span(crate::prof::P::NvmeFlush);

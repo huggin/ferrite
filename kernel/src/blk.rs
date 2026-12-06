@@ -21,6 +21,11 @@ pub trait BlockDevice: Send + Sync {
     fn num_blocks(&self) -> u64;
     fn read_blocks(&self, lba: u64, buf: &mut [u8]) -> KResult<()>;
     fn write_blocks(&self, lba: u64, buf: &[u8]) -> KResult<()>;
+    /// Write blocks with Force Unit Access (durable on media before completion).
+    fn write_blocks_fua(&self, lba: u64, buf: &[u8]) -> KResult<()> {
+        self.write_blocks(lba, buf)?;
+        self.flush()
+    }
     /// Flush volatile device write caches to durable storage.
     fn flush(&self) -> KResult<()> { Ok(()) }
     /// Whether `count` blocks from `lba` may be written (NVMe: the write grant).
@@ -63,6 +68,11 @@ impl BlockDevice for PartDev {
         if buf.is_empty() { return Ok(()); }
         let phys = self.check_range(lba, buf.len())?;
         self.parent.write_blocks(phys, buf)
+    }
+    fn write_blocks_fua(&self, lba: u64, buf: &[u8]) -> KResult<()> {
+        if buf.is_empty() { return Ok(()); }
+        let phys = self.check_range(lba, buf.len())?;
+        self.parent.write_blocks_fua(phys, buf)
     }
     fn flush(&self) -> KResult<()> { self.parent.flush() }
     fn writable(&self, lba: u64, count: u64) -> bool {

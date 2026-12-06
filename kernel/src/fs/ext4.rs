@@ -125,6 +125,33 @@ impl Drop for BlockBuf {
     }
 }
 
+/// Uninitialized contiguous physical-page staging buffer (up to 256 KiB) for
+/// NVMe/user I/O where every byte is overwritten before reading (skips `rep stosb`).
+struct RawChunk {
+    pfn: usize,
+    order: usize,
+    len: usize,
+}
+
+impl RawChunk {
+    fn new(len: usize) -> KResult<Self> {
+        let pages = len.div_ceil(4096).max(1);
+        let order = pages.next_power_of_two().trailing_zeros() as usize;
+        let pfn = frame::alloc_pages(order).ok_or(ENOMEM)?;
+        Ok(Self { pfn, order, len })
+    }
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { core::slice::from_raw_parts_mut(p2v((self.pfn as u64) << 12) as *mut u8, self.len) }
+    }
+}
+
+impl Drop for RawChunk {
+    fn drop(&mut self) {
+        frame::free_pages(self.pfn, self.order);
+    }
+}
+
 #[derive(Default)]
 struct BlockCache {
     map: BTreeMap<u64, BlockBuf>,
@@ -2019,7 +2046,16 @@ impl Inode for Ext4Inode {
 
         let bs = self.fs.block_size;
         let max_io_blks = ((256 * 1024) / bs).max(1) as u32;
-        let mut kbuf = vec![0u8; total.min(256 * 1024)];
+        let mut stack_buf = core::mem::MaybeUninit::<[u8; 4096]>::uninit();
+        let mut heap_chunk: Option<RawChunk> = if total > 4096 {
+            Some(RawChunk::new(total.min(256 * 1024))?)
+        } else {
+            None
+        };
+        let kbuf: &mut [u8] = match heap_chunk.as_mut() {
+            Some(rc) => rc.as_mut_slice(),
+            None => unsafe { core::slice::from_raw_parts_mut(stack_buf.as_mut_ptr() as *mut u8, total) },
+        };
         let mut written = 0usize;
 
         while written < total {
@@ -2225,14 +2261,22 @@ impl Inode for Ext4Inode {
                             dst[..valid].copy_from_slice(&blk[..valid]);
                         } else if run > 1 {
                             // Cold demand-paging miss: read up to 256 KiB contiguous extent in one NVMe op,
-                            // prepare pfn-backed BlockBufs OUTSIDE cache SpinLock so all CPUs scale cleanly.
+                            // using uninitialized RawChunk (skips 256 KiB zero-fill) and preparing BlockBufs
+                            // OUTSIDE cache SpinLock so all CPUs scale cleanly.
                             let nblks = run as usize;
-                            let mut ra_buf = vec![0u8; nblks * 4096];
-                            if let Err(e) = self.fs.read_bytes_raw(pblk * 4096, &mut ra_buf) {
+                            let mut ra_chunk = match RawChunk::new(nblks * 4096) {
+                                Ok(rc) => rc,
+                                Err(e) => {
+                                    frame::free_pages(pfn, 0);
+                                    return Err(e);
+                                }
+                            };
+                            let ra_buf = ra_chunk.as_mut_slice();
+                            if let Err(e) = self.fs.read_bytes_raw(pblk * 4096, ra_buf) {
                                 frame::free_pages(pfn, 0);
                                 return Err(e);
                             }
-                            self.fs.overlay_dirty_data(pblk, nblks, &mut ra_buf);
+                            self.fs.overlay_dirty_data(pblk, nblks, ra_buf);
                             dst[..valid].copy_from_slice(&ra_buf[..valid]);
                             let mut bufs: Vec<(u64, BlockBuf)> = Vec::with_capacity(nblks);
                             for i in 0..nblks {
