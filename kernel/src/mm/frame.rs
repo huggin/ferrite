@@ -402,13 +402,44 @@ pub fn zero_pages(pfn: usize, n: usize) {
     // ERMS rep stosb: 64-byte full-cache-line zero-fill microcode on Raptor Lake
     unsafe { core::arch::asm!("rep stosb", inout("rdi") p2v((pfn as u64) << 12) => _, inout("rcx") n * PAGE_SIZE => _, in("al") 0u8, options(nostack)) };
 }
+/// Zero a 2 MiB huge page with 256-bit AVX2 non-temporal streaming stores (`vmovntdq`).
+/// Saves and restores `ymm0` on a 32-byte aligned stack slot (without `vzeroupper`,
+/// preserving all user `ymm0..15` state bit-for-bit in non-preemptive kernel context).
+/// Each 64-byte cache line is written in two 32-byte streaming stores, avoiding both
+/// RFO L2-cache eviction and scalar 8-byte `movnti` write-combining stalls.
+#[inline(never)]
+pub fn zero_huge_avx2(pfn: usize) {
+    let start = p2v((pfn as u64) << 12);
+    let end = start + (512 * PAGE_SIZE) as u64;
+    #[repr(C, align(32))]
+    struct YmmSave([u8; 32]);
+    let mut saved = core::mem::MaybeUninit::<YmmSave>::uninit();
+    unsafe {
+        core::arch::asm!(
+            "vmovdqu [{save}], ymm0",
+            "vpxor ymm0, ymm0, ymm0",
+            ".p2align 5",
+            "2:",
+            "vmovntdq [{p}], ymm0",
+            "vmovntdq [{p} + 32], ymm0",
+            "vmovntdq [{p} + 64], ymm0",
+            "vmovntdq [{p} + 96], ymm0",
+            "add {p}, 128",
+            "cmp {p}, {e}",
+            "jb 2b",
+            "sfence",
+            "vmovdqu ymm0, [{save}]",
+            save = in(reg) saved.as_mut_ptr(),
+            p = inout(reg) start => _,
+            e = in(reg) end,
+            options(nostack)
+        );
+    }
+}
 /// A zeroed, naturally aligned 2 MiB block whose 512 pages are refcounted
 /// individually (each starts at 1), so a huge mapping can later be split or
 /// freed page by page. Uses the per-CPU order-9 cache first to avoid global
 /// buddy lock bouncing on multi-threaded THP workloads.
-/// Uses ERMS `rep stosb` (`zero_pages`) instead of scalar `movnti` to avoid
-/// Raptor Lake's 12x write-combining stall cliff when zeroing recently-recycled
-/// hot huge pages whose lines are still resident in L2/L3.
 pub fn alloc_huge() -> Option<usize> {
     let pfn = {
         let mut p = my_pcp().lock();
@@ -424,7 +455,7 @@ pub fn alloc_huge() -> Option<usize> {
         None => BUDDY.lock().alloc(9)?,
     };
     for i in 0..512 { meta(pfn + i).refcount.store(1, Ordering::Relaxed); }
-    zero_pages(pfn, 512);
+    zero_huge_avx2(pfn);
     Some(pfn)
 }
 /// Drop one reference to a 2 MiB block of 512 contiguous pages. When this
