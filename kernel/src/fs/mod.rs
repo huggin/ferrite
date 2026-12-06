@@ -362,7 +362,14 @@ impl FdTable {
 
 // ---------------- namespace ----------------
 
-struct Mount { root: Arc<dyn Inode>, mountpoint: Arc<dyn Inode>, path: Vec<u8>, fstype: &'static str, source: Vec<u8> }
+#[derive(Clone)]
+pub struct Mount {
+    pub root: Arc<dyn Inode>,
+    pub mountpoint: Arc<dyn Inode>,
+    pub path: Vec<u8>,
+    pub fstype: &'static str,
+    pub source: Vec<u8>,
+}
 struct SyncMounts(core::cell::UnsafeCell<Vec<Mount>>);
 unsafe impl Sync for SyncMounts {}
 /// Per-CPU read-biased lock guarding BOTH `MOUNTS` and `tmpfs::TmpDir::entries`.
@@ -381,12 +388,25 @@ pub fn set_root_mount_info(source: &[u8], fstype: &'static str) {
     g.1 = fstype;
 }
 
+pub fn snapshot_init_mounts() -> Vec<Mount> {
+    let _g = VFS_BRLOCK.read();
+    unsafe { (&*MOUNTS.0.get()).clone() }
+}
+
 fn same(a: &Arc<dyn Inode>, b: &Arc<dyn Inode>) -> bool { Arc::as_ptr(a) as *const u8 == Arc::as_ptr(b) as *const u8 }
 
 pub fn mount(path: &[u8], root: Arc<dyn Inode>, fstype: &'static str, source: &[u8]) -> KResult<()> {
     let (mp, canon) = resolve(None, path, true)?;
-    if !mp.is_dir() { return Err(ENOTDIR) }
+    if !mp.is_dir() && fstype != "bind" { return Err(ENOTDIR) }
     if same(&root, &mp) { return Ok(()) }
+    if crate::arch::gdt::current_ptr() != 0 {
+        let mnt_ns = crate::task::current().ns().mnt_ns.clone();
+        if !mnt_ns.is_init {
+            let mut m = mnt_ns.mounts.lock();
+            m.push(Mount { root, mountpoint: mp, path: canon, fstype, source: source.to_vec() });
+            return Ok(());
+        }
+    }
     let _g = VFS_BRLOCK.write();
     let m = unsafe { &mut *MOUNTS.0.get() };
     m.push(Mount { root, mountpoint: mp, path: canon, fstype, source: source.to_vec() });
@@ -395,6 +415,15 @@ pub fn mount(path: &[u8], root: Arc<dyn Inode>, fstype: &'static str, source: &[
 }
 pub fn umount(path: &[u8]) -> KResult<()> {
     let (_, canon) = resolve(None, path, true)?;
+    if crate::arch::gdt::current_ptr() != 0 {
+        let mnt_ns = crate::task::current().ns().mnt_ns.clone();
+        if !mnt_ns.is_init {
+            let mut m = mnt_ns.mounts.lock();
+            let i = m.iter().rposition(|x| x.path == canon).ok_or(EINVAL)?;
+            m.remove(i);
+            return Ok(());
+        }
+    }
     let removed = {
         let _g = VFS_BRLOCK.write();
         let m = unsafe { &mut *MOUNTS.0.get() };
@@ -407,6 +436,21 @@ pub fn umount(path: &[u8]) -> KResult<()> {
     Ok(())
 }
 pub fn mounts_text() -> Vec<u8> {
+    if crate::arch::gdt::current_ptr() != 0 {
+        let mnt_ns = crate::task::current().ns().mnt_ns.clone();
+        if !mnt_ns.is_init {
+            let m = mnt_ns.mounts.lock().clone();
+            return format_mounts(&m);
+        }
+    }
+    let m = snapshot_init_mounts();
+    format_mounts(&m)
+}
+pub fn mounts_text_for(mnt_ns: &Arc<crate::ns::MountNs>) -> Vec<u8> {
+    let m = if mnt_ns.is_init { snapshot_init_mounts() } else { mnt_ns.mounts.lock().clone() };
+    format_mounts(&m)
+}
+fn format_mounts(mounts: &[Mount]) -> Vec<u8> {
     let mut s = Vec::new();
     {
         let ri = ROOT_INFO.lock();
@@ -419,8 +463,6 @@ pub fn mounts_text() -> Vec<u8> {
             s.extend_from_slice(b" rw 0 0\n");
         }
     }
-    let _g = VFS_BRLOCK.read();
-    let mounts = unsafe { &*MOUNTS.0.get() };
     for m in mounts.iter() {
         s.extend_from_slice(&m.source); s.push(b' ');
         s.extend_from_slice(&m.path); s.push(b' ');
@@ -477,6 +519,31 @@ pub struct Start { pub inode: Arc<dyn Inode>, pub path: Vec<u8> }
 
 pub const AT_FDCWD: i32 = -100;
 
+#[inline(always)]
+fn cur_has_custom_vfs() -> bool {
+    crate::arch::gdt::current_ptr() != 0 && crate::task::current().has_custom_vfs()
+}
+
+fn mounted_on_ns(mnt_ns: Option<&Arc<crate::ns::MountNs>>, i: &Arc<dyn Inode>) -> Option<Arc<dyn Inode>> {
+    match mnt_ns {
+        Some(ns) if !ns.is_init => {
+            let m = ns.mounts.lock();
+            m.iter().rev().find(|x| same(&x.mountpoint, i)).map(|x| x.root.clone())
+        }
+        _ => mounted_on(i),
+    }
+}
+
+fn mountpoint_of_ns(mnt_ns: Option<&Arc<crate::ns::MountNs>>, i: &Arc<dyn Inode>) -> Option<Arc<dyn Inode>> {
+    match mnt_ns {
+        Some(ns) if !ns.is_init => {
+            let m = ns.mounts.lock();
+            m.iter().rev().find(|x| same(&x.root, i)).map(|x| x.mountpoint.clone())
+        }
+        _ => mountpoint_of(i),
+    }
+}
+
 /// Resolve `path`. Returns the inode and its canonical absolute path.
 pub fn resolve(start: Option<Start>, path: &[u8], follow: bool) -> KResult<(Arc<dyn Inode>, Vec<u8>)> {
     let _p = crate::prof::span(crate::prof::P::VfsResolve);
@@ -486,7 +553,7 @@ pub fn resolve(start: Option<Start>, path: &[u8], follow: bool) -> KResult<(Arc<
 /// Resolve without building the canonical path (stat, access, ...).
 pub fn resolve_inode(start: Option<Start>, path: &[u8], follow: bool) -> KResult<Arc<dyn Inode>> {
     let _p = crate::prof::span(crate::prof::P::VfsResolve);
-    if !path.is_empty() && path[path.len() - 1] != b'/' {
+    if !cur_has_custom_vfs() && !path.is_empty() && path[path.len() - 1] != b'/' {
         if path[0] == b'/' {
             if path.len() >= 2 {
                 if let Some(root) = ROOT.get().as_any().downcast_ref::<tmpfs::TmpDir>() {
@@ -520,7 +587,7 @@ pub fn resolve_inode(start: Option<Start>, path: &[u8], follow: bool) -> KResult
 /// Stat an absolute or relative path in-place without cloning or dropping intermediate
 /// `Arc<dyn Inode>`s when the path stays within tmpfs or cached ext4 dentries.
 pub fn stat_path_fast(path: &[u8], follow: bool) -> KResult<Option<Stat>> {
-    if path.is_empty() || path[path.len() - 1] == b'/' {
+    if cur_has_custom_vfs() || path.is_empty() || path[path.len() - 1] == b'/' {
         return Ok(None);
     }
     if path[0] == b'/' {
@@ -546,7 +613,7 @@ pub fn stat_path_fast(path: &[u8], follow: bool) -> KResult<Option<Stat>> {
 /// Resolve `path`, returning a stack-backed `SmallPath` with zero heap allocation
 /// and zero intermediate `Arc` refcount churn in the common tmpfs / cached ext4 cases.
 pub fn resolve_small(start: Option<Start>, path: &[u8], follow: bool) -> KResult<(Arc<dyn Inode>, SmallPath)> {
-    if start.is_none() && path.len() >= 2 && path[0] == b'/' && path[path.len() - 1] != b'/' {
+    if !cur_has_custom_vfs() && start.is_none() && path.len() >= 2 && path[0] == b'/' && path[path.len() - 1] != b'/' {
         if let Some(root) = ROOT.get().as_any().downcast_ref::<tmpfs::TmpDir>() {
             if let Some(inode) = root.walk_fast(&path[1..], follow, 16, |i| i.clone())? {
                 return Ok((inode, SmallPath::from_slice(path)));
@@ -585,7 +652,13 @@ pub fn resolve_small(start: Option<Start>, path: &[u8], follow: bool) -> KResult
 /// symlink-loop kernel stack overflow.
 fn resolve_depth(start: Option<Start>, path: &[u8], follow: bool, _depth: u32, want_path: bool) -> KResult<(Arc<dyn Inode>, Vec<u8>)> {
     if path.is_empty() { return Err(ENOENT) }
-    let root = ROOT.get();
+    let custom = cur_has_custom_vfs();
+    let (root, mnt_ns) = if custom {
+        let cur_t = crate::task::current();
+        (cur_t.root().0, Some(cur_t.ns().mnt_ns.clone()))
+    } else {
+        (ROOT.get().clone(), None)
+    };
     let (mut cur, mut cpath) = if path[0] == b'/' {
         (root.clone(), if want_path { let mut v = Vec::with_capacity(path.len() + 1); v.push(b'/'); v } else { Vec::new() })
     } else {
@@ -648,21 +721,38 @@ fn resolve_depth(start: Option<Start>, path: &[u8], follow: bool, _depth: u32, w
         if !cur.is_dir() { return Err(ENOTDIR) }
         if comp == b"." { continue }
         if comp == b".." {
-            if same(&cur, root) { continue }
+            if same(&cur, &root) { continue }
             let mut c = cur.clone();
-            while let Some(mp) = mountpoint_of(&c) {
+            while let Some(mp) = mountpoint_of_ns(mnt_ns.as_ref(), &c) {
                 if same(&mp, &c) { break }
                 c = mp;
             }
-            cur = c.parent().unwrap_or_else(|| root.clone());
+            cur = c.parent().unwrap_or_else(|| ROOT.get().clone());
             if want_path { if let Some(p) = cpath.iter().rposition(|&b| b == b'/') { cpath.truncate(p.max(1)); } }
             continue;
         }
         if comp.len() > 255 { return Err(ENAMETOOLONG) }
         let mut next = cur.lookup(comp)?;
-        if let Some(r) = mounted_on(&next) { next = r; }
+        if let Some(r) = mounted_on_ns(mnt_ns.as_ref(), &next) { next = r; }
         let must_follow = has_more_in_cur || has_more_outer || has_more_slashes || follow;
         if next.kind() == S_IFLNK && must_follow {
+            // Magic procfs links (/proc/pid/fd/N and /proc/pid/ns/*) jump directly to
+            // their target inode rather than re-walking their display readlink string.
+            if let Some(fdl) = next.as_any().downcast_ref::<proc::FdLink>() {
+                cur = fdl.file.inode.clone();
+                if want_path {
+                    cpath = fdl.file.path.to_vec();
+                }
+                continue;
+            }
+            if let Some(nsl) = next.as_any().downcast_ref::<proc::NsLink>() {
+                cur = nsl.target_inode();
+                if want_path {
+                    if cpath.len() > 1 { cpath.push(b'/'); }
+                    cpath.extend_from_slice(comp);
+                }
+                continue;
+            }
             symlinks += 1;
             if symlinks > 40 { return Err(ELOOP) }
             let target = next.readlink()?;
@@ -701,7 +791,7 @@ pub fn resolve_parent(start: Option<Start>, path: &[u8]) -> KResult<(Arc<dyn Ino
         None => (&b"."[..], trimmed),
     };
     if name.len() > 255 { return Err(ENAMETOOLONG) }
-    if !dir.is_empty() && !dir.ends_with(b"/") {
+    if !cur_has_custom_vfs() && !dir.is_empty() && !dir.ends_with(b"/") {
         if dir[0] == b'/' {
             if dir.len() >= 2 {
                 if let Some(root) = ROOT.get().as_any().downcast_ref::<tmpfs::TmpDir>() {

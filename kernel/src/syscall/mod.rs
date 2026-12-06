@@ -46,6 +46,13 @@ extern "C" fn syscall_handler(f: &mut TrapFrame) {
         syscall_handler_strace(f);
         return;
     }
+    if task::current().seccomp_mode.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+        crate::arch::cpu::irq_enable();
+        if !crate::seccomp::check_syscall(f) {
+            return;
+        }
+        crate::arch::cpu::irq_disable();
+    }
     let nr = f.rax;
     // Fast inline lane for the hottest syscalls so `syscall_handler` needs
     // almost no stack frame or callee-saved spills.
@@ -66,8 +73,8 @@ extern "C" fn syscall_handler(f: &mut TrapFrame) {
     // Pure atomic/register syscalls: skip sti+cli (~40 cycles on Raptor Lake).
     let fast: Option<i64> = match nr {
         110 => Some(task::current().proc.ppid() as i64),
-        39 => Some(task::current().pid() as i64),
-        186 => Some(task::current().tid as i64),
+        39 => Some(task::current().proc.vpid as i64),
+        186 => Some(task::current().vtid as i64),
         107 => Some(task::current().proc.euid() as i64),
         _ => None,
     };
@@ -127,7 +134,7 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         36 => sys_getitimer(i(f.rdi), f.rsi),
         37 => sys_alarm(f.rdi as u32),
         38 => sys_setitimer(i(f.rdi), f.rsi, f.rdx),
-        39 => Ok(task::current().pid() as i64),
+        39 => Ok(task::current().proc.vpid as i64),
         40 => sys_sendfile(i(f.rdi), i(f.rsi), f.rdx, f.r10 as usize),
         41..=55 | 288 | 299 | 307 => crate::net::dispatch(nr, args(f)),
         56 => sys_clone(f, f.rdi, f.rsi, f.rdx, f.r10, f.r8),
@@ -170,15 +177,15 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         98 => sys_getrusage(i(f.rdi), f.rsi),
         99 => sys_sysinfo(f.rdi),
         100 => sys_times(f.rdi),
-        102 => Ok(task::current().proc.creds().uid as i64),
-        104 => Ok(task::current().proc.creds().gid as i64),
+        102 => Ok(task::current().proc.user_ns().from_kuid(task::current().proc.creds().uid) as i64),
+        104 => Ok(task::current().proc.user_ns().from_kgid(task::current().proc.creds().gid) as i64),
         105 => sys_setresuid(f.rdi as u32, f.rdi as u32, f.rdi as u32),
         106 => sys_setresgid(f.rdi as u32, f.rdi as u32, f.rdi as u32),
         107 => Ok(task::current().proc.euid() as i64),
-        108 => Ok(task::current().proc.creds().egid as i64),
+        108 => Ok(task::current().proc.user_ns().from_kgid(task::current().proc.creds().egid) as i64),
         109 => crate::task::process::setpgid(i(f.rdi), i(f.rsi)).map(|_| 0),
         110 => Ok(task::current().proc.ppid() as i64),
-        111 => Ok(task::current().proc.pgid() as i64),
+        111 => Ok(task::current().proc.pgid_in_ns(&task::current().proc.pid_ns) as i64),
         112 => crate::task::process::setsid().map(|v| v as i64),
         113 => sys_setresuid(f.rdi as u32, f.rsi as u32, u32::MAX),
         114 => sys_setresgid(f.rdi as u32, f.rsi as u32, u32::MAX),
@@ -192,7 +199,7 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         122 | 123 => Ok(0), // setfsuid/setfsgid
         124 => sys_getsid(i(f.rdi)),
         125 => sys_capget(f.rdi, f.rsi),
-        126 => Ok(0),
+        126 => sys_capset(f.rdi, f.rsi),
         127 => sys_rt_sigpending(f.rdi),
         128 => sys_rt_sigtimedwait(f.rdi, f.rsi, f.rdx, f.r10),
         129 => sys_rt_sigqueueinfo(i(f.rdi), f.rsi as u32, f.rdx),
@@ -207,7 +214,7 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         141 => sys_setpriority(i(f.rdi), i(f.rsi), i(f.rdx)),
         142..=148 => sys_sched_misc(nr, args(f)),
         149 | 150 | 151 | 152 => Ok(0), // mlock family
-        157 => sys_prctl(f.rdi as u32, f.rsi, f.rdx),
+        157 => sys_prctl(f.rdi as u32, f.rsi, f.rdx, f.r10, f.r8),
         158 => sys_arch_prctl(f.rdi as u32, f.rsi),
         160 => sys_prlimit(0, f.rdi as u32, f.rsi, 0),
         161 => sys_chroot(f.rdi),
@@ -217,7 +224,7 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         169 => sys_reboot(f.rdi as u32, f.rsi as u32, f.rdx as u32),
         170 => sys_sethostname(f.rdi, f.rsi as usize),
         171 => sys_setdomainname(f.rdi, f.rsi as usize),
-        186 => Ok(task::current().tid as i64),
+        186 => Ok(task::current().vtid as i64),
         200 => sys_tgkill(-1, i(f.rdi), f.rsi as u32),
         201 => sys_time(f.rdi),
         202 => sys_futex(f.rdi, f.rsi as u32, f.rdx as u32, f.r10, f.r8, f.r9 as u32),
@@ -225,7 +232,7 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         204 => sys_sched_getaffinity(i(f.rdi), f.rsi as usize, f.rdx),
         213 => sys_epoll_create1(0),
         217 => sys_getdents(i(f.rdi), f.rsi, f.rdx as usize, true),
-        218 => { task::current().clear_child_tid.store(f.rdi, core::sync::atomic::Ordering::Relaxed); Ok(task::current().tid as i64) }
+        218 => { task::current().clear_child_tid.store(f.rdi, core::sync::atomic::Ordering::Relaxed); Ok(task::current().vtid as i64) }
         219 => Err(EINTR),
         221 => Ok(0), // fadvise64
         222..=226 => sys_timer(nr, args(f)),
@@ -257,6 +264,7 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         269 => sys_faccessat(i(f.rdi), f.rsi, f.rdx as u32, 0),
         270 => sys_pselect6(i(f.rdi), f.rsi, f.rdx, f.r10, f.r8, f.r9),
         271 => sys_ppoll(f.rdi, f.rsi as u32, f.rdx, f.r10, f.r8),
+        272 => crate::task::process::unshare(f.rdi).map(|_| 0),
         273 => { task::current().robust_list.store(f.rdi, core::sync::atomic::Ordering::Relaxed); Ok(0) }
         274 => sys_get_robust_list(i(f.rdi), f.rsi, f.rdx),
         275 | 276 | 278 => Err(EINVAL), // splice/tee/vmsplice
@@ -281,6 +289,7 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         309 => sys_getcpu(f.rdi, f.rsi),
         310 | 311 => Err(ENOSYS), // process_vm_readv/writev
         316 => sys_renameat2(i(f.rdi), f.rsi, i(f.rdx), f.r10, f.r8 as u32),
+        317 => crate::seccomp::sys_seccomp(f.rdi as u32, f.rsi as u32, f.rdx),
         318 => sys_getrandom(f.rdi, f.rsi as usize, f.rdx as u32),
         319 => sys_memfd_create(f.rdi, f.rsi as u32),
         320 => crate::kexec::sys_kexec_file_load(i(f.rdi), i(f.rsi), f.rdx as usize, f.r10, f.r8),

@@ -177,13 +177,21 @@ fn exec_depth(f: &mut TrapFrame, path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<
     let random = push_bytes(&mut sp, &rnd)?;
     sp &= !15;
     let mut secure = 0u64;
-    if (st.mode & 0o6000) != 0 {
+    if (st.mode & 0o6000) != 0 && !current().no_new_privs.load(Ordering::Acquire) {
         let p = &current().proc;
+        let user_ns = p.user_ns();
         let mut inner = p.inner.lock();
-        if (st.mode & 0o4000) != 0 && inner.creds.euid != st.uid {
+        if (st.mode & 0o4000) != 0 && inner.creds.euid != st.uid && user_ns.kuid_mapped(st.uid) {
             inner.creds.euid = st.uid;
             inner.creds.suid = st.uid;
-            p.set_euid(st.uid);
+            p.set_euid(user_ns.from_kuid(st.uid));
+            p.set_keuid(st.uid);
+            if user_ns.from_kuid(st.uid) == 0 {
+                let bnd = inner.creds.cap_bounding;
+                inner.creds.cap_permitted = bnd;
+                inner.creds.cap_effective = bnd;
+                p.set_cap_eff(bnd);
+            }
             secure = 1;
         }
         if (st.mode & 0o2000) != 0 && inner.creds.egid != st.gid {
@@ -193,11 +201,12 @@ fn exec_depth(f: &mut TrapFrame, path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<
         }
     }
     let creds = current().proc.creds();
+    let user_ns = current().proc.user_ns();
     let (_, _, _, edx1) = crate::arch::cpu::cpuid(1, 0);
     let auxv: [(u64, u64); 21] = [
         (33, vdso), (16, edx1 as u64), (6, 4096), (17, 100), (3, main.phdr), (4, 56), (5, main.phnum as u64),
-        (7, interp_base), (8, 0), (9, main.entry), (11, creds.uid as u64), (12, creds.euid as u64),
-        (13, creds.gid as u64), (14, creds.egid as u64), (23, secure), (25, random), (26, 2), (31, execfn_addr),
+        (7, interp_base), (8, 0), (9, main.entry), (11, user_ns.from_kuid(creds.uid) as u64), (12, user_ns.from_kuid(creds.euid) as u64),
+        (13, user_ns.from_kgid(creds.gid) as u64), (14, user_ns.from_kgid(creds.egid) as u64), (23, secure), (25, random), (26, 2), (31, execfn_addr),
         (15, platform), (51, 2048 + 512 + 440), (0, 0),
     ];
     let words = 1 + arg_ptrs.len() + 1 + env_ptrs.len() + 1 + auxv.len() * 2;
@@ -280,7 +289,7 @@ pub fn spawn_init(path: &[u8]) -> Arc<Task> {
     let _ = (vm::PROT_READ, PROT_EXEC);
     let proc = process::Process::new(1, alloc::sync::Weak::new(), 1, 1);
     let root = fs::root();
-    let fsx = Arc::new(crate::sync::SpinLock::new(FsCtx { cwd: root, cwd_path: b"/".to_vec(), umask: 0o022 }));
+    let fsx = Arc::new(crate::sync::SpinLock::new(FsCtx::new_root(root)));
     let files = Arc::new(crate::sync::LazyBrRwLock::new(fs::FdTable::new()));
     let t = Task::new(alloc_tid(), proc.clone(), process::KERNEL_MM.get().clone(), files, fsx);
     proc.inner.lock().threads.push(t.clone());

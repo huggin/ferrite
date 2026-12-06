@@ -35,11 +35,7 @@ pub fn spawn<F: FnOnce() + Send + 'static>(name: &str, f: F) {
     let proc = KTHREAD_PROC.get().clone();
     let kmm = super::process::KERNEL_MM.get().clone();
     let fdt = Arc::new(LazyBrRwLock::new(FdTable::new()));
-    let fs_ctx = Arc::new(SpinLock::new(FsCtx {
-        cwd: fs::root(),
-        cwd_path: alloc::vec![b'/'],
-        umask: 0o022,
-    }));
+    let fs_ctx = Arc::new(SpinLock::new(FsCtx::new_root(fs::root())));
     let tid = super::alloc_tid();
     let task = Task::new(tid, proc, kmm, fdt, fs_ctx);
     {

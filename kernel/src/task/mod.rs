@@ -100,10 +100,71 @@ pub fn fpu_init() {
     XSAVE_SIZE.store(ebx as usize, Ordering::Relaxed);
 }
 
-pub struct FsCtx { pub cwd: Arc<dyn Inode>, pub cwd_path: Vec<u8>, pub umask: u32 }
+pub struct FsCtx {
+    pub cwd: Arc<dyn Inode>,
+    pub cwd_path: Vec<u8>,
+    pub root: Arc<dyn Inode>,
+    pub root_path: Vec<u8>,
+    pub chrooted: AtomicBool,
+    pub umask: u32,
+}
 
-#[derive(Clone, Copy, Default)]
-pub struct Creds { pub uid: u32, pub euid: u32, pub suid: u32, pub gid: u32, pub egid: u32, pub sgid: u32 }
+impl FsCtx {
+    pub fn new_root(root: Arc<dyn Inode>) -> Self {
+        Self {
+            cwd: root.clone(),
+            cwd_path: b"/".to_vec(),
+            root,
+            root_path: b"/".to_vec(),
+            chrooted: AtomicBool::new(false),
+            umask: 0o022,
+        }
+    }
+    pub fn clone_ctx(&self) -> Self {
+        Self {
+            cwd: self.cwd.clone(),
+            cwd_path: self.cwd_path.clone(),
+            root: self.root.clone(),
+            root_path: self.root_path.clone(),
+            chrooted: AtomicBool::new(self.chrooted.load(Ordering::Acquire)),
+            umask: self.umask,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Creds {
+    /// Host (init UserNs) UIDs/GIDs (Linux `kuid`/`kgid`).
+    pub uid: u32,
+    pub euid: u32,
+    pub suid: u32,
+    pub gid: u32,
+    pub egid: u32,
+    pub sgid: u32,
+    pub cap_effective: u64,
+    pub cap_permitted: u64,
+    pub cap_inheritable: u64,
+    pub cap_bounding: u64,
+    pub keepcaps: bool,
+}
+
+impl Default for Creds {
+    fn default() -> Self {
+        Self {
+            uid: 0,
+            euid: 0,
+            suid: 0,
+            gid: 0,
+            egid: 0,
+            sgid: 0,
+            cap_effective: crate::ns::CAP_FULL_SET,
+            cap_permitted: crate::ns::CAP_FULL_SET,
+            cap_inheritable: 0,
+            cap_bounding: crate::ns::CAP_FULL_SET,
+            keepcaps: false,
+        }
+    }
+}
 
 pub struct ThreadSig {
     pub mask: u64,
@@ -122,7 +183,7 @@ impl ThreadSig {
         Self {
             mask: 0,
             pending: 0,
-            last_info: (0, SigInfo { signo: 0, errno: 0, code: 0, pid: 0, uid: 0, status: 0, addr: 0, value: 0, timerid: 0, overrun: 0 }),
+            last_info: (0, SigInfo { signo: 0, errno: 0, code: 0, pid: 0, uid: 0, status: 0, addr: 0, value: 0, timerid: 0, overrun: 0, syscall: 0, arch: 0 }),
             extra_info: Vec::new(),
             rt_queue: Vec::new(),
             altstack: (0, 0, 2),
@@ -155,7 +216,12 @@ impl ThreadSig {
 }
 
 pub struct Task {
+    /// Global host TID (unique across the system, key in `TASKS`).
     pub tid: i32,
+    /// TID visible inside `self.proc.pid_ns` (immutable -> lock-free `SYS_gettid`).
+    pub vtid: i32,
+    /// Hierarchical `(PidNs, local_tid)` chain; `None` when in `init_pid_ns` (zero alloc).
+    pub ns_tids: Option<alloc::boxed::Box<[(Arc<crate::ns::PidNs>, i32)]>>,
     kstack: usize,
     pub ctx_rsp: UnsafeCell<u64>,
     state: AtomicU32,
@@ -172,6 +238,18 @@ pub struct Task {
     /// True if another thread shares this FdTable (CLONE_FILES); false lets
     /// syscalls borrow &File lock-free like Linux's __fget_light.
     pub files_shared: AtomicBool,
+    /// True if another task shares `fs` (CLONE_FS).
+    pub fs_shared: AtomicBool,
+    /// Fast-path gate for VFS walks: false when unchrooted and in `init_mnt_ns`.
+    pub custom_vfs: AtomicBool,
+    /// Seccomp mode (0=disabled, 1=strict, 2=filter); checked on syscall entry.
+    pub seccomp_mode: AtomicU8,
+    /// Sticky `PR_SET_NO_NEW_PRIVS` flag (survives fork/clone/exec).
+    pub no_new_privs: AtomicBool,
+    /// Immutable COW seccomp filter chain (`None` when `seccomp_mode != 2`).
+    pub seccomp: SpinLock<Option<Arc<crate::seccomp::SeccompFilter>>>,
+    /// Namespace proxy (`mnt_ns`, `pid_ns_for_children`, `net_ns`).
+    pub ns: SpinLock<Arc<crate::ns::NsProxy>>,
     /// Packed return-to-user work flags (signal hint + deferred FPU restore).
     pub user_flags: UserFlags,
     /// Set by a sibling thread calling execve(): this thread must call exit_thread(0),
@@ -204,24 +282,38 @@ pub fn all_tids() -> Vec<i32> { TASKS.lock().keys().copied().collect() }
 
 impl Task {
     pub fn new(tid: i32, proc: Arc<process::Process>, mm: Arc<Mm>, files: Arc<LazyBrRwLock<FdTable>>, fs: Arc<SpinLock<FsCtx>>) -> Arc<Task> {
-        let t = Self::new_uninit_fpu(tid, proc, mm, files, fs);
+        let t = Self::new_uninit_fpu_ns(tid, tid, None, proc, mm, files, fs, crate::ns::init_nsproxy().clone());
         unsafe { FpuArea::write_initial(t.fpu_ptr()); }
         t
     }
     /// Create a Task leaving `fpu` uninitialized for callers (such as `clone`)
     /// that immediately overwrite it, avoiding a redundant 1 KiB zero + copy.
-    pub fn new_uninit_fpu(tid: i32, proc: Arc<process::Process>, mm: Arc<Mm>, files: Arc<LazyBrRwLock<FdTable>>, fs: Arc<SpinLock<FsCtx>>) -> Arc<Task> {
+    pub fn new_uninit_fpu_ns(
+        tid: i32,
+        vtid: i32,
+        ns_tids: Option<alloc::boxed::Box<[(Arc<crate::ns::PidNs>, i32)]>>,
+        proc: Arc<process::Process>,
+        mm: Arc<Mm>,
+        files: Arc<LazyBrRwLock<FdTable>>,
+        fs: Arc<SpinLock<FsCtx>>,
+        ns: Arc<crate::ns::NsProxy>,
+    ) -> Arc<Task> {
         let kstack = frame::alloc_kstack(KSTACK_ORDER).expect("kstack");
         let pml4 = mm.cr3();
         let mm_ptr = AtomicPtr::new(Arc::as_ptr(&mm) as *mut Mm);
         let files_ptr = AtomicPtr::new(Arc::as_ptr(&files) as *mut LazyBrRwLock<FdTable>);
+        let custom_vfs = !ns.mnt_ns.is_init || fs.lock().chrooted.load(Ordering::Acquire);
         let now = crate::time::now();
         let t = Arc::new(Task {
-            tid, kstack, ctx_rsp: UnsafeCell::new(0), state: AtomicU32::new(State::New as u32),
+            tid, vtid, ns_tids, kstack, ctx_rsp: UnsafeCell::new(0), state: AtomicU32::new(State::New as u32),
             on_cpu: AtomicU8::new(ON_CPU_OFF), running_cpu: AtomicI32::new(-1),
             last_cpu: AtomicU32::new(0), cpu_affinity: AtomicU64::new(u64::MAX),
             proc, mm: SpinLock::new(mm), pml4: AtomicU64::new(pml4), mm_ptr,
-            files: SpinLock::new(files), files_ptr, files_shared: AtomicBool::new(false), user_flags: UserFlags::new(), exec_killed: AtomicBool::new(false), fs: SpinLock::new(fs),
+            files: SpinLock::new(files), files_ptr, files_shared: AtomicBool::new(false),
+            fs_shared: AtomicBool::new(false), custom_vfs: AtomicBool::new(custom_vfs),
+            seccomp_mode: AtomicU8::new(0), no_new_privs: AtomicBool::new(false),
+            seccomp: SpinLock::new(None), ns: SpinLock::new(ns),
+            user_flags: UserFlags::new(), exec_killed: AtomicBool::new(false), fs: SpinLock::new(fs),
             sig: SpinLock::new(ThreadSig::new()),
             fpu: UnsafeCell::new(MaybeUninit::uninit()),
             fs_base: AtomicU64::new(0), gs_base: AtomicU64::new(0),
@@ -233,6 +325,11 @@ impl Task {
         });
         if tid != 0 {
             TASKS.lock().insert(tid, Arc::downgrade(&t));
+            if let Some(ref chain) = t.ns_tids {
+                for (pns, local) in chain.iter() {
+                    pns.register_task(*local, &t);
+                }
+            }
         }
         t
     }
@@ -274,8 +371,29 @@ impl Task {
     pub fn cwd(&self) -> (Arc<dyn Inode>, Vec<u8>) { let f = self.fs.lock().clone(); let g = f.lock(); (g.cwd.clone(), g.cwd_path.clone()) }
     #[inline]
     pub fn cwd_inode(&self) -> Arc<dyn Inode> { let f = self.fs.lock().clone(); let g = f.lock(); g.cwd.clone() }
+    pub fn root(&self) -> (Arc<dyn Inode>, Vec<u8>) { let f = self.fs.lock().clone(); let g = f.lock(); (g.root.clone(), g.root_path.clone()) }
+    pub fn ns(&self) -> Arc<crate::ns::NsProxy> { self.ns.lock().clone() }
+    /// Zero-overhead gate for VFS fast walks (false when unchrooted + init MountNs).
+    #[inline(always)]
+    pub fn has_custom_vfs(&self) -> bool {
+        self.custom_vfs.load(Ordering::Relaxed)
+            || (self.fs_shared.load(Ordering::Relaxed) && self.fs.lock().lock().chrooted.load(Ordering::Relaxed))
+    }
     pub fn umask(&self) -> u32 { self.fs.lock().lock().umask }
     pub fn pid(&self) -> i32 { self.proc.pid }
+    pub fn tid_in_ns(&self, ns: &Arc<crate::ns::PidNs>) -> i32 {
+        if ns.is_init {
+            return self.tid;
+        }
+        if let Some(ref chain) = self.ns_tids {
+            for (pns, local) in chain.iter() {
+                if Arc::ptr_eq(pns, ns) {
+                    return *local;
+                }
+            }
+        }
+        0
+    }
     /// Accumulated CPU runtime of this thread in nanoseconds (excludes sleep).
     pub fn cpu_time_ns(&self) -> u64 {
         let base = self.utime_ns.load(Ordering::Relaxed);
@@ -416,6 +534,11 @@ impl Task {
 impl Drop for Task {
     fn drop(&mut self) {
         frame::free_kstack(self.kstack, KSTACK_ORDER);
+        if let Some(ref chain) = self.ns_tids {
+            for (pns, local) in chain.iter() {
+                pns.unregister_task(*local);
+            }
+        }
         let mut t = TASKS.lock();
         if t.get(&self.tid).map(|w| w.strong_count() == 0).unwrap_or(false) { t.remove(&self.tid); }
     }

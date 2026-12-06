@@ -42,6 +42,8 @@ extern crate nv_rs_core;
 compile_error!("features `nvidia` (NVIDIA's RM blob) and `nvdriver` (nv-rs-core) both own /dev/nvidia*: pick one");
 mod power;
 mod random;
+mod ns;
+mod seccomp;
 mod sound;
 mod sync;
 mod syscall;
@@ -206,10 +208,11 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     console::port80(0x60);
 
     // tasks: the boot context becomes the idle task (and APs get their own idle tasks)
+    ns::init();
     let kmm = mm::vm::Mm::new().expect("kernel mm");
     task::process::KERNEL_MM.set(kmm.clone());
     let idle_proc = task::process::Process::new(0, alloc::sync::Weak::new(), 0, 0);
-    let idle_fs = Arc::new(sync::SpinLock::new(task::FsCtx { cwd: fs::root(), cwd_path: b"/".to_vec(), umask: 0o022 }));
+    let idle_fs = Arc::new(sync::SpinLock::new(task::FsCtx::new_root(fs::root())));
     let idle = task::Task::new(0, idle_proc.clone(), kmm.clone(), Arc::new(sync::LazyBrRwLock::new(fs::FdTable::new())), idle_fs.clone());
     idle.set_state(task::State::Running);
     task::sched::init_idle(idle);

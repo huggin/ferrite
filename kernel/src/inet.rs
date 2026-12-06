@@ -90,8 +90,66 @@ struct LoopEnd {
 
 static LOOP_LISTENERS: RawSpinLock<Vec<(IpListenEndpoint, Weak<Sock>)>> = RawSpinLock::new(Vec::new());
 
-fn loop_listener_find(addr: Ipv4Address, port: u16) -> Option<Arc<Sock>> {
-    let mut ls = LOOP_LISTENERS.lock();
+/// Per-non-init `NetNs` IP/loopback state (loopback-only, no NIC, no default route).
+pub struct NetNsState {
+    loop_listeners: RawSpinLock<Vec<(IpListenEndpoint, Weak<Sock>)>>,
+    net: SpinLock<Option<Net>>,
+}
+
+impl NetNsState {
+    pub fn new() -> Self {
+        Self {
+            loop_listeners: RawSpinLock::new(Vec::new()),
+            net: SpinLock::new(None),
+        }
+    }
+
+    fn ensure_net(slot: &mut Option<Net>) -> &mut Net {
+        slot.get_or_insert_with(|| {
+            let lq = Arc::new(SpinLock::new(Loop { q: VecDeque::new(), free: Vec::new() }));
+            let mut virt = Virt(None, lq);
+            let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress([0x02, 0, 0, 0, 0, 1])));
+            cfg.random_seed = rand64();
+            let mut iface = Interface::new(cfg, &mut virt, now());
+            let lo = IpCidr::new(IpAddress::Ipv4(Ipv4Address::new(127, 0, 0, 1)), 8);
+            iface.update_ip_addrs(|a| { let _ = a.push(lo); });
+            Net {
+                iface,
+                dev: virt,
+                set: SocketSet::new(Vec::new()),
+                dhcp: None,
+                dhcp_configured: false,
+                orphans: Vec::new(),
+                next_port: 32768 + (rand64() as u16 & 0x3fff),
+                deadline: u64::MAX,
+                tcp_pool: Vec::new(),
+                lis_pool: Vec::new(),
+            }
+        })
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&mut Net) -> R) -> R {
+        let mut g = self.net.lock();
+        let n = Self::ensure_net(&mut g);
+        f(n)
+    }
+
+    fn poll(&self) {
+        let mut g = self.net.lock();
+        let Some(n) = g.as_mut() else { return };
+        let t = now();
+        for _ in 0..8 {
+            if n.iface.poll(t, &mut n.dev, &mut n.set) == smoltcp::iface::PollResult::None && !n.dev.has_rx() { break }
+        }
+    }
+}
+
+fn loop_listener_find_in(ns: &crate::ns::NetNs, addr: Ipv4Address, port: u16) -> Option<Arc<Sock>> {
+    let mut ls = if ns.is_init {
+        LOOP_LISTENERS.lock()
+    } else {
+        ns.inet.as_ref().unwrap().loop_listeners.lock()
+    };
     let mut found = None;
     ls.retain(|(ep, w)| {
         let Some(s) = w.upgrade() else { return false };
@@ -118,21 +176,20 @@ fn loop_listener_find(addr: Ipv4Address, port: u16) -> Option<Arc<Sock>> {
 /// those with `PacketMeta::local`; they are built straight into a loop
 /// buffer and come back on the next receive, with no checksum or
 /// segmentation work (the whole 64 KiB TSO segment is delivered as one).
-struct Virt(Option<&'static dyn Nic>);
+struct Virt(Option<&'static dyn Nic>, Arc<SpinLock<Loop>>);
 struct Loop { q: VecDeque<Vec<u8>>, free: Vec<Vec<u8>> }
-static LOOP: SpinLock<Loop> = SpinLock::new(Loop { q: VecDeque::new(), free: Vec::new() });
 const LOOP_FREE_MAX: usize = 64;
 /// Largest frame on the loop path: a 64 KiB TCP segment plus headers.
 const LOOP_FRAME: usize = 65536 + 14;
 
-enum Rx { Nic(&'static dyn Nic), Loop(Vec<u8>) }
-struct Tx { nic: Option<&'static dyn Nic>, gso: Option<u16>, local: bool }
+enum Rx { Nic(&'static dyn Nic), Loop(Vec<u8>, Arc<SpinLock<Loop>>) }
+struct Tx { nic: Option<&'static dyn Nic>, loop_q: Arc<SpinLock<Loop>>, gso: Option<u16>, local: bool }
 impl RxToken for Rx {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
         match self {
-            Rx::Loop(b) => {
+            Rx::Loop(b, lq) => {
                 let r = { let _s = crate::prof::span(crate::prof::P::LoopRx); f(&b) };
-                let mut l = LOOP.lock();
+                let mut l = lq.lock();
                 if l.free.len() < LOOP_FREE_MAX { l.free.push(b); }
                 r
             }
@@ -148,10 +205,10 @@ impl RxToken for Rx {
 impl TxToken for Tx {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
         if self.local || self.nic.is_none() {
-            let mut b = LOOP.lock().free.pop().unwrap_or_default();
+            let mut b = self.loop_q.lock().free.pop().unwrap_or_default();
             b.resize(len, 0);
             let r = { let _s = crate::prof::span(crate::prof::P::LoopTx); f(&mut b) };
-            if self.local { LOOP.lock().q.push_back(b); }
+            if self.local { self.loop_q.lock().q.push_back(b); }
             return r;
         }
         let d = self.nic.unwrap();
@@ -171,14 +228,14 @@ impl TxToken for Tx {
     }
 }
 impl Virt {
-    fn tx(&self) -> Tx { Tx { nic: self.0, gso: None, local: false } }
-    fn has_rx(&self) -> bool { !LOOP.lock().q.is_empty() || self.0.is_some_and(|d| d.has_rx()) }
+    fn tx(&self) -> Tx { Tx { nic: self.0, loop_q: self.1.clone(), gso: None, local: false } }
+    fn has_rx(&self) -> bool { !self.1.lock().q.is_empty() || self.0.is_some_and(|d| d.has_rx()) }
 }
 impl Device for Virt {
     type RxToken<'a> = Rx;
     type TxToken<'a> = Tx;
     fn receive(&mut self, _t: Instant) -> Option<(Rx, Tx)> {
-        if let Some(b) = LOOP.lock().q.pop_front() { return Some((Rx::Loop(b), self.tx())) }
+        if let Some(b) = self.1.lock().q.pop_front() { return Some((Rx::Loop(b, self.1.clone()), self.tx())) }
         match self.0 { Some(d) if d.has_rx() => Some((Rx::Nic(d), self.tx())), _ => None }
     }
     fn transmit(&mut self, _t: Instant) -> Option<Tx> {
@@ -444,7 +501,7 @@ fn poll_locked(n: &mut Net) {
 pub fn init(cmdline: &str) {
     crate::nic::probe(cmdline);
     let dev = crate::nic::first();
-    let mut virt = Virt(dev);
+    let mut virt = Virt(dev, Arc::new(SpinLock::new(Loop { q: VecDeque::new(), free: Vec::new() })));
     let mac = dev.map(|d| d.mac()).unwrap_or([0x02, 0, 0, 0, 0, 1]);
     let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
     cfg.random_seed = rand64();
@@ -623,6 +680,7 @@ pub struct Sock {
     waker: core::task::Waker,
     ino: u64,
     me: Weak<Sock>,
+    netns: Arc<crate::ns::NetNs>,
 }
 
 fn with<R>(f: impl FnOnce(&mut Net) -> R) -> KResult<R> {
@@ -631,14 +689,6 @@ fn with<R>(f: impl FnOnce(&mut Net) -> R) -> KResult<R> {
     Ok(f(n))
 }
 
-/// Poll right away, so a send or connect goes out without waiting for an interrupt.
-fn flush() { poll(); }
-
-/// TCP autocorking (Linux tcp_should_autocork): after a write, hold the
-/// data back while the NIC still has frames of ours in flight and less than
-/// a full TSO segment is waiting. The TX completion interrupt polls the
-/// stack, and by then more writes have joined the queue, so the host gets
-/// one 64 KiB segment where it got four 16 KiB ones.
 fn cork(h: SocketHandle) -> bool {
     with(|n| {
         let Some(d) = n.dev.0 else { return false };
@@ -646,23 +696,49 @@ fn cork(h: SocketHandle) -> bool {
         let s = n.set.get::<tcp::Socket>(h);
         let Some(r) = s.remote_endpoint() else { return false };
         let local = match r.addr { IpAddress::Ipv4(a) => a.is_loopback(), #[allow(unreachable_patterns)] _ => false } || n.iface.has_ip_addr(r.addr);
-        // only a socket with its own data in flight waits (a request on an
-        // idle connection goes out at once)
         let in_flight = s.send_queue() > s.unsent_queue();
         !local && in_flight && s.unsent_queue() + 1500 < seg && d.tx_busy()
     }).unwrap_or(false)
 }
 
 impl Sock {
+    #[inline]
+    fn with_net<R>(&self, f: impl FnOnce(&mut Net) -> R) -> KResult<R> {
+        if self.netns.is_init {
+            with(f)
+        } else {
+            Ok(self.netns.inet.as_ref().unwrap().with(f))
+        }
+    }
+
+    #[inline]
+    fn flush_net(&self) {
+        if self.netns.is_init {
+            poll();
+        } else {
+            self.netns.inet.as_ref().unwrap().poll();
+        }
+    }
+
+    #[inline]
+    fn cork_net(&self, h: SocketHandle) -> bool {
+        if !self.netns.is_init { return false; }
+        cork(h)
+    }
+
     fn new(v6: bool, ty: u32) -> Arc<Sock> {
-        Self::new_with_wq(v6, ty, Arc::new(WaitQueue::new()))
+        Self::new_in(v6, ty, Arc::new(WaitQueue::new()), crate::task::current().ns().net_ns.clone())
     }
     fn new_with_wq(v6: bool, ty: u32, wq: Arc<WaitQueue>) -> Arc<Sock> {
+        Self::new_in(v6, ty, wq, crate::task::current().ns().net_ns.clone())
+    }
+    fn new_in(v6: bool, ty: u32, wq: Arc<WaitQueue>, netns: Arc<crate::ns::NetNs>) -> Arc<Sock> {
         Arc::new_cyclic(|me| Sock {
             v6, ty,
             is_loop: AtomicBool::new(false),
             st: SpinLock::new(St { keepidle: 7200, rcvbuf: TCP_RCVBUF as i32, sndbuf: TCP_BUF as i32, ..Default::default() }),
             wq: wq.clone(), waker: core::task::Waker::from(wq), ino: crate::fs::alloc_ino(), me: me.clone(),
+            netns,
         })
     }
     fn arc(&self) -> Arc<Sock> { self.me.upgrade().unwrap() }
@@ -678,7 +754,7 @@ impl Sock {
 
     fn udp_handle(&self, st: &mut St) -> KResult<SocketHandle> {
         if let Some(h) = st.h { return Ok(h) }
-        let h = with(|n| {
+        let h = self.with_net(|n| {
             let rx = udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; UDP_PKTS], vec![0; UDP_BUF]);
             let tx = udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; UDP_PKTS], vec![0; UDP_BUF]);
             let h = n.set.add(udp::Socket::new(rx, tx));
@@ -693,11 +769,11 @@ impl Sock {
     fn udp_bind(&self, st: &mut St) -> KResult<SocketHandle> {
         let h = self.udp_handle(st)?;
         if st.local.is_none() {
-            let ep = with(|n| IpListenEndpoint { addr: None, port: ephemeral(n) })?;
+            let ep = self.with_net(|n| IpListenEndpoint { addr: None, port: ephemeral(n) })?;
             st.local = Some(ep);
         }
         let ep = st.local.unwrap();
-        with(|n| {
+        self.with_net(|n| {
             let s = n.set.get_mut::<udp::Socket>(h);
             if !s.is_open() { s.bind(ep).map_err(|_| EADDRINUSE) } else { Ok(()) }
         })??;
@@ -737,27 +813,34 @@ impl Sock {
         if st.listening && !st.loop_accept.is_empty() {
             return POLLIN | POLLRDNORM;
         }
-        if let Some(n) = NET.lock().as_ref() { Self::settle(&mut st, n); }
-        if st.connecting { return 0 }
-        if st.err != 0 { return POLLERR | POLLIN | POLLOUT }
-        let g = NET.lock();
-        let Some(n) = g.as_ref() else { return POLLOUT };
-        if self.ty == SOCK_DGRAM {
-            let mut m = POLLOUT | POLLWRNORM;
-            if let Some(h) = st.h { if n.set.get::<udp::Socket>(h).can_recv() { m |= POLLIN | POLLRDNORM } }
-            return m;
+        let poll_smol = |n: &Net, st: &mut St| -> u32 {
+            Self::settle(st, n);
+            if st.connecting { return 0 }
+            if st.err != 0 { return POLLERR | POLLIN | POLLOUT }
+            if self.ty == SOCK_DGRAM {
+                let mut m = POLLOUT | POLLWRNORM;
+                if let Some(h) = st.h { if n.set.get::<udp::Socket>(h).can_recv() { m |= POLLIN | POLLRDNORM } }
+                return m;
+            }
+            if st.listening {
+                return if st.listen.iter().any(|&h| accepted(n.set.get::<tcp::Socket>(h).state())) { POLLIN | POLLRDNORM } else { 0 };
+            }
+            let Some(h) = st.h else { return POLLOUT | POLLHUP };
+            let s = n.set.get::<tcp::Socket>(h);
+            let mut m = 0;
+            if s.can_recv() || !s.may_recv() || st.shut_rd { m |= POLLIN | POLLRDNORM; }
+            if !s.may_recv() { m |= POLLRDHUP; }
+            if s.state() == tcp::State::Closed || (!s.may_recv() && !s.may_send()) { m |= POLLHUP; }
+            if s.may_send() && s.can_send() && s.state() != tcp::State::SynSent { m |= POLLOUT | POLLWRNORM; }
+            m
+        };
+        if self.netns.is_init {
+            let g = NET.lock();
+            match g.as_ref() { Some(n) => poll_smol(n, &mut st), None => POLLOUT }
+        } else {
+            let g = self.netns.inet.as_ref().unwrap().net.lock();
+            match g.as_ref() { Some(n) => poll_smol(n, &mut st), None => POLLOUT }
         }
-        if st.listening {
-            return if st.listen.iter().any(|&h| accepted(n.set.get::<tcp::Socket>(h).state())) { POLLIN | POLLRDNORM } else { 0 };
-        }
-        let Some(h) = st.h else { return POLLOUT | POLLHUP };
-        let s = n.set.get::<tcp::Socket>(h);
-        let mut m = 0;
-        if s.can_recv() || !s.may_recv() || st.shut_rd { m |= POLLIN | POLLRDNORM; }
-        if !s.may_recv() { m |= POLLRDHUP; }
-        if s.state() == tcp::State::Closed || (!s.may_recv() && !s.may_send()) { m |= POLLHUP; }
-        if s.may_send() && s.can_send() && s.state() != tcp::State::SynSent { m |= POLLOUT | POLLWRNORM; }
-        m
     }
 
     fn sockaddr(&self, ep: Option<IpEndpoint>, local: Option<IpListenEndpoint>) -> Vec<u8> {
@@ -802,7 +885,11 @@ impl Drop for Sock {
             le.rx.wr_wq.wake_all();
         }
         if st.listening {
-            LOOP_LISTENERS.lock().retain(|(_, w)| w.as_ptr() != me_ptr && w.strong_count() > 0);
+            if self.netns.is_init {
+                LOOP_LISTENERS.lock().retain(|(_, w)| w.as_ptr() != me_ptr && w.strong_count() > 0);
+            } else {
+                self.netns.inet.as_ref().unwrap().loop_listeners.lock().retain(|(_, w)| w.as_ptr() != me_ptr && w.strong_count() > 0);
+            }
             for (le, _) in st.loop_accept.drain(..) {
                 le.tx.st.lock().wr_closed = true;
                 le.tx.rd_wq.wake_all();
@@ -811,23 +898,27 @@ impl Drop for Sock {
             }
         }
         if st.h.is_none() && st.listen.is_empty() { return }
-        let mut g = NET.lock();
-        let Some(n) = g.as_mut() else { return };
-        for h in st.listen.drain(..) { retire(n, h); }
-        if let Some(h) = st.h.take() {
-            if self.ty == SOCK_STREAM {
-                let s = n.set.get_mut::<tcp::Socket>(h);
-                // unread data will never be read: free its NIC buffers now,
-                // and keep data that still arrives out of NIC buffers (an
-                // orphan can linger in FIN-WAIT-2 for as long as the peer likes)
-                s.discard_rx();
-                s.set_loan_hooks(None);
-                s.close();
-                if s.state() == tcp::State::Closed { retire(n, h); } else { n.orphans.push(h); }
-            } else { n.set.remove(h); }
+        let mut cleanup = |n: &mut Net| {
+            for h in st.listen.drain(..) { retire(n, h); }
+            if let Some(h) = st.h.take() {
+                if self.ty == SOCK_STREAM {
+                    let s = n.set.get_mut::<tcp::Socket>(h);
+                    s.discard_rx();
+                    s.set_loan_hooks(None);
+                    s.close();
+                    if s.state() == tcp::State::Closed { retire(n, h); } else { n.orphans.push(h); }
+                } else { n.set.remove(h); }
+            }
+        };
+        if self.netns.is_init {
+            let mut g = NET.lock();
+            if let Some(n) = g.as_mut() { cleanup(n); }
+            drop(g);
+            PENDING.store(true, Ordering::Release);
+        } else {
+            let mut g = self.netns.inet.as_ref().unwrap().net.lock();
+            if let Some(n) = g.as_mut() { cleanup(n); }
         }
-        drop(g);
-        PENDING.store(true, Ordering::Release);
     }
 }
 
@@ -885,7 +976,7 @@ impl Inode for Sock {
                     le.rx.st.lock().len
                 } else {
                     match st.h {
-                        Some(h) => with(|n| if self.ty == SOCK_STREAM { n.set.get::<tcp::Socket>(h).recv_queue() } else { n.set.get_mut::<udp::Socket>(h).peek().map(|p| p.0.len()).unwrap_or(0) })?,
+                        Some(h) => self.with_net(|n| if self.ty == SOCK_STREAM { n.set.get::<tcp::Socket>(h).recv_queue() } else { n.set.get_mut::<udp::Socket>(h).peek().map(|p| p.0.len()).unwrap_or(0) })?,
                         None => 0,
                     }
                 };
@@ -897,10 +988,54 @@ impl Inode for Sock {
                 let n = if let Some(ref le) = st.loop_end {
                     le.tx.st.lock().len
                 } else {
-                    match (st.h, self.ty) { (Some(h), SOCK_STREAM) => with(|n| n.set.get::<tcp::Socket>(h).send_queue())?, _ => 0 }
+                    match (st.h, self.ty) { (Some(h), SOCK_STREAM) => self.with_net(|n| n.set.get::<tcp::Socket>(h).send_queue())?, _ => 0 }
                 };
                 uaccess::write(arg, &(n as i32))?;
                 Ok(0)
+            }
+            0x8913 => { // SIOCGIFFLAGS
+                let mut ifr = [0u8; 40];
+                uaccess::copy_from_user(&mut ifr, arg)?;
+                let nlen = ifr[..16].iter().position(|&b| b == 0).unwrap_or(16);
+                let name = &ifr[..nlen];
+                if name == b"lo" {
+                    let up = self.netns.lo_up.load(Ordering::Acquire);
+                    let flags: i16 = if up { 0x1 | 0x8 | 0x40 } else { 0x8 }; // IFF_UP | IFF_LOOPBACK | IFF_RUNNING
+                    ifr[16..18].copy_from_slice(&flags.to_ne_bytes());
+                    uaccess::copy_to_user(arg, &ifr)?;
+                    Ok(0)
+                } else {
+                    Err(ENODEV)
+                }
+            }
+            0x8914 => { // SIOCSIFFLAGS
+                let cur = crate::task::current();
+                let uns = cur.proc.user_ns();
+                if !crate::ns::ns_capable(&uns, cur.proc.keuid(), cur.proc.cap_eff(), &self.netns.user_ns, crate::ns::CAP_NET_ADMIN) {
+                    return Err(EPERM);
+                }
+                let mut ifr = [0u8; 40];
+                uaccess::copy_from_user(&mut ifr, arg)?;
+                let nlen = ifr[..16].iter().position(|&b| b == 0).unwrap_or(16);
+                if &ifr[..nlen] == b"lo" {
+                    let flags = i16::from_ne_bytes([ifr[16], ifr[17]]);
+                    self.netns.lo_up.store((flags & 1) != 0, Ordering::Release);
+                    Ok(0)
+                } else {
+                    Err(ENODEV)
+                }
+            }
+            0x8933 => { // SIOCGIFINDEX
+                let mut ifr = [0u8; 40];
+                uaccess::copy_from_user(&mut ifr, arg)?;
+                let nlen = ifr[..16].iter().position(|&b| b == 0).unwrap_or(16);
+                if &ifr[..nlen] == b"lo" {
+                    ifr[16..20].copy_from_slice(&1i32.to_ne_bytes());
+                    uaccess::copy_to_user(arg, &ifr)?;
+                    Ok(0)
+                } else {
+                    Err(ENODEV)
+                }
             }
             _ => Err(ENOTTY),
         }
@@ -917,9 +1052,9 @@ impl Sock {
             Peer::Unspec if !self.v6 => (Ipv4Address::UNSPECIFIED, 0),
             _ => return Err(EADDRNOTAVAIL),
         };
-        let ok = with(|n| addr.is_unspecified() || addr == Ipv4Address::new(127, 0, 0, 1) || n.iface.has_ip_addr(IpAddress::Ipv4(addr)))?;
+        let ok = self.with_net(|n| addr.is_unspecified() || addr.is_loopback() || n.iface.has_ip_addr(IpAddress::Ipv4(addr)))?;
         if !ok { return Err(EADDRNOTAVAIL) }
-        if port == 0 { port = with(ephemeral)?; }
+        if port == 0 { port = self.with_net(ephemeral)?; }
         st.local = Some(IpListenEndpoint { addr: if addr.is_unspecified() { None } else { Some(IpAddress::Ipv4(addr)) }, port });
         if self.ty == SOCK_DGRAM { drop(st); let mut st = self.st.lock(); self.udp_bind(&mut st)?; }
         Ok(())
@@ -933,12 +1068,18 @@ impl Sock {
                 Peer::V6Unreachable(_) => return Err(ENETUNREACH),
                 Peer::V4(a, port) => {
                     let a = if a.is_unspecified() { Ipv4Address::new(127, 0, 0, 1) } else { a };
-                    if !with(|n| n.iface.has_ip_addr(IpAddress::Ipv4(a)) || n.iface.ipv4_addr().is_some())? { return Err(ENETUNREACH) }
+                    if !self.netns.is_init {
+                        if !a.is_loopback() || !self.netns.lo_up.load(Ordering::Acquire) {
+                            return Err(ENETUNREACH);
+                        }
+                    } else if !self.with_net(|n| n.iface.has_ip_addr(IpAddress::Ipv4(a)) || n.iface.ipv4_addr().is_some())? {
+                        return Err(ENETUNREACH);
+                    }
                     st.remote = Some(IpEndpoint::new(IpAddress::Ipv4(a), port));
                     self.udp_bind(&mut st)?;
                     // pick the source address the route would use
                     if st.local.map(|l| l.addr.is_none()).unwrap_or(true) {
-                        let src = with(|n| n.iface.ipv4_addr())?;
+                        let src = self.with_net(|n| n.iface.ipv4_addr())?;
                         if let (Some(l), Some(s)) = (st.local.as_mut(), src) { l.addr = Some(IpAddress::Ipv4(s)); }
                     }
                     return Ok(())
@@ -950,15 +1091,20 @@ impl Sock {
             Peer::V6Unreachable(_) => return Err(ENETUNREACH),
             Peer::Unspec => return Err(EAFNOSUPPORT),
         };
+        if !self.netns.is_init {
+            if !a.is_loopback() || !self.netns.lo_up.load(Ordering::Acquire) {
+                return Err(ENETUNREACH);
+            }
+        }
         // Direct 2-copy L2-hot loopback fast path for local 127/8 TCP connections.
         if a.is_loopback() {
-            if let Some(lis) = loop_listener_find(a, port) {
+            if let Some(lis) = loop_listener_find_in(&self.netns, a, port) {
                 let local_port = {
                     let st = self.st.lock();
                     if st.listening { return Err(EINVAL) }
                     if st.connecting { return Err(EALREADY) }
                     if st.h.is_some() || st.loop_end.is_some() { return Err(EISCONN) }
-                    match st.local { Some(l) => l.port, None => with(ephemeral)? }
+                    match st.local { Some(l) => l.port, None => self.with_net(ephemeral)? }
                 };
                 let local_ep = IpEndpoint::new(IpAddress::Ipv4(a), local_port);
                 let remote_ep = IpEndpoint::new(IpAddress::Ipv4(a), port);
@@ -994,10 +1140,10 @@ impl Sock {
             if st.listening { return Err(EINVAL) }
             if st.connecting { return Err(EALREADY) }
             if st.h.is_some() || st.loop_end.is_some() { return Err(EISCONN) }
-            let local_port = match st.local { Some(l) => l.port, None => with(ephemeral)? };
+            let local_port = match st.local { Some(l) => l.port, None => self.with_net(ephemeral)? };
             let (rb, sb) = (st.rcvbuf.max(4096) as usize, st.sndbuf.max(4096) as usize);
             let (nodelay, ka) = (st.nodelay, st.keepalive.then_some(st.keepidle));
-            let h = with(|n| -> KResult<SocketHandle> {
+            let h = self.with_net(|n| -> KResult<SocketHandle> {
                 let mut s = tcp_new(n, rb, sb);
                 s.set_nagle_enabled(!nodelay);
                 s.set_keep_alive(ka.map(|k| Duration::from_secs(k as u64)));
@@ -1013,7 +1159,7 @@ impl Sock {
             st.connecting = true;
             if st.local.is_none() { st.local = Some(IpListenEndpoint { addr: None, port: local_port }); }
         }
-        flush();
+        self.flush_net();
         if nonblock { return Err(EINPROGRESS) }
         let r = wait_until(&[&*self.wq], None, || self.connect_done());
         r?
@@ -1023,7 +1169,7 @@ impl Sock {
     fn connect_done(&self) -> Option<KResult<()>> {
         let mut st = self.st.lock();
         let h = st.h?;
-        let state = with(|n| n.set.get::<tcp::Socket>(h).state()).ok()?;
+        let state = self.with_net(|n| n.set.get::<tcp::Socket>(h).state()).ok()?;
         match state {
             tcp::State::SynSent | tcp::State::SynReceived => None,
             tcp::State::Closed => {
@@ -1040,13 +1186,13 @@ impl Sock {
         if self.ty != SOCK_STREAM { return Err(EOPNOTSUPP) }
         let mut st = self.st.lock();
         if st.h.is_some() || st.loop_end.is_some() { return Err(EINVAL) }
-        if st.local.is_none() { st.local = Some(IpListenEndpoint { addr: None, port: with(ephemeral)? }); }
+        if st.local.is_none() { st.local = Some(IpListenEndpoint { addr: None, port: self.with_net(ephemeral)? }); }
         st.listening = true;
         st.loop_backlog = backlog.clamp(1, 128) as usize;
         let want = (backlog.clamp(1, LISTEN_POOL as i32)) as usize;
         let ep = st.local.unwrap();
         while st.listen.len() < want {
-            let h = with(|n| -> KResult<SocketHandle> {
+            let h = self.with_net(|n| -> KResult<SocketHandle> {
                 let mut s = tcp_new(n, LISTEN_BUF, LISTEN_BUF);
                 s.set_window_capacity(TCP_RCVBUF);
                 s.listen(ep).map_err(|_| EADDRINUSE)?;
@@ -1058,7 +1204,11 @@ impl Sock {
         }
         drop(st);
         let me_ptr = self as *const Sock;
-        let mut ls = LOOP_LISTENERS.lock();
+        let mut ls = if self.netns.is_init {
+            LOOP_LISTENERS.lock()
+        } else {
+            self.netns.inet.as_ref().unwrap().loop_listeners.lock()
+        };
         if !ls.iter().any(|(_, w)| w.as_ptr() == me_ptr) {
             ls.push((ep, self.me.clone()));
         }
@@ -1070,21 +1220,23 @@ impl Sock {
             Loop(LoopEnd, Arc<WaitQueue>),
             Smol(SocketHandle),
         }
-        if self.st.lock().loop_accept.is_empty() { softirq(); }
+        if self.st.lock().loop_accept.is_empty() {
+            if self.netns.is_init { softirq(); } else { self.flush_net(); }
+        }
         let got = wait_until(&[&*self.wq], None, || {
             let mut st = self.st.lock();
             if !st.listening { return Some(Err(EINVAL)) }
             if let Some((le, wq)) = st.loop_accept.pop_front() {
                 return Some(Ok(Accepted::Loop(le, wq)));
             }
-            let idx = with(|n| st.listen.iter().position(|&h| accepted(n.set.get::<tcp::Socket>(h).state()))).ok().flatten();
+            let idx = self.with_net(|n| st.listen.iter().position(|&h| accepted(n.set.get::<tcp::Socket>(h).state()))).ok().flatten();
             if let Some(i) = idx { return Some(Ok(Accepted::Smol(st.listen.remove(i)))) }
             if nonblock { return Some(Err(EAGAIN)) }
             None
         })??;
         let h = match got {
             Accepted::Loop(le, wq) => {
-                let c = Sock::new_with_wq(self.v6, SOCK_STREAM, wq);
+                let c = Sock::new_in(self.v6, SOCK_STREAM, wq, self.netns.clone());
                 let nd = self.st.lock().nodelay;
                 {
                     let mut cs = c.st.lock();
@@ -1102,7 +1254,7 @@ impl Sock {
         {
             let mut st = self.st.lock();
             let ep = st.local.unwrap();
-            if let Ok(Ok(nh)) = with(|n| -> KResult<SocketHandle> {
+            if let Ok(Ok(nh)) = self.with_net(|n| -> KResult<SocketHandle> {
                 let mut s = tcp_new(n, LISTEN_BUF, LISTEN_BUF);
                 s.set_window_capacity(TCP_RCVBUF);
                 s.listen(ep).map_err(|_| EADDRINUSE)?;
@@ -1111,13 +1263,13 @@ impl Sock {
                 Ok(h)
             }) { st.listen.push(nh); }
         }
-        let c = Sock::new(self.v6, SOCK_STREAM);
+        let c = Sock::new_in(self.v6, SOCK_STREAM, Arc::new(WaitQueue::new()), self.netns.clone());
         // lock order is socket state, then NET: read the listener's options first
         let (nd, rb, sb) = { let st = self.st.lock(); (st.nodelay, st.rcvbuf.max(4096) as usize, st.sndbuf.max(4096) as usize) };
         {
             let mut cs = c.st.lock();
             cs.h = Some(h);
-            let l = with(|n| {
+            let l = self.with_net(|n| {
                 // the connection waited with the listener's small buffers; give
                 // it full-size ones (its window scale was chosen for them)
                 let mut donor = tcp_alloc(n, rb, sb);
@@ -1143,9 +1295,21 @@ impl Sock {
             let (h, dst) = {
                 let mut st = self.st.lock();
                 let dst = match to {
-                    Some(Peer::V4(a, p)) => IpEndpoint::new(IpAddress::Ipv4(if a.is_unspecified() { Ipv4Address::new(127, 0, 0, 1) } else { a }), p),
+                    Some(Peer::V4(a, p)) => {
+                        let a = if a.is_unspecified() { Ipv4Address::new(127, 0, 0, 1) } else { a };
+                        if !self.netns.is_init && (!a.is_loopback() || !self.netns.lo_up.load(Ordering::Acquire)) {
+                            return Err(ENETUNREACH);
+                        }
+                        IpEndpoint::new(IpAddress::Ipv4(a), p)
+                    }
                     Some(Peer::V6Unreachable(_)) => return Err(ENETUNREACH),
-                    Some(Peer::Unspec) | None => st.remote.ok_or(EDESTADDRREQ)?,
+                    Some(Peer::Unspec) | None => {
+                        let ep = st.remote.ok_or(EDESTADDRREQ)?;
+                        if !self.netns.is_init && !self.netns.lo_up.load(Ordering::Acquire) {
+                            return Err(ENETUNREACH);
+                        }
+                        ep
+                    }
                 };
                 (self.udp_bind(&mut st)?, dst)
             };
@@ -1159,14 +1323,14 @@ impl Sock {
             src.get(0, data)?;
             let data = &*data;
             let r = wait_until(&[&*self.wq], None, || {
-                match with(|n| n.set.get_mut::<udp::Socket>(h).send_slice(data, dst)) {
+                match self.with_net(|n| n.set.get_mut::<udp::Socket>(h).send_slice(data, dst)) {
                     Ok(Ok(())) => Some(Ok(len)),
                     Ok(Err(udp::SendError::BufferFull)) => if nonblock { Some(Err(EAGAIN)) } else { None },
                     Ok(Err(udp::SendError::Unaddressable)) => Some(Err(ENETUNREACH)),
                     Err(e) => Some(Err(e)),
                 }
             })?;
-            { let _s = crate::prof::span(crate::prof::P::SendFlush); flush(); }
+            { let _s = crate::prof::span(crate::prof::P::SendFlush); self.flush_net(); }
             return r;
         }
         // Direct 2-copy L2-hot loopback send fast path
@@ -1246,7 +1410,7 @@ impl Sock {
         let mut done = 0;
         while done < len {
             let r = wait_until(&[&*self.wq], deadline, || {
-                let r = with(|n| {
+                let r = self.with_net(|n| {
                     let s = n.set.get_mut::<tcp::Socket>(h);
                     if !s.may_send() { return Err(if s.state() == tcp::State::Closed { ECONNRESET } else { EPIPE }) }
                     if s.state() == tcp::State::SynSent || s.state() == tcp::State::SynReceived { return Ok(0) }
@@ -1267,7 +1431,7 @@ impl Sock {
             let mut want = room.min(len - done);
             while want > 0 {
                 let _c = crate::prof::span(crate::prof::P::TcpSendCopy);
-                let r = with(|nn| nn.set.get_mut::<tcp::Socket>(h).send(|buf| {
+                let r = self.with_net(|nn| nn.set.get_mut::<tcp::Socket>(h).send(|buf| {
                     let k = buf.len().min(want);
                     match src.get(done, &mut buf[..k]) { Ok(()) => (k, Ok(k)), Err(e) => (0, Err(e)) }
                 }))?;
@@ -1276,7 +1440,7 @@ impl Sock {
                 done += sent;
                 want -= sent;
             }
-            if !cork(h) { let _s = crate::prof::span(crate::prof::P::SendFlush); flush(); }
+            if !self.cork_net(h) { let _s = crate::prof::span(crate::prof::P::SendFlush); self.flush_net(); }
         }
         Ok(done)
     }
@@ -1366,7 +1530,7 @@ impl Sock {
             let h = { let mut st = self.st.lock(); self.udp_bind(&mut st)? };
             // copy the datagram from smoltcp's buffer straight to user memory
             let r = wait_until(&[&*self.wq], deadline, || {
-                let r = with(|n| {
+                let r = self.with_net(|n| {
                     let s = n.set.get_mut::<udp::Socket>(h);
                     let res = if peek { s.peek().map(|(b, m)| (b, m.endpoint)) } else { s.recv().map(|(b, m)| (b, m.endpoint)) };
                     res.ok().map(|(b, from)| { let k = b.len().min(len); dst.put(0, &b[..k]).map(|()| (k, b.len(), from)) })
@@ -1387,7 +1551,7 @@ impl Sock {
         loop {
             let r = wait_until(&[&*self.wq], deadline, || {
                 if self.st.lock().shut_rd { return Some(Ok(0usize)) }
-                let r = with(|n| {
+                let r = self.with_net(|n| {
                     let s = n.set.get_mut::<tcp::Socket>(h);
                     if s.can_recv() { Ok(Some(s.recv_queue())) }
                     else if !s.may_recv() { if s.state() == tcp::State::Closed && s.remote_endpoint().is_none() { Ok(Some(0)) } else { Ok(Some(0)) } }
@@ -1411,13 +1575,13 @@ impl Sock {
                 let got = if peek {
                     let n = want.min(4096);
                     let chunk = unsafe { core::slice::from_raw_parts_mut(chunk.as_mut_ptr() as *mut u8, n) };
-                    let g = with(|nn| nn.set.get_mut::<tcp::Socket>(h).peek_slice(chunk).unwrap_or(0))?;
+                    let g = self.with_net(|nn| nn.set.get_mut::<tcp::Socket>(h).peek_slice(chunk).unwrap_or(0))?;
                     dst.put(done, &chunk[..g])?;
                     g
                 } else {
                     // copy from the socket's ring straight to user memory
                     let _c = crate::prof::span(crate::prof::P::TcpRecvCopy);
-                    let r = with(|nn| nn.set.get_mut::<tcp::Socket>(h).recv(|buf| {
+                    let r = self.with_net(|nn| nn.set.get_mut::<tcp::Socket>(h).recv(|buf| {
                         let k = buf.len().min(want);
                         match dst.put(done, &buf[..k]) { Ok(()) => (k, Ok(k)), Err(e) => (0, Err(e)) }
                     }))?;
@@ -1432,8 +1596,8 @@ impl Sock {
         }
         // a window update worth sending goes out now rather than at the next
         // interrupt; small reads leave the window as it was and need no poll
-        if !peek && done > 0 && with(|n| { let s = n.set.get_mut::<tcp::Socket>(h); s.ack_on_read() | s.window_to_update() }).unwrap_or(false) {
-            let _s = crate::prof::span(crate::prof::P::RecvFlush); flush();
+        if !peek && done > 0 && self.with_net(|n| { let s = n.set.get_mut::<tcp::Socket>(h); s.ack_on_read() | s.window_to_update() }).unwrap_or(false) {
+            let _s = crate::prof::span(crate::prof::P::RecvFlush); self.flush_net();
         }
         Ok((done, done, Vec::new()))
     }
@@ -1460,10 +1624,10 @@ impl Sock {
         if how != 1 { st.shut_rd = true; }
         if how != 0 {
             st.shut_wr = true;
-            if let Some(h) = st.h { with(|n| n.set.get_mut::<tcp::Socket>(h).close())?; }
+            if let Some(h) = st.h { self.with_net(|n| n.set.get_mut::<tcp::Socket>(h).close())?; }
         }
         drop(st);
-        flush();
+        self.flush_net();
         self.wq.wake_all();
         Ok(())
     }
@@ -1476,11 +1640,11 @@ impl Sock {
         if peer {
             if self.ty == SOCK_DGRAM { return st.remote.map(|r| self.sockaddr(Some(r), None)).ok_or(ENOTCONN) }
             let h = st.h.ok_or(ENOTCONN)?;
-            let r = with(|n| n.set.get::<tcp::Socket>(h).remote_endpoint())?.ok_or(ENOTCONN)?;
+            let r = self.with_net(|n| n.set.get::<tcp::Socket>(h).remote_endpoint())?.ok_or(ENOTCONN)?;
             return Ok(self.sockaddr(Some(r), None));
         }
         if let (Some(h), SOCK_STREAM) = (st.h, self.ty) {
-            if let Some(l) = with(|n| n.set.get::<tcp::Socket>(h).local_endpoint())? { return Ok(self.sockaddr(Some(l), None)) }
+            if let Some(l) = self.with_net(|n| n.set.get::<tcp::Socket>(h).local_endpoint())? { return Ok(self.sockaddr(Some(l), None)) }
         }
         Ok(self.sockaddr(None, st.local))
     }
@@ -1495,7 +1659,7 @@ impl Sock {
                 st.keepalive = int()? != 0;
                 if let (Some(h), SOCK_STREAM) = (st.h, self.ty) {
                     let ka = st.keepalive.then(|| Duration::from_secs(st.keepidle as u64));
-                    with(|n| n.set.get_mut::<tcp::Socket>(h).set_keep_alive(ka))?;
+                    self.with_net(|n| n.set.get_mut::<tcp::Socket>(h).set_keep_alive(ka))?;
                 }
             }
             (1, 20) | (1, 21) => {                                                           // SO_RCVTIMEO / SO_SNDTIMEO
@@ -1509,7 +1673,7 @@ impl Sock {
             (6, 1) => {                                                                      // TCP_NODELAY
                 if self.ty != SOCK_STREAM { return Err(EOPNOTSUPP) }
                 st.nodelay = int()? != 0;
-                if let Some(h) = st.h { let nd = st.nodelay; with(|n| n.set.get_mut::<tcp::Socket>(h).set_nagle_enabled(!nd))?; }
+                if let Some(h) = st.h { let nd = st.nodelay; self.with_net(|n| n.set.get_mut::<tcp::Socket>(h).set_nagle_enabled(!nd))?; }
             }
             (6, 4) => {                                                                      // TCP_KEEPIDLE
                 let v = int()?;
