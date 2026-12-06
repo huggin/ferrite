@@ -402,15 +402,20 @@ pub fn zero_pages(pfn: usize, n: usize) {
     // ERMS rep stosb: 64-byte full-cache-line zero-fill microcode on Raptor Lake
     unsafe { core::arch::asm!("rep stosb", inout("rdi") p2v((pfn as u64) << 12) => _, inout("rcx") n * PAGE_SIZE => _, in("al") 0u8, options(nostack)) };
 }
-/// Zero a 2 MiB huge page with 256-bit AVX2 non-temporal streaming stores (`vmovntdq`).
-/// Saves and restores `ymm0` on a 32-byte aligned stack slot (without `vzeroupper`,
-/// preserving all user `ymm0..15` state bit-for-bit in non-preemptive kernel context).
-/// Each 64-byte cache line is written in two 32-byte streaming stores, avoiding both
-/// RFO L2-cache eviction and scalar 8-byte `movnti` write-combining stalls.
+/// Zero a 2 MiB huge page with hybrid clearing (matching Linux `folio_zero_user`):
+/// the faulting 64 KiB window around `fault_off` is zeroed temporally via ERMS
+/// `rep stosb` so immediate user reads/writes hit L1/L2, while the remaining
+/// 1,984 KiB is streamed with 256-bit AVX2 `vmovntdq` (48 GB/s, zero L2 eviction).
+/// Saves and restores `ymm0` without `vzeroupper` in non-preemptive kernel context.
 #[inline(never)]
-pub fn zero_huge_avx2(pfn: usize) {
-    let start = p2v((pfn as u64) << 12);
-    let end = start + (512 * PAGE_SIZE) as u64;
+pub fn zero_huge_hybrid(pfn: usize, fault_off: usize) {
+    const HUGE_BYTES: usize = 512 * PAGE_SIZE;
+    const HOT_WIN: usize = 64 * 1024;
+    let base = p2v((pfn as u64) << 12);
+    let hot_start = (fault_off & !(HOT_WIN - 1)).min(HUGE_BYTES - HOT_WIN) as u64;
+    let hot_end = hot_start + HOT_WIN as u64;
+    let end = base + HUGE_BYTES as u64;
+
     #[repr(C, align(32))]
     struct YmmSave([u8; 32]);
     let mut saved = core::mem::MaybeUninit::<YmmSave>::uninit();
@@ -418,29 +423,55 @@ pub fn zero_huge_avx2(pfn: usize) {
         core::arch::asm!(
             "vmovdqu [{save}], ymm0",
             "vpxor ymm0, ymm0, ymm0",
+            // Prefix [base .. base + hot_start)
+            "cmp {p1}, {e1}",
+            "jae 3f",
             ".p2align 5",
             "2:",
-            "vmovntdq [{p}], ymm0",
-            "vmovntdq [{p} + 32], ymm0",
-            "vmovntdq [{p} + 64], ymm0",
-            "vmovntdq [{p} + 96], ymm0",
-            "add {p}, 128",
-            "cmp {p}, {e}",
+            "vmovntdq [{p1}], ymm0",
+            "vmovntdq [{p1} + 32], ymm0",
+            "vmovntdq [{p1} + 64], ymm0",
+            "vmovntdq [{p1} + 96], ymm0",
+            "add {p1}, 128",
+            "cmp {p1}, {e1}",
             "jb 2b",
+            "3:",
+            // Suffix [base + hot_end .. end)
+            "cmp {p2}, {e2}",
+            "jae 5f",
+            ".p2align 5",
+            "4:",
+            "vmovntdq [{p2}], ymm0",
+            "vmovntdq [{p2} + 32], ymm0",
+            "vmovntdq [{p2} + 64], ymm0",
+            "vmovntdq [{p2} + 96], ymm0",
+            "add {p2}, 128",
+            "cmp {p2}, {e2}",
+            "jb 4b",
+            "5:",
             "sfence",
             "vmovdqu ymm0, [{save}]",
             save = in(reg) saved.as_mut_ptr(),
-            p = inout(reg) start => _,
-            e = in(reg) end,
+            p1 = inout(reg) base => _,
+            e1 = in(reg) base + hot_start,
+            p2 = inout(reg) base + hot_end => _,
+            e2 = in(reg) end,
+            options(nostack)
+        );
+        // Temporal ERMS zeroing of the faulting 64 KiB window last so it stays hot in L1/L2
+        core::arch::asm!(
+            "rep stosb",
+            inout("rdi") base + hot_start => _,
+            inout("rcx") HOT_WIN => _,
+            in("al") 0u8,
             options(nostack)
         );
     }
 }
 /// A zeroed, naturally aligned 2 MiB block whose 512 pages are refcounted
-/// individually (each starts at 1), so a huge mapping can later be split or
-/// freed page by page. Uses the per-CPU order-9 cache first to avoid global
-/// buddy lock bouncing on multi-threaded THP workloads.
-pub fn alloc_huge() -> Option<usize> {
+/// individually (each starts at 1), keeping the 64 KiB window around `fault_off`
+/// warm in L1/L2 while streaming the rest non-temporally.
+pub fn alloc_huge_at(fault_off: usize) -> Option<usize> {
     let pfn = {
         let mut p = my_pcp().lock();
         if p.nhuge > 0 {
@@ -455,7 +486,7 @@ pub fn alloc_huge() -> Option<usize> {
         None => BUDDY.lock().alloc(9)?,
     };
     for i in 0..512 { meta(pfn + i).refcount.store(1, Ordering::Relaxed); }
-    zero_huge_avx2(pfn);
+    zero_huge_hybrid(pfn, fault_off);
     Some(pfn)
 }
 /// Drop one reference to a 2 MiB block of 512 contiguous pages. When this

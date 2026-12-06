@@ -759,7 +759,7 @@ impl Mm {
                 None
             }
             Prep::Huge(h) => {
-                let pfn = frame::alloc_huge()?;
+                let pfn = frame::alloc_huge_at((addr - h) as usize)?;
                 let w = self.inner.write();
                 if let Some(vma) = find_vma(&w.vmas, addr) {
                     if write && vma.prot & PROT_WRITE != 0 && vma.file.is_none() && !vma.shared()
@@ -835,7 +835,7 @@ impl Mm {
             if h >= vma.start && h + HUGE <= vma.end {
                 let pde = paging::pde(self.pml4, h, true).ok_or(ENOMEM)?;
                 if *pde == 0 {
-                    if let Some(pfn) = frame::alloc_huge() {
+                    if let Some(pfn) = frame::alloc_huge_at((addr - h) as usize) {
                         *pde = ((pfn as u64) << 12) | pte_flags(vma.prot, true) | PS;
                         return Ok(());
                     }
