@@ -147,6 +147,8 @@ impl RawChunk {
         Ok(Self { pfn, order, len })
     }
     #[inline]
+    fn phys(&self) -> u64 { (self.pfn as u64) << 12 }
+    #[inline]
     fn as_mut_slice(&mut self) -> &mut [u8] {
         unsafe { core::slice::from_raw_parts_mut(p2v((self.pfn as u64) << 12) as *mut u8, self.len) }
     }
@@ -654,7 +656,7 @@ impl Ext4Fs {
             if j == i + 1 {
                 let dev_bs = self.dev.block_size() as u64;
                 if bs == 4096 && 4096 % dev_bs == 0 {
-                    self.dev.write_page_dma((start_blk * 4096) / dev_bs, entries[i].1.pfn, use_fua)?;
+                    self.dev.write_phys_dma((start_blk * 4096) / dev_bs, (entries[i].1.pfn as u64) << 12, 4096, use_fua)?;
                 } else if use_fua {
                     if !self.write_bytes_raw_fua(start_blk * bs as u64, &entries[i].1)? { all_fua = false; }
                 } else {
@@ -709,19 +711,14 @@ impl Ext4Fs {
         self.write_data_block_buf(blk, BlockBuf::from_slice(data)?)
     }
 
-    /// Multi-block contiguous data write (`data.len() == count * block_size`, up to 256 KiB).
-    /// Large writes (>= 64 KiB) stream directly to NVMe (one command, zero extra staging copy)
-    /// while populating the block cache OUTSIDE the cache SpinLock; smaller writes buffer in
-    /// `dirty_data` for coalescing.
-    fn write_data_run(&self, start_blk: u64, data: &[u8]) -> KResult<()> {
+    /// Multi-block contiguous data write (`data.len() == count * block_size`, up to 1 MiB).
+    /// Large writes (>= 64 KiB) stream directly to NVMe via zero-bounce `write_phys_dma`
+    /// when backed by a page-aligned contiguous `RawChunk` (`phys_base`), while populating
+    /// the block cache OUTSIDE the cache lock; smaller writes buffer in `dirty_data`.
+    fn write_data_run(&self, start_blk: u64, data: &[u8], phys_base: Option<u64>) -> KResult<()> {
         let bs = self.block_size;
         if data.is_empty() || data.len() % bs != 0 { return Err(EINVAL); }
         let nblks = data.len() / bs;
-        // Allocate & copy pfn-backed BlockBufs OUTSIDE the cache SpinLock
-        let mut bufs: Vec<BlockBuf> = Vec::with_capacity(nblks);
-        for i in 0..nblks {
-            bufs.push(BlockBuf::from_slice(&data[i * bs..(i + 1) * bs])?);
-        }
         if !self.journaled || nblks >= 16 {
             if self.journaled {
                 let mut tx = self.tx.lock();
@@ -731,12 +728,25 @@ impl Ext4Fs {
                     }
                 }
             }
-            self.write_bytes_raw(start_blk * bs as u64, data)?;
+            let dev_bs = self.dev.block_size() as u64;
+            if let Some(pa) = phys_base.filter(|&p| (p & 4095) == 0 && bs == 4096 && 4096 % dev_bs == 0) {
+                self.dev.write_phys_dma((start_blk * 4096) / dev_bs, pa, data.len(), false)?;
+            } else {
+                self.write_bytes_raw(start_blk * bs as u64, data)?;
+            }
+            let mut bufs: Vec<BlockBuf> = Vec::with_capacity(nblks);
+            for i in 0..nblks {
+                bufs.push(BlockBuf::from_slice(&data[i * bs..(i + 1) * bs])?);
+            }
             let mut c = self.cache.write();
             for (i, b) in bufs.into_iter().enumerate() {
                 self.cache_insert_locked(&mut c, start_blk + i as u64, b);
             }
             return Ok(());
+        }
+        let mut bufs: Vec<BlockBuf> = Vec::with_capacity(nblks);
+        for i in 0..nblks {
+            bufs.push(BlockBuf::from_slice(&data[i * bs..(i + 1) * bs])?);
         }
         let need_flush = {
             let mut c = self.cache.write();
@@ -2302,13 +2312,14 @@ impl Inode for Ext4Inode {
         if total == 0 { return Ok(0); }
 
         let bs = self.fs.block_size;
-        let max_io_blks = ((256 * 1024) / bs).max(1) as u32;
+        let max_io_blks = ((1024 * 1024) / bs).max(1) as u32;
         let mut stack_buf = core::mem::MaybeUninit::<[u8; 4096]>::uninit();
         let mut heap_chunk: Option<RawChunk> = if total > 4096 {
-            Some(RawChunk::new(total.min(256 * 1024))?)
+            Some(RawChunk::new(total.min(1024 * 1024))?)
         } else {
             None
         };
+        let chunk_phys_base = heap_chunk.as_ref().map(|rc| rc.phys());
         let kbuf: &mut [u8] = match heap_chunk.as_mut() {
             Some(rc) => rc.as_mut_slice(),
             None => unsafe { core::slice::from_raw_parts_mut(stack_buf.as_mut_ptr() as *mut u8, total) },
@@ -2337,7 +2348,7 @@ impl Inode for Ext4Inode {
                     if let Some((pblk, run)) = self.resolve_run_from(meta.flags, &meta.i_block, lblock, want_blks)? {
                         if in_blk == 0 && rem >= bs {
                             let bytes = (run as usize) * bs;
-                            self.fs.write_data_run(pblk, &chunk[pos..pos + bytes])?;
+                            self.fs.write_data_run(pblk, &chunk[pos..pos + bytes], chunk_phys_base.map(|b| b + pos as u64))?;
                             pos += bytes;
                         } else {
                             let take = rem.min(bs - in_blk);
@@ -2365,7 +2376,7 @@ impl Inode for Ext4Inode {
                                 if cur_in == 0 && cur_rem >= bs {
                                     let full_blks = (cur_rem / bs).min(got as usize - bi).min(max_io_blks as usize);
                                     let bytes = full_blks * bs;
-                                    self.fs.write_data_run(pblk + bi as u64, &chunk[pos..pos + bytes])?;
+                                    self.fs.write_data_run(pblk + bi as u64, &chunk[pos..pos + bytes], chunk_phys_base.map(|b| b + pos as u64))?;
                                     pos += bytes;
                                     bi += full_blks;
                                 } else {

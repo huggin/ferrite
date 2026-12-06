@@ -39,9 +39,9 @@ pub trait BlockDevice: Send + Sync {
         }
         Ok(())
     }
-    /// Zero-bounce write of a single 4 KiB physical frame `pfn` (optional FUA).
-    fn write_page_dma(&self, lba: u64, pfn: usize, fua: bool) -> KResult<()> {
-        let src = unsafe { core::slice::from_raw_parts(p2v((pfn as u64) << 12) as *const u8, 4096) };
+    /// Zero-bounce write of `len` bytes from physically contiguous RAM at `phys` (page-aligned).
+    fn write_phys_dma(&self, lba: u64, phys: u64, len: usize, fua: bool) -> KResult<()> {
+        let src = unsafe { core::slice::from_raw_parts(p2v(phys) as *const u8, len) };
         if fua { self.write_blocks_fua(lba, src) } else { self.write_blocks(lba, src) }
     }
     /// Flush volatile device write caches to durable storage.
@@ -97,9 +97,10 @@ impl BlockDevice for PartDev {
         let phys = self.check_range(lba, pfns.len() * 4096)?;
         self.parent.read_pages_dma(phys, pfns)
     }
-    fn write_page_dma(&self, lba: u64, pfn: usize, fua: bool) -> KResult<()> {
-        let phys = self.check_range(lba, 4096)?;
-        self.parent.write_page_dma(phys, pfn, fua)
+    fn write_phys_dma(&self, lba: u64, phys: u64, len: usize, fua: bool) -> KResult<()> {
+        if len == 0 { return Ok(()); }
+        let start = self.check_range(lba, len)?;
+        self.parent.write_phys_dma(start, phys, len, fua)
     }
     fn flush(&self) -> KResult<()> { self.parent.flush() }
     fn writable(&self, lba: u64, count: u64) -> bool {
