@@ -33,7 +33,24 @@ mkdir -p /var/log
   ls -la /dev/input 2>/dev/null || true
 } > /var/log/ferrite-boot.log 2>&1
 sync
+chmod 0666 /dev/input/event* /dev/ttyS0 /dev/console 2>/dev/null || true
 [ -x /etc/rc.local ] && /etc/rc.local
 echo "ferrite $(uname -r): root $(awk '$2 == "/" {print $1}' /proc/mounts), $(df -h / | awk 'NR == 2 {print $4}') free. Type 'desktop' for Sway."
-cd /root
-while :; do setsid -c /usr/bin/zsh -l </dev/ttyS0 >/dev/ttyS0 2>&1; sleep 1; done
+DEF_LINE=$(awk -F: '$3 == 1000 {print $1 ":" $6; exit}' /etc/passwd 2>/dev/null || true)
+if [ -n "$DEF_LINE" ] && command -v setpriv >/dev/null 2>&1; then
+  DEF_USER=${DEF_LINE%%:*}
+  DEF_HOME=${DEF_LINE#*:}
+  mkdir -p -m 700 /run/user/1000
+  chown 1000:1000 /run/user/1000
+  cd "$DEF_HOME"
+  while :; do
+    setsid -c setpriv --reuid=1000 --regid=1000 --init-groups \
+      env HOME="$DEF_HOME" USER="$DEF_USER" LOGNAME="$DEF_USER" TERM=linux LANG=en_US.UTF-8 \
+      PATH="$DEF_HOME/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/bin" \
+      /usr/bin/zsh -l </dev/ttyS0 >/dev/ttyS0 2>&1
+    sleep 1
+  done
+else
+  cd /root
+  while :; do setsid -c /usr/bin/zsh -l </dev/ttyS0 >/dev/ttyS0 2>&1; sleep 1; done
+fi

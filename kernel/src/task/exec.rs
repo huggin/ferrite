@@ -176,12 +176,28 @@ fn exec_depth(f: &mut TrapFrame, path: &[u8], mut argv: Vec<Vec<u8>>, envp: Vec<
     crate::random::fill(&mut rnd);
     let random = push_bytes(&mut sp, &rnd)?;
     sp &= !15;
+    let mut secure = 0u64;
+    if (st.mode & 0o6000) != 0 {
+        let p = &current().proc;
+        let mut inner = p.inner.lock();
+        if (st.mode & 0o4000) != 0 && inner.creds.euid != st.uid {
+            inner.creds.euid = st.uid;
+            inner.creds.suid = st.uid;
+            p.set_euid(st.uid);
+            secure = 1;
+        }
+        if (st.mode & 0o2000) != 0 && inner.creds.egid != st.gid {
+            inner.creds.egid = st.gid;
+            inner.creds.sgid = st.gid;
+            secure = 1;
+        }
+    }
     let creds = current().proc.creds();
     let (_, _, _, edx1) = crate::arch::cpu::cpuid(1, 0);
     let auxv: [(u64, u64); 21] = [
         (33, vdso), (16, edx1 as u64), (6, 4096), (17, 100), (3, main.phdr), (4, 56), (5, main.phnum as u64),
         (7, interp_base), (8, 0), (9, main.entry), (11, creds.uid as u64), (12, creds.euid as u64),
-        (13, creds.gid as u64), (14, creds.egid as u64), (23, 0), (25, random), (26, 2), (31, execfn_addr),
+        (13, creds.gid as u64), (14, creds.egid as u64), (23, secure), (25, random), (26, 2), (31, execfn_addr),
         (15, platform), (51, 2048 + 512 + 440), (0, 0),
     ];
     let words = 1 + arg_ptrs.len() + 1 + env_ptrs.len() + 1 + auxv.len() * 2;
