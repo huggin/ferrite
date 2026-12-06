@@ -173,6 +173,7 @@ pub fn open_path(dirfd: i32, p: &[u8], flags: u32, mode: u32) -> KResult<Arc<Fil
     }
     let start = start_at(dirfd, p)?;
     let follow = flags & O_NOFOLLOW == 0;
+    let mut created = false;
     let (inode, canon): (Arc<dyn Inode>, SmallPath) = if flags & O_CREAT != 0 {
         let (dir, dpath, name) = fs::resolve_parent(start, p)?;
         if name == b"." || name == b".." || p.ends_with(b"/") { return Err(EISDIR) }
@@ -200,6 +201,7 @@ pub fn open_path(dirfd: i32, p: &[u8], flags: u32, mode: u32) -> KResult<Arc<Fil
                                     Err(ENOENT) => {
                                         check_dir_write(&td)?;
                                         let um = task::current().umask();
+                                        created = true;
                                         break (td.create(&tname, S_IFREG | (mode & 0o7777 & !um), 0)?, fs::join(&tdp, &tname).into());
                                     }
                                     Err(e) => return Err(e),
@@ -213,6 +215,7 @@ pub fn open_path(dirfd: i32, p: &[u8], flags: u32, mode: u32) -> KResult<Arc<Fil
             Err(ENOENT) => {
                 check_dir_write(&dir)?;
                 let um = task::current().umask();
+                created = true;
                 (dir.create(&name, S_IFREG | (mode & 0o7777 & !um), 0)?, fs::join(&dpath, &name).into())
             }
             Err(e) => return Err(e),
@@ -226,8 +229,8 @@ pub fn open_path(dirfd: i32, p: &[u8], flags: u32, mode: u32) -> KResult<Arc<Fil
     let acc = flags & O_ACCMODE;
     if m == S_IFDIR && (acc != O_RDONLY || flags & O_CREAT != 0) && flags & O_PATH == 0 { return Err(EISDIR) }
     if flags & O_PATH != 0 { return File::new(inode, flags, canon) }
-    // permission check (root bypasses all, lock-free euid check)
-    if current().proc.euid() != 0 {
+    // permission check (root bypasses all; POSIX: mode on O_CREAT applies only to future opens)
+    if !created && current().proc.euid() != 0 {
         let creds = current().proc.creds();
         let st = inode.stat();
         let bits = if st.uid == creds.euid { st.mode >> 6 } else if st.gid == creds.egid { st.mode >> 3 } else { st.mode } & 7;

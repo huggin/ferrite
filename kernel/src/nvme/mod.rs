@@ -44,7 +44,7 @@ const REG_ACQ: usize = 0x30;
 const REG_DBS: usize = 0x1000;
 
 /// How long one I/O command may take before its queue is retired.
-const IO_TIMEOUT_NS: u64 = 5_000_000_000;
+const IO_TIMEOUT_NS: u64 = 15_000_000_000;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -309,10 +309,13 @@ impl NvmeCtrl {
             }
         }
         let Some(cqe) = q.done.take() else {
+            let raw_cqe = unsafe { core::ptr::read_volatile((q.ring.cq_va as *const Cqe).add(q.ring.cq_head as usize)) };
+            let csts = r32(self.bar_va, REG_CSTS);
+            crate::println!("{}: I/O queue {} timed out (op={:#x} cid={} sq_tail={} cq_head={} phase={} cqe_cid={} cqe_st={:#x} csts={:#x}); retired",
+                self.name, qidx + 1, sqe.cdw0 as u8, cid, q.ring.sq_tail, q.ring.cq_head, q.ring.phase, raw_cqe.cid, raw_cqe.status, csts);
             q.dead = true;
             drop(q);
             wq.wake_all();
-            crate::println!("{}: I/O queue {} timed out; retired (its buffer may still be in use by the drive)", self.name, qidx + 1);
             return Err(ETIMEDOUT);
         };
         let ok = (cqe.status >> 1) & 0x7fff == 0;
@@ -322,7 +325,10 @@ impl NvmeCtrl {
         q.busy = false;
         drop(q);
         wq.wake_all();
-        if ok { Ok(cqe) } else { Err(EIO) }
+        if ok { Ok(cqe) } else {
+            crate::println!("nvme: I/O error op={:#x} lba={:#x} nlb={} sc={:#x}", sqe.cdw0 as u8, ((sqe.cdw11 as u64) << 32) | sqe.cdw10 as u64, sqe.cdw12 & 0xffff, (cqe.status >> 1) & 0x7fff);
+            Err(EIO)
+        }
     }
 
     fn flush(&self, nsid: u32) -> KResult<()> {

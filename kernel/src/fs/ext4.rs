@@ -17,7 +17,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::any::Any;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use crate::blk::BlockDevice;
 use crate::errno::*;
 use crate::fs::{
@@ -25,7 +25,7 @@ use crate::fs::{
     DT_REG, DT_SOCK, DT_UNKNOWN, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG,
 };
 use crate::mm::{frame, p2v};
-use crate::sync::SpinLock;
+use crate::sync::{SleepMutex, SpinLock};
 
 const EXT4_SUPER_MAGIC: u16 = 0xEF53;
 const EXT4_INDEX_FL: u32 = 0x0000_1000;
@@ -63,7 +63,7 @@ fn mode_to_ft(mode: u32) -> u8 {
     }
 }
 
-const CACHE_MAX_BLOCKS: usize = 512; // 2 MiB at 4 KiB blocks
+const CACHE_MAX_BLOCKS: usize = 4096; // 16 MiB at 4 KiB blocks
 const EXT4_MAX_INIT_EXTENT: u32 = 32768;
 
 #[inline]
@@ -291,10 +291,11 @@ struct Ext4Fs {
     gdt_block: u64,
     next_alloc_group: AtomicU32,
     recover_set: AtomicBool,
-    meta_lock: SpinLock<()>,
-    journal: SpinLock<Option<jbd2::Journal>>,
+    meta_lock: SleepMutex<()>,
+    journal: SleepMutex<Option<jbd2::Journal>>,
     tx: SpinLock<TxState>,
     cache: SpinLock<BTreeMap<u64, Arc<[u8]>>>,
+    cache_evict: AtomicU64,
     inodes: SpinLock<BTreeMap<u32, Arc<Ext4Inode>>>,
 }
 
@@ -349,20 +350,40 @@ impl Ext4Fs {
         Ok(())
     }
 
+    fn cache_insert(&self, blk: u64, arc: Arc<[u8]>) {
+        let mut c = self.cache.lock();
+        if c.len() >= CACHE_MAX_BLOCKS && !c.contains_key(&blk) {
+            // Sweep eviction cursor above low metadata blocks (superblock/GDT/group 0)
+            let cur = self.cache_evict.load(Ordering::Relaxed).max(256);
+            let victim = c.range(cur..).next().map(|(&k, _)| k)
+                .or_else(|| c.range(256..).next().map(|(&k, _)| k))
+                .or_else(|| c.keys().next_back().copied());
+            if let Some(v) = victim {
+                c.remove(&v);
+                self.cache_evict.store(v.saturating_add(1), Ordering::Relaxed);
+            }
+        }
+        c.insert(blk, arc);
+    }
+
     fn read_block(&self, blk: u64) -> KResult<Arc<[u8]>> {
+        // Always serve uncommitted JBD2 metadata from the active transaction first,
+        // even if the block cache evicted it during a large write.
+        {
+            let tx = self.tx.lock();
+            if tx.active {
+                if let Some(b) = tx.dirty.get(&blk) {
+                    return Ok(Arc::from(b.as_slice()));
+                }
+            }
+        }
         if let Some(b) = self.cache.lock().get(&blk) {
             return Ok(b.clone());
         }
         let mut buf = vec![0u8; self.block_size];
         self.read_bytes_raw(blk * self.block_size as u64, &mut buf)?;
         let arc: Arc<[u8]> = Arc::from(buf);
-        let mut c = self.cache.lock();
-        if c.len() >= CACHE_MAX_BLOCKS {
-            if let Some(&first) = c.keys().next() {
-                c.remove(&first);
-            }
-        }
-        c.insert(blk, arc.clone());
+        self.cache_insert(blk, arc.clone());
         Ok(arc)
     }
 
@@ -371,14 +392,7 @@ impl Ext4Fs {
     fn write_data_block(&self, blk: u64, data: &[u8]) -> KResult<()> {
         if data.len() != self.block_size { return Err(EINVAL); }
         self.write_bytes_raw(blk * self.block_size as u64, data)?;
-        let arc: Arc<[u8]> = Arc::from(data);
-        let mut c = self.cache.lock();
-        if c.len() >= CACHE_MAX_BLOCKS && !c.contains_key(&blk) {
-            if let Some(&first) = c.keys().next() {
-                c.remove(&first);
-            }
-        }
-        c.insert(blk, arc);
+        self.cache_insert(blk, Arc::from(data));
         Ok(())
     }
 
@@ -390,14 +404,7 @@ impl Ext4Fs {
             let mut tx = self.tx.lock();
             if tx.active {
                 tx.dirty.insert(blk, data.to_vec());
-                let arc: Arc<[u8]> = Arc::from(data);
-                let mut c = self.cache.lock();
-                if c.len() >= CACHE_MAX_BLOCKS && !c.contains_key(&blk) {
-                    if let Some(&first) = c.keys().next() {
-                        c.remove(&first);
-                    }
-                }
-                c.insert(blk, arc);
+                self.cache_insert(blk, Arc::from(data));
                 return Ok(());
             }
         }
@@ -436,26 +443,44 @@ impl Ext4Fs {
             tx.freed_blocks = false;
         }
         let res = f();
-        let (dirty, freed) = {
-            let mut tx = self.tx.lock();
-            tx.active = false;
-            (core::mem::take(&mut tx.dirty), tx.freed_blocks)
-        };
         match res {
             Ok(v) => {
-                if !dirty.is_empty() {
+                // Keep tx.active + tx.dirty visible to concurrent read_block()
+                // until commit_tx() finishes writing all home-location blocks.
+                let (dirty, freed) = {
+                    let tx = self.tx.lock();
+                    (tx.dirty.clone(), tx.freed_blocks)
+                };
+                let commit_res = if !dirty.is_empty() {
                     let mut jg = self.journal.lock();
                     if let Some(j) = jg.as_mut() {
-                        if let Err(e) = j.commit_tx(&dirty, freed) {
-                            for &blk in dirty.keys() { self.invalidate_block(blk); }
-                            return Err(e);
-                        }
+                        j.commit_tx(&dirty, freed)
+                    } else {
+                        Ok(())
                     }
+                } else {
+                    Ok(())
+                };
+                {
+                    let mut tx = self.tx.lock();
+                    tx.active = false;
+                    tx.dirty.clear();
+                    tx.freed_blocks = false;
+                }
+                if let Err(e) = commit_res {
+                    for &blk in dirty.keys() { self.invalidate_block(blk); }
+                    return Err(e);
                 }
                 Ok(v)
             }
             Err(e) => {
                 // Roll back cached metadata blocks from the aborted transaction
+                let dirty = {
+                    let mut tx = self.tx.lock();
+                    tx.active = false;
+                    tx.freed_blocks = false;
+                    core::mem::take(&mut tx.dirty)
+                };
                 for &blk in dirty.keys() { self.invalidate_block(blk); }
                 Err(e)
             }
@@ -1364,8 +1389,27 @@ impl Inode for Ext4Inode {
         let mut done = 0usize;
         while done < want {
             let chunk = (want - done).min(tmp.len());
-            let n = self.read_slice(off + done as u64, &mut tmp[..chunk])?;
+            let cur_off = off + done as u64;
+            let n = self.read_slice(cur_off, &mut tmp[..chunk])?;
             if n == 0 { break; }
+            // Keep read() coherent with any live MAP_SHARED page-cache pages
+            {
+                let pages = self.pages.lock();
+                if !pages.is_empty() {
+                    let mut pos = 0usize;
+                    while pos < n {
+                        let abs = cur_off + pos as u64;
+                        let pg = abs / 4096;
+                        let in_pg = (abs % 4096) as usize;
+                        let take = (n - pos).min(4096 - in_pg);
+                        if let Some(&pfn) = pages.get(&pg) {
+                            let src = unsafe { core::slice::from_raw_parts(p2v((pfn as u64) << 12) as *const u8, 4096) };
+                            tmp[pos..pos + take].copy_from_slice(&src[in_pg..in_pg + take]);
+                        }
+                        pos += take;
+                    }
+                }
+            }
             buf.put(done, &tmp[..n])?;
             done += n;
         }
@@ -1557,6 +1601,41 @@ impl Inode for Ext4Inode {
         pages.insert(idx, pfn);
         frame::get(pfn); // caller ref + cache ref
         Ok(pfn)
+    }
+
+    fn writeback_pages(&self, pages: &[(u64, usize)]) -> KResult<()> {
+        if self.fs.read_only || pages.is_empty() { return Ok(()); }
+        let file_size = self.meta_copy().size;
+        if file_size == 0 { return Ok(()); }
+
+        let mut sorted: Vec<(u64, usize)> = pages.to_vec();
+        sorted.sort_unstable_by_key(|&(idx, _)| idx);
+        sorted.dedup_by_key(|p| p.0);
+
+        // Coalesce consecutive dirty pages into <=64 KiB writes (clips cleanly to file_size)
+        let mut i = 0usize;
+        let mut buf = Vec::with_capacity(64 * 1024);
+        while i < sorted.len() {
+            let start_idx = sorted[i].0;
+            let start_off = start_idx.saturating_mul(4096);
+            if start_off >= file_size { break; }
+
+            buf.clear();
+            let mut cur_idx = start_idx;
+            while i < sorted.len() && sorted[i].0 == cur_idx && buf.len() < 64 * 1024 {
+                let page_off = cur_idx.saturating_mul(4096);
+                if page_off >= file_size { break; }
+                let take = ((file_size - page_off) as usize).min(4096);
+                let src = unsafe { core::slice::from_raw_parts(p2v((sorted[i].1 as u64) << 12) as *const u8, take) };
+                buf.extend_from_slice(src);
+                cur_idx += 1;
+                i += 1;
+            }
+            if !buf.is_empty() {
+                self.write_at(start_off, &IoSrc::K(&buf), None)?;
+            }
+        }
+        Ok(())
     }
 
     fn lookup(&self, name: &[u8]) -> KResult<Arc<dyn Inode>> {
@@ -2149,10 +2228,11 @@ pub fn mount(dev: Arc<dyn BlockDevice>) -> KResult<Arc<dyn Inode>> {
         gdt_block,
         next_alloc_group: AtomicU32::new(0),
         recover_set: AtomicBool::new(needs_recover),
-        meta_lock: SpinLock::new(()),
-        journal: SpinLock::new(None),
+        meta_lock: SleepMutex::new(()),
+        journal: SleepMutex::new(None),
         tx: SpinLock::new(TxState::default()),
         cache: SpinLock::new(BTreeMap::new()),
+        cache_evict: AtomicU64::new(256),
         inodes: SpinLock::new(BTreeMap::new()),
     };
 

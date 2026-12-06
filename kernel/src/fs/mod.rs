@@ -134,6 +134,9 @@ pub trait Inode: Send + Sync + Any {
     fn seekable(&self) -> bool { true }
     /// Page frame backing file page `idx` (with a reference taken), for mmap.
     fn get_page(&self, idx: u64) -> KResult<usize> { Err(ENODEV) }
+    /// Flush dirty `MAP_SHARED` page-cache pages `(page_idx, pfn)` back to storage.
+    /// No-op for RAM-backed filesystems (`tmpfs`, devices).
+    fn writeback_pages(&self, _pages: &[(u64, usize)]) -> KResult<()> { Ok(()) }
     /// Direct MMIO physical address + write-combining flag for device `mmap`
     /// (e.g. `/dev/fb0` or PCI BARs). Returns `None` for normal RAM-backed files.
     fn mmio_page(&self, _idx: u64) -> Option<(u64, bool)> { None }

@@ -345,25 +345,104 @@ impl Mm {
         Err(ENOMEM)
     }
 
+    fn collect_dirty_in_range(pml4: u64, inner: &MmInner, start: u64, end: u64) -> Vec<(Arc<dyn Inode>, Vec<(u64, usize)>)> {
+        let mut out = Vec::new();
+        // Scan VMAs overlapping [start, end)
+        let mut iter_start = start;
+        if let Some((&k, v)) = inner.vmas.range(..start).next_back() {
+            if v.end > start { iter_start = k; }
+        }
+        for (_, v) in inner.vmas.range(iter_start..end) {
+            if v.start >= end { break }
+            if !v.shared() || (v.prot & PROT_WRITE) == 0 { continue }
+            let Some(ref f) = v.file else { continue };
+            let lo = start.max(v.start);
+            let hi = end.min(v.end);
+            if lo >= hi { continue }
+            let mut pages = Vec::new();
+            let mut a = lo;
+            while a < hi {
+                let l4 = table(pml4)[((a >> 39) & 511) as usize];
+                if l4 & P == 0 { a = ((a >> 39) + 1) << 39; continue }
+                let l3 = table(l4 & ADDR_MASK)[((a >> 30) & 511) as usize];
+                if l3 & P == 0 { a = ((a >> 30) + 1) << 30; continue }
+                let pd = table(l3 & ADDR_MASK)[((a >> 21) & 511) as usize];
+                if pd & P == 0 || pd & PS != 0 { a = ((a >> 21) + 1) << 21; continue }
+                let pt = table(pd & ADDR_MASK);
+                let pt_end = (((a >> 21) + 1) << 21).min(hi);
+                while a < pt_end {
+                    let slot = &mut pt[((a >> 12) & 511) as usize];
+                    let e = *slot;
+                    if (e & P) != 0 && (e & SW_MMIO) == 0 && (e & D) != 0 {
+                        *slot = e & !D;
+                        let pfn = ((e & ADDR_MASK) >> 12) as usize;
+                        frame::get(pfn);
+                        pages.push((v.pgoff + (a - v.start) / 4096, pfn));
+                    }
+                    a += 4096;
+                }
+            }
+            if !pages.is_empty() {
+                out.push((f.clone(), pages));
+            }
+        }
+        out
+    }
+
+    fn flush_dirty(dirty: Vec<(Arc<dyn Inode>, Vec<(u64, usize)>)>) -> KResult<()> {
+        let mut first_err = None;
+        for (inode, pages) in dirty {
+            if let Err(e) = inode.writeback_pages(&pages) {
+                if first_err.is_none() { first_err = Some(e); }
+            }
+            for (_, pfn) in pages {
+                frame::put(pfn);
+            }
+        }
+        match first_err { Some(e) => Err(e), None => Ok(()) }
+    }
+
+    pub fn msync(&self, addr: u64, len: u64) -> KResult<()> {
+        if addr & 4095 != 0 || addr >= USER_END { return Err(EINVAL) }
+        if len == 0 { return Ok(()) }
+        let len = len.checked_add(4095).ok_or(ENOMEM)? & !4095;
+        let end = addr.checked_add(len).ok_or(ENOMEM)?.min(USER_END);
+        let dirty = {
+            let inner = self.inner.write();
+            Self::collect_dirty_in_range(self.pml4, &inner, addr, end)
+        };
+        if !dirty.is_empty() {
+            flush_all();
+            Self::flush_dirty(dirty)?;
+        }
+        Ok(())
+    }
+
     pub fn mmap(&self, addr: u64, len: u64, prot: u32, flags: u32, file: Option<Arc<dyn Inode>>, off: u64, name: VmaName) -> KResult<u64> {
         if len == 0 { return Err(EINVAL) }
         let len = (len + 4095) & !4095;
-        let mut inner = self.inner.write();
-        let start = if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 {
-            if addr & 4095 != 0 || addr + len > USER_END { return Err(EINVAL) }
-            if flags & MAP_FIXED_NOREPLACE != 0 && !is_free(&inner.vmas, addr, addr + len) { return Err(EEXIST) }
-            self.unmap_locked(&mut inner, addr, len);
-            addr
-        } else {
-            let s = Self::get_unmapped(&inner, len, addr & !4095)?;
-            if s < inner.mmap_base { inner.free_hint = s; }
-            s
+        let mut dirty = Vec::new();
+        let start = {
+            let mut inner = self.inner.write();
+            let start = if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 {
+                if addr & 4095 != 0 || addr + len > USER_END { return Err(EINVAL) }
+                if flags & MAP_FIXED_NOREPLACE != 0 && !is_free(&inner.vmas, addr, addr + len) { return Err(EEXIST) }
+                dirty = Self::collect_dirty_in_range(self.pml4, &inner, addr, addr + len);
+                self.unmap_locked(&mut inner, addr, len);
+                addr
+            } else {
+                let s = Self::get_unmapped(&inner, len, addr & !4095)?;
+                if s < inner.mmap_base { inner.free_hint = s; }
+                s
+            };
+            let vma = Vma { start, end: start + len, prot, flags: flags & (MAP_SHARED | MAP_PRIVATE | MAP_GROWSDOWN), file, pgoff: off / 4096, name };
+            inner.vmas.insert(start, vma);
+            if flags & MAP_POPULATE != 0 {
+                for a in (start..start + len).step_by(PAGE_SIZE) { let _ = self.fault_locked(&mut inner, a, false, false); }
+            }
+            start
         };
-        let vma = Vma { start, end: start + len, prot, flags: flags & (MAP_SHARED | MAP_PRIVATE | MAP_GROWSDOWN), file, pgoff: off / 4096, name };
-        inner.vmas.insert(start, vma);
-        if flags & MAP_POPULATE != 0 {
-            for a in (start..start + len).step_by(PAGE_SIZE) { let _ = self.fault_locked(&mut inner, a, false, false); }
-        }
+        if !dirty.is_empty() { let _ = Self::flush_dirty(dirty); }
         Ok(start)
     }
 
@@ -371,8 +450,13 @@ impl Mm {
         if addr & 4095 != 0 || len == 0 || addr >= USER_END { return Err(EINVAL) }
         let len = len.checked_add(4095).ok_or(EINVAL)? & !4095;
         if len > USER_END - addr { return Err(EINVAL) }
-        let mut inner = self.inner.write();
-        self.unmap_locked(&mut inner, addr, len);
+        let dirty = {
+            let mut inner = self.inner.write();
+            let d = Self::collect_dirty_in_range(self.pml4, &inner, addr, addr + len);
+            self.unmap_locked(&mut inner, addr, len);
+            d
+        };
+        if !dirty.is_empty() { let _ = Self::flush_dirty(dirty); }
         Ok(())
     }
 
@@ -705,7 +789,9 @@ impl Mm {
             } else {
                 let fp = f.get_page(idx)?; // takes a reference
                 if vma.shared() {
-                    ((fp as u64) << 12) | pte_flags(vma.prot, true)
+                    let mut fl = pte_flags(vma.prot, true) & !D;
+                    if write { fl |= D; }
+                    ((fp as u64) << 12) | fl
                 } else if write {
                     let np = frame::alloc_page().ok_or(ENOMEM)?;
                     unsafe { core::ptr::copy_nonoverlapping(page_ptr(fp), page_ptr(np), PAGE_SIZE) };
@@ -828,6 +914,11 @@ impl Mm {
 
 impl Drop for Mm {
     fn drop(&mut self) {
+        let pml4 = self.pml4;
+        let dirty = Self::collect_dirty_in_range(pml4, self.inner.get_mut(), 0, USER_END);
+        if !dirty.is_empty() {
+            let _ = Self::flush_dirty(dirty);
+        }
         if gdt::percpu().active_mm == (self as *const Mm as u64) {
             switch_to_kernel_mm();
         }

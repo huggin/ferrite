@@ -54,7 +54,7 @@ pub fn sys_brk(addr: u64) -> R { Ok(current().mm_ref().brk(addr) as i64) }
 
 pub fn sys_msync(addr: u64, len: u64, flags: u32) -> R {
     if addr & 4095 != 0 || flags & !7 != 0 || (flags & 5) == 5 { return Err(EINVAL) }
-    let _ = len;
+    current().mm_ref().msync(addr, len)?;
     Ok(0)
 }
 
