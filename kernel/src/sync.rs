@@ -375,6 +375,8 @@ impl<T> LazyBrRwLock<T> {
         }
         LazyBrWriteGuard { lock: self }
     }
+    #[inline] pub fn write(&self) -> LazyBrWriteGuard<'_, T> { self.lock() }
+    #[inline] pub fn get_mut(&mut self) -> &mut T { self.data.get_mut() }
     #[inline] pub fn data_ptr(&self) -> *mut T { self.data.get() }
 }
 impl<T> Drop for LazyBrRwLock<T> {

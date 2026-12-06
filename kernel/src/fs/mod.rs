@@ -641,9 +641,22 @@ pub fn resolve_parent(start: Option<Start>, path: &[u8]) -> KResult<(Arc<dyn Ino
         Some(i) => (&trimmed[..i], &trimmed[i + 1..]),
         None => (&b"."[..], trimmed),
     };
+    if name.len() > 255 { return Err(ENAMETOOLONG) }
+    if start.is_none() && dir.len() >= 2 && dir[0] == b'/' && !dir.ends_with(b"/") {
+        if let Some(root) = ROOT.get().as_any().downcast_ref::<tmpfs::TmpDir>() {
+            if let Some(d) = root.walk_fast(&dir[1..], true, 16, |i| i.clone())? {
+                if !d.is_dir() { return Err(ENOTDIR) }
+                return Ok((d, dir.to_vec(), name.to_vec()));
+            }
+        } else if let Some(root) = ROOT.get().as_any().downcast_ref::<ext4::Ext4Inode>() {
+            if let Some(d) = root.walk_fast(&dir[1..], true, 16, |i| i.clone() as Arc<dyn Inode>)? {
+                if !d.is_dir() { return Err(ENOTDIR) }
+                return Ok((d, dir.to_vec(), name.to_vec()));
+            }
+        }
+    }
     let (d, dp) = resolve(start, dir, true)?;
     if !d.is_dir() { return Err(ENOTDIR) }
-    if name.len() > 255 { return Err(ENAMETOOLONG) }
     Ok((d, dp, name.to_vec()))
 }
 

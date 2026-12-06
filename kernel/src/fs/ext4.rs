@@ -1377,6 +1377,11 @@ impl Ext4Fs {
             }
             self.write_gdt(g, &gd)?;
             self.adjust_sb_counts(0, 1)?;
+            // Reuse recently freed inode slot in the active group so short-lived
+            // create/unlink bursts stay hot in a single inode-table block.
+            if g == self.next_alloc_inode_group.load(Ordering::Relaxed) {
+                self.next_alloc_inode_bit.fetch_min(idx, Ordering::Relaxed);
+            }
         }
         self.inodes.write().remove(&ino);
         Ok(())
