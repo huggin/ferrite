@@ -95,6 +95,40 @@ impl Inode for ProfFile {
     fn fs_magic(&self) -> u64 { PROC_MAGIC }
 }
 
+/// Writable `/proc/pgo`: read LLVM raw profile (`.profraw`), write anything to reset counters.
+struct PgoFile {
+    ino: u64,
+    cached: crate::sync::SpinLock<Option<Vec<u8>>>,
+}
+impl Inode for PgoFile {
+    fn stat(&self) -> Stat { Stat { dev: 3, ino: self.ino, mode: S_IFREG | 0o666, nlink: 1, blksize: 4096, ..Default::default() } }
+    fn read_at(&self, off: u64, buf: &mut IoBuf, _f: Option<&File>) -> KResult<usize> {
+        let mut guard = self.cached.lock();
+        if off == 0 || guard.is_none() {
+            *guard = Some(crate::pgo::snapshot());
+        }
+        let data = guard.as_ref().unwrap();
+        if off >= data.len() as u64 { return Ok(0) }
+        let n = buf.len().min(data.len() - off as usize);
+        let chunk = data[off as usize..off as usize + n].to_vec();
+        drop(guard);
+        buf.put(0, &chunk)?;
+        Ok(n)
+    }
+    fn write_at(&self, _off: u64, src: &IoSrc, _f: Option<&File>) -> KResult<usize> {
+        *self.cached.lock() = None;
+        crate::pgo::reset();
+        Ok(src.len())
+    }
+    fn truncate(&self, _l: u64) -> KResult<()> {
+        *self.cached.lock() = None;
+        crate::pgo::reset();
+        Ok(())
+    }
+    fn as_any(&self) -> &dyn Any { self }
+    fn fs_magic(&self) -> u64 { PROC_MAGIC }
+}
+
 /// Top-level entries drivers add (Linux's proc_mkdir("driver/...")).
 static EXTRA: crate::sync::SpinLock<Vec<(&'static str, Arc<dyn Inode>)>> = crate::sync::SpinLock::new(Vec::new());
 pub fn register_root_entry(name: &'static str, node: Arc<dyn Inode>) { EXTRA.lock().push((name, node)); }
@@ -108,7 +142,7 @@ impl ProcDir {
     fn names(&self) -> Vec<Vec<u8>> {
         match &self.kind {
             DirKind::Root => {
-                let mut v: Vec<Vec<u8>> = ["self", "thread-self", "meminfo", "cpuinfo", "uptime", "loadavg", "mounts", "filesystems", "version", "stat", "sys", "cmdline", "devices", "modules", "kmsg", "prof"]
+                let mut v: Vec<Vec<u8>> = ["self", "thread-self", "meminfo", "cpuinfo", "uptime", "loadavg", "mounts", "filesystems", "version", "stat", "sys", "cmdline", "devices", "modules", "kmsg", "prof", "pgo"]
                     .iter().map(|s| s.as_bytes().to_vec()).collect();
                 for e in EXTRA.lock().iter() { v.push(e.0.as_bytes().to_vec()); }
                 for p in process::all_procs() { v.push(format!("{}", p.pid).into_bytes()); }
@@ -179,6 +213,7 @@ impl Inode for ProcDir {
                     "modules" => ProcFile::new(0o444, Box::new(|| Ok(Vec::new()))),
                     "kmsg" => ProcFile::new(0o400, Box::new(|| Ok(crate::console::kmsg_snapshot()))),
                     "prof" => Arc::new(ProfFile { ino: alloc_ino() }),
+                    "pgo" => Arc::new(PgoFile { ino: alloc_ino(), cached: crate::sync::SpinLock::new(None) }),
                     "sys" => dir(DirKind::Sys(&["kernel", "vm", "fs", "net"]), me),
                     _ => return EXTRA.lock().iter().find(|e| e.0 == s).map(|e| e.1.clone()).ok_or(ENOENT),
                 })

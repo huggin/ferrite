@@ -25,6 +25,7 @@ mod virtio_net;
 mod nic;
 mod nv_rs;
 mod nvme;
+mod pgo;
 mod prof;
 mod igc;
 mod inet;
