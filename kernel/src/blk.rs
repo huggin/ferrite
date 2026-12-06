@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use core::any::Any;
 use crate::errno::*;
 use crate::fs::{self, dev::mkdev, File, Inode, IoBuf, IoSrc, Stat, S_IFBLK};
-use crate::mm::uaccess;
+use crate::mm::{p2v, uaccess};
 use crate::sync::SpinLock;
 
 const BLKGETSIZE: u32 = 0x1260;
@@ -25,6 +25,24 @@ pub trait BlockDevice: Send + Sync {
     fn write_blocks_fua(&self, lba: u64, buf: &[u8]) -> KResult<()> {
         self.write_blocks(lba, buf)?;
         self.flush()
+    }
+    /// Zero-bounce scatter-gather read of `pfns.len()` 4 KiB pages straight into
+    /// physical frames `pfns` (NVMe programs PRP1 + PRP list directly; zero copies).
+    fn read_pages_dma(&self, lba: u64, pfns: &[usize]) -> KResult<()> {
+        if pfns.is_empty() { return Ok(()); }
+        let bs = self.block_size() as u64;
+        if bs == 0 || 4096 % bs != 0 { return Err(EINVAL); }
+        let spb = 4096 / bs;
+        for (i, &pfn) in pfns.iter().enumerate() {
+            let dst = unsafe { core::slice::from_raw_parts_mut(p2v((pfn as u64) << 12) as *mut u8, 4096) };
+            self.read_blocks(lba + (i as u64) * spb, dst)?;
+        }
+        Ok(())
+    }
+    /// Zero-bounce write of a single 4 KiB physical frame `pfn` (optional FUA).
+    fn write_page_dma(&self, lba: u64, pfn: usize, fua: bool) -> KResult<()> {
+        let src = unsafe { core::slice::from_raw_parts(p2v((pfn as u64) << 12) as *const u8, 4096) };
+        if fua { self.write_blocks_fua(lba, src) } else { self.write_blocks(lba, src) }
     }
     /// Flush volatile device write caches to durable storage.
     fn flush(&self) -> KResult<()> { Ok(()) }
@@ -73,6 +91,15 @@ impl BlockDevice for PartDev {
         if buf.is_empty() { return Ok(()); }
         let phys = self.check_range(lba, buf.len())?;
         self.parent.write_blocks_fua(phys, buf)
+    }
+    fn read_pages_dma(&self, lba: u64, pfns: &[usize]) -> KResult<()> {
+        if pfns.is_empty() { return Ok(()); }
+        let phys = self.check_range(lba, pfns.len() * 4096)?;
+        self.parent.read_pages_dma(phys, pfns)
+    }
+    fn write_page_dma(&self, lba: u64, pfn: usize, fua: bool) -> KResult<()> {
+        let phys = self.check_range(lba, 4096)?;
+        self.parent.write_page_dma(phys, pfn, fua)
     }
     fn flush(&self) -> KResult<()> { self.parent.flush() }
     fn writable(&self, lba: u64, count: u64) -> bool {

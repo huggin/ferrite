@@ -236,6 +236,24 @@ impl IoQueue {
             sqe.prp2 = self.prp_pa;
         }
     }
+
+    /// Build PRP1/PRP2 scatter-gather list directly from caller physical page frames (zero-copy DMA).
+    fn setup_prp_pages(&self, sqe: &mut Sqe, pfns: &[usize]) {
+        let pages = pfns.len();
+        if pages == 0 { return }
+        sqe.prp1 = (pfns[0] as u64) << 12;
+        if pages == 1 {
+            sqe.prp2 = 0;
+        } else if pages == 2 {
+            sqe.prp2 = (pfns[1] as u64) << 12;
+        } else {
+            let list = unsafe { core::slice::from_raw_parts_mut(self.prp_va as *mut u64, pages - 1) };
+            for i in 0..(pages - 1) {
+                list[i] = (pfns[i + 1] as u64) << 12;
+            }
+            sqe.prp2 = self.prp_pa;
+        }
+    }
 }
 
 struct NvmeCtrl {
@@ -331,6 +349,58 @@ impl NvmeCtrl {
         }
     }
 
+    /// Zero-bounce scatter-gather command on I/O queue `qidx` directly targeting `pfns`.
+    fn run_pages_dma(&self, qidx: usize, mut sqe: Sqe, pfns: &[usize]) -> KResult<Cqe> {
+        let wq = &self.waiters[qidx];
+        let lock = || self.io_queues[qidx].0.lock();
+        let can_sleep = self.has_irq && gdt::percpu().current != 0 && crate::arch::cpu::irqs_enabled();
+        let deadline = crate::time::now() + IO_TIMEOUT_NS;
+
+        let mut q = loop {
+            let q = lock();
+            if q.dead { return Err(EIO) }
+            if !q.busy { break q }
+            drop(q);
+            if can_sleep {
+                wait_io(wq, deadline, || { let q = lock(); (!q.busy || q.dead).then_some(()) }).ok_or(ETIMEDOUT)?;
+            } else if crate::time::now() >= deadline {
+                return Err(ETIMEDOUT);
+            } else {
+                core::hint::spin_loop();
+            }
+        };
+        if pfns.is_empty() || pfns.len() * 4096 > DMA_BYTES { return Err(EINVAL) }
+        q.setup_prp_pages(&mut sqe, pfns);
+        let cid = q.ring.submit(sqe)?;
+        (q.busy, q.cid, q.done) = (true, cid, None);
+
+        let spin_until = crate::time::now() + 50_000;
+        while q.done.is_none() && crate::time::now() < spin_until { q.reap(); core::hint::spin_loop() }
+        if q.done.is_none() {
+            if can_sleep {
+                drop(q);
+                let _ = wait_io(wq, deadline, || { let mut q = lock(); q.reap(); q.done.map(|_| ()) });
+                q = lock();
+            } else {
+                while q.done.is_none() && crate::time::now() < deadline { q.reap(); core::hint::spin_loop() }
+            }
+        }
+        let Some(cqe) = q.done.take() else {
+            q.dead = true;
+            drop(q);
+            wq.wake_all();
+            return Err(ETIMEDOUT);
+        };
+        let ok = (cqe.status >> 1) & 0x7fff == 0;
+        q.busy = false;
+        drop(q);
+        wq.wake_all();
+        if ok { Ok(cqe) } else {
+            crate::println!("nvme: DMA I/O error op={:#x} lba={:#x} nlb={} sc={:#x}", sqe.cdw0 as u8, ((sqe.cdw11 as u64) << 32) | sqe.cdw10 as u64, sqe.cdw12 & 0xffff, (cqe.status >> 1) & 0x7fff);
+            Err(EIO)
+        }
+    }
+
     fn flush(&self, nsid: u32) -> KResult<()> {
         let qidx = gdt::cpu_id_safe() as usize % self.io_queues.len();
         self.run(qidx, Sqe { cdw0: NVM_FLUSH as u32, nsid, ..Default::default() }, None, None).map(|_| ())
@@ -409,6 +479,36 @@ impl BlockDevice for NvmeNamespace {
     fn write_blocks_fua(&self, lba: u64, buf: &[u8]) -> KResult<()> {
         let _ps = crate::prof::span(crate::prof::P::NvmeWrite);
         self.do_io(NVM_WRITE, lba, Some(buf), None, true)
+    }
+    fn read_pages_dma(&self, lba: u64, pfns: &[usize]) -> KResult<()> {
+        let _ps = crate::prof::span(crate::prof::P::NvmeRead);
+        if pfns.is_empty() { return Ok(()); }
+        let bs = self.block_size as usize;
+        if bs == 0 || 4096 % bs != 0 { return Err(EINVAL); }
+        let spb = (4096 / bs) as u64;
+        let max_pages = (self.ctrl.max_transfer.min(DMA_BYTES) / 4096).max(1);
+        let qidx = gdt::cpu_id_safe() as usize % self.ctrl.io_queues.len();
+        let mut off = 0usize;
+        while off < pfns.len() {
+            let take = (pfns.len() - off).min(max_pages);
+            let nblks = (take as u64) * spb;
+            let cur = lba + (off as u64) * spb;
+            let sqe = Sqe { cdw0: NVM_READ as u32, nsid: self.nsid, cdw10: cur as u32, cdw11: (cur >> 32) as u32, cdw12: nblks as u32 - 1, ..Default::default() };
+            self.ctrl.run_pages_dma(qidx, sqe, &pfns[off..off + take])?;
+            off += take;
+        }
+        Ok(())
+    }
+    fn write_page_dma(&self, lba: u64, pfn: usize, fua: bool) -> KResult<()> {
+        let _ps = crate::prof::span(crate::prof::P::NvmeWrite);
+        let bs = self.block_size as usize;
+        if bs == 0 || 4096 % bs != 0 { return Err(EINVAL); }
+        let nblks = (4096 / bs) as u32;
+        let fua_bit = if fua { 1u32 << 30 } else { 0 };
+        let qidx = gdt::cpu_id_safe() as usize % self.ctrl.io_queues.len();
+        let sqe = Sqe { cdw0: NVM_WRITE as u32, nsid: self.nsid, cdw10: lba as u32, cdw11: (lba >> 32) as u32, cdw12: (nblks - 1) | fua_bit, ..Default::default() };
+        self.ctrl.run_pages_dma(qidx, sqe, &[pfn])?;
+        Ok(())
     }
     fn flush(&self) -> KResult<()> {
         let _ps = crate::prof::span(crate::prof::P::NvmeFlush);

@@ -556,7 +556,12 @@ impl Ext4Fs {
         }
         let _ps = crate::prof::span(crate::prof::P::Ext4ReadMiss);
         let mut buf = BlockBuf::new_uninit(self.block_size)?;
-        self.read_bytes_raw(blk * self.block_size as u64, buf.as_mut_slice_unique())?;
+        let dev_bs = self.dev.block_size() as u64;
+        if self.block_size == 4096 && 4096 % dev_bs == 0 {
+            self.dev.read_pages_dma((blk * 4096) / dev_bs, &[buf.pfn])?;
+        } else {
+            self.read_bytes_raw(blk * self.block_size as u64, buf.as_mut_slice_unique())?;
+        }
         self.cache_insert(blk, buf.clone());
         Ok(buf)
     }
@@ -647,7 +652,10 @@ impl Ext4Fs {
                 j += 1;
             }
             if j == i + 1 {
-                if use_fua {
+                let dev_bs = self.dev.block_size() as u64;
+                if bs == 4096 && 4096 % dev_bs == 0 {
+                    self.dev.write_page_dma((start_blk * 4096) / dev_bs, entries[i].1.pfn, use_fua)?;
+                } else if use_fua {
                     if !self.write_bytes_raw_fua(start_blk * bs as u64, &entries[i].1)? { all_fua = false; }
                 } else {
                     self.write_bytes_raw(start_blk * bs as u64, &entries[i].1)?;
@@ -2522,29 +2530,69 @@ impl Inode for Ext4Inode {
                                 frame::get(existing);
                                 return Ok(existing);
                             }
-                            let nblks = run as usize;
-                            let mut ra_chunk = RawChunk::new(nblks * 4096)?;
-                            let ra_buf = ra_chunk.as_mut_slice();
-                            self.fs.read_bytes_raw(pblk * 4096, ra_buf)?;
-                            self.fs.overlay_dirty_data(pblk, nblks, ra_buf);
-
-                            let mut new_pages: Vec<(u64, usize)> = Vec::with_capacity(nblks);
-                            for i in 0..nblks {
-                                let pg_idx = idx + i as u64;
-                                let pg_off = pg_idx * 4096;
+                            // Zero-copy scatter-gather NVMe DMA straight into the final page-cache frames:
+                            // allocates `nblks` order-0 pages from per-CPU PCP, programs NVMe PRP list directly
+                            // (zero bounce-buffer copy, zero RawChunk staging copy!), overlays dirty_data if any,
+                            // and inserts all pages under one `self.pages.write()` lock!
+                            let nblks = (run as usize).min(READAHEAD_PAGES as usize);
+                            let mut pfns = [0usize; READAHEAD_PAGES as usize];
+                            let mut allocated = 0usize;
+                            while allocated < nblks {
+                                let pg_off = (idx + allocated as u64) * 4096;
                                 if pg_off >= size { break; }
-                                let pg_valid = ((size - pg_off) as usize).min(4096);
-                                let Some(pg_pfn) = (if pg_valid == 4096 { frame::alloc_page() } else { frame::alloc_zeroed() }) else {
-                                    for &(_, p) in &new_pages { frame::free_pages(p, 0); }
-                                    return Err(ENOMEM);
-                                };
-                                let pdst = unsafe { core::slice::from_raw_parts_mut(p2v((pg_pfn as u64) << 12) as *mut u8, 4096) };
-                                pdst[..pg_valid].copy_from_slice(&ra_buf[i * 4096..i * 4096 + pg_valid]);
-                                new_pages.push((pg_idx, pg_pfn));
+                                match frame::alloc_page() {
+                                    Some(p) => { pfns[allocated] = p; allocated += 1; }
+                                    None => {
+                                        for &p in &pfns[..allocated] { frame::free_pages(p, 0); }
+                                        return Err(ENOMEM);
+                                    }
+                                }
+                            }
+                            if allocated == 0 {
+                                return Err(EIO);
+                            }
+                            let dev_bs = self.fs.dev.block_size() as u64;
+                            let dma_res = if 4096 % dev_bs == 0 {
+                                self.fs.dev.read_pages_dma((pblk * 4096) / dev_bs, &pfns[..allocated])
+                            } else {
+                                let mut rc = RawChunk::new(allocated * 4096)?;
+                                self.fs.read_bytes_raw(pblk * 4096, rc.as_mut_slice()).map(|()| {
+                                    let src = rc.as_mut_slice();
+                                    for i in 0..allocated {
+                                        let pdst = unsafe { core::slice::from_raw_parts_mut(p2v((pfns[i] as u64) << 12) as *mut u8, 4096) };
+                                        pdst.copy_from_slice(&src[i * 4096..(i + 1) * 4096]);
+                                    }
+                                })
+                            };
+                            if let Err(e) = dma_res {
+                                for &p in &pfns[..allocated] { frame::free_pages(p, 0); }
+                                return Err(e);
+                            }
+                            // Overlay any buffered dirty_data blocks directly onto their target frames
+                            {
+                                let tx = self.fs.tx.lock();
+                                if !tx.dirty_data.is_empty() {
+                                    let end_blk = pblk + allocated as u64;
+                                    for (&dblk, dbuf) in tx.dirty_data.range(pblk..end_blk) {
+                                        let i = (dblk - pblk) as usize;
+                                        let pdst = unsafe { core::slice::from_raw_parts_mut(p2v((pfns[i] as u64) << 12) as *mut u8, 4096) };
+                                        pdst.copy_from_slice(dbuf);
+                                    }
+                                }
+                            }
+                            // Zero tail of last partial EOF page if needed
+                            let last_i = allocated - 1;
+                            let last_off = (idx + last_i as u64) * 4096;
+                            let last_valid = ((size - last_off) as usize).min(4096);
+                            if last_valid < 4096 {
+                                let pdst = unsafe { core::slice::from_raw_parts_mut(p2v((pfns[last_i] as u64) << 12) as *mut u8, 4096) };
+                                pdst[last_valid..].fill(0);
                             }
                             let mut pages = self.pages.write();
                             let mut ret_pfn = None;
-                            for (pg_idx, pg_pfn) in new_pages {
+                            for i in 0..allocated {
+                                let pg_idx = idx + i as u64;
+                                let pg_pfn = pfns[i];
                                 if let Some(&existing) = pages.get(&pg_idx) {
                                     frame::free_pages(pg_pfn, 0);
                                     if pg_idx == idx { ret_pfn = Some(existing); }
