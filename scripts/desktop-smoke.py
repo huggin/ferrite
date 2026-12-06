@@ -112,10 +112,10 @@ def shot(name):
     return path[:-4] + ".png"
 
 try:
-    wait(r"Type 'desktop'", 60) and wait(r"# ", 30)
+    wait(r"Type 'desktop'", 60) and wait(r"[#%] ", 30)  # root or the uid-1000 login
     # 1. toolchain and network on the console
     run("printf '#include <stdio.h>\\nint main(){puts(\"GCC_OK\");}\\n' > /tmp/h.c && gcc -o /tmp/h /tmp/h.c && /tmp/h", r"GCC_OK\r?\n", 60) or fails.append("gcc")
-    run("cd /tmp && cargo new -q hello && cd hello && cargo run -q 2>&1 | sed 's/^/CARGO_OK /'; cd /root", r"CARGO_OK Hello", 300) or fails.append("cargo")
+    run("cd /tmp && cargo new -q hello && cd hello && cargo run -q 2>&1 | sed 's/^/CARGO_OK /'; cd", r"CARGO_OK Hello", 300) or fails.append("cargo")
     run("python3 -c 'import sys,sqlite3,ssl; print(\"PY_OK\", sys.version.split()[0])'", r"PY_OK 3", 60) or fails.append("python")
     run("echo PKGS $(pacman -Q | wc -l)", r"PKGS \d{3}", 60) or fails.append("pacman")
     run("curl -sI https://archlinux.org | head -1 | sed 's/^/CURL_OK /'", r"CURL_OK HTTP", 60) or fails.append("curl https")
@@ -141,7 +141,7 @@ try:
     out = buf.decode(errors="replace")
     "typed-in-foot" in out or fails.append("typing into foot did not reach the terminal")
     re.search(r"^[1-9]\d*\r?$", out, re.M) or fails.append("fastfetch typed into the clicked terminal did not run")
-    run("cat $XDG_RUNTIME_DIR/sway.log /run/user/0/sway.log 2>/dev/null | grep -E 'inputbridge|ERROR' | head -5; echo LOGDONE", r"LOGDONE", 15)
+    run("cat /run/user/$(id -u)/sway.log 2>/dev/null | grep -E 'inputbridge|ERROR' | head -5; echo LOGDONE", r"LOGDONE", 15)
     print(re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", buf.decode(errors="replace"))[-1500:])
 finally:
     try:

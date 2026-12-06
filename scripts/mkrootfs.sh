@@ -35,8 +35,10 @@ fi
 sudo install -m 755 user/rootfs/init "$D/init"
 sudo install -m 755 user/rootfs/desktop user/rootfs/ferrite-status user/inputbridge/inputbridge "$D/usr/local/bin/"
 sudo install -D -m 644 user/rootfs/zshrc "$D/root/.zshrc"
-sudo install -D -m 644 user/rootfs/sway.config "$D/root/.config/sway/config"
-sudo install -D -m 644 user/rootfs/foot.ini "$D/root/.config/foot/foot.ini"
+# system-wide, so every user gets the current version (per-user copies would go stale)
+sudo install -D -m 644 user/rootfs/sway.config "$D/etc/sway/config"
+sudo install -D -m 644 user/rootfs/foot.ini "$D/etc/xdg/foot/foot.ini"
+sudo rm -f "$D/root/.config/sway/config" "$D/root/.config/foot/foot.ini" # where older versions put them
 echo ferrite | sudo tee "$D/etc/hostname" >/dev/null
 # Ferrite's name and logo, kept across `pacman -Syu` (the filesystem package owns os-release)
 sudo install -m 644 user/rootfs/branding/os-release "$D/usr/lib/os-release"
