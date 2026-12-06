@@ -374,38 +374,13 @@ pub fn zero_pages(pfn: usize, n: usize) {
     // ERMS rep stosb: 64-byte full-cache-line zero-fill microcode on Raptor Lake
     unsafe { core::arch::asm!("rep stosb", inout("rdi") p2v((pfn as u64) << 12) => _, inout("rcx") n * PAGE_SIZE => _, in("al") 0u8, options(nostack)) };
 }
-/// Zero a 2 MiB huge page with non-temporal streaming stores (`movnti`) so
-/// clearing 2 MiB bypasses RFO (Read-For-Ownership) and avoids thrashing L1/L2/L3.
-#[inline]
-pub fn zero_huge_nt(pfn: usize) {
-    let start = p2v((pfn as u64) << 12);
-    let end = start + (512 * PAGE_SIZE) as u64;
-    unsafe {
-        core::arch::asm!(
-            "2:",
-            "movnti [{p}], {z}",
-            "movnti [{p} + 8], {z}",
-            "movnti [{p} + 16], {z}",
-            "movnti [{p} + 24], {z}",
-            "movnti [{p} + 32], {z}",
-            "movnti [{p} + 40], {z}",
-            "movnti [{p} + 48], {z}",
-            "movnti [{p} + 56], {z}",
-            "add {p}, 64",
-            "cmp {p}, {e}",
-            "jb 2b",
-            "sfence",
-            p = inout(reg) start => _,
-            e = in(reg) end,
-            z = in(reg) 0u64,
-            options(nostack)
-        );
-    }
-}
 /// A zeroed, naturally aligned 2 MiB block whose 512 pages are refcounted
 /// individually (each starts at 1), so a huge mapping can later be split or
 /// freed page by page. Uses the per-CPU order-9 cache first to avoid global
 /// buddy lock bouncing on multi-threaded THP workloads.
+/// Uses ERMS `rep stosb` (`zero_pages`) instead of scalar `movnti` to avoid
+/// Raptor Lake's 12x write-combining stall cliff when zeroing recently-recycled
+/// hot huge pages whose lines are still resident in L2/L3.
 pub fn alloc_huge() -> Option<usize> {
     let pfn = {
         let mut p = my_pcp().lock();
@@ -421,7 +396,7 @@ pub fn alloc_huge() -> Option<usize> {
         None => BUDDY.lock().alloc(9)?,
     };
     for i in 0..512 { meta(pfn + i).refcount.store(1, Ordering::Relaxed); }
-    zero_huge_nt(pfn);
+    zero_pages(pfn, 512);
     Some(pfn)
 }
 /// Drop one reference to a 2 MiB block of 512 contiguous pages. When this
