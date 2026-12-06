@@ -396,13 +396,16 @@ impl BlockDevice for NvmeNamespace {
     fn block_size(&self) -> u32 { self.block_size }
     fn num_blocks(&self) -> u64 { self.num_blocks }
     fn read_blocks(&self, lba: u64, buf: &mut [u8]) -> KResult<()> {
+        let _ps = crate::prof::span(crate::prof::P::NvmeRead);
         self.do_io(NVM_READ, lba, None, Some(buf))
     }
     /// Refused in `QueueRing::submit` outside the write grant.
     fn write_blocks(&self, lba: u64, buf: &[u8]) -> KResult<()> {
+        let _ps = crate::prof::span(crate::prof::P::NvmeWrite);
         self.do_io(NVM_WRITE, lba, Some(buf), None)
     }
     fn flush(&self) -> KResult<()> {
+        let _ps = crate::prof::span(crate::prof::P::NvmeFlush);
         if self.ctrl.fence.lock().is_some() {
             self.ctrl.flush(self.nsid)
         } else {

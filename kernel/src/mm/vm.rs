@@ -251,6 +251,7 @@ impl Mm {
     #[cold]
     #[inline(never)]
     fn shootdown_others_slow(&self, start: u64, end: u64, new_gen: u64) {
+        let _ps = crate::prof::span(crate::prof::P::TlbShootdown);
         let _g = SHOOTDOWN_LOCK.lock();
         let my_bit = 1u64 << gdt::cpu_id();
         let targets = self.active_cpus.load(Ordering::SeqCst) & !my_bit;
@@ -567,47 +568,35 @@ impl Mm {
     /// pages OUTSIDE `Mm::inner` so multiple threads in the same address space
     /// zero/copy memory in parallel instead of serializing behind `Mm::inner`.
     pub fn fault(&self, addr: u64, write: bool, exec: bool) -> KResult<()> {
-        self.prefetch_file_page(addr);
-        if smp::online_cpus() > 1 {
-            if let Some(res) = self.fault_smp_prepare(addr, write, exec) {
-                return res;
-            }
+        let _ps = crate::prof::span(crate::prof::P::PageFault);
+        if let Some(res) = self.fault_prepare(addr, write, exec) {
+            return res;
         }
         let mut inner = self.inner.write();
         self.fault_locked(&mut inner, addr, write, exec)
     }
 
-    /// Read a file-backed page into the file's page cache before `inner` is
-    /// taken. Reading it may wait for the disk, i.e. sleep, and `inner` is a
-    /// spinning lock in a kernel without preemption: with the holder asleep,
-    /// as many threads as CPUs faulting on this address space (llvmpipe starts
-    /// one per CPU) spin on every CPU and the holder never runs again. The
-    /// locked path (`fault_locked`) then finds the page cached. Errors are left
-    /// for the locked path to report; `mmio_page` (device memory) is not touched.
-    fn prefetch_file_page(&self, addr: u64) {
-        let (f, idx) = {
-            let r = self.inner.read();
-            let Some(vma) = find_vma(&r.vmas, addr) else { return };
-            let Some(f) = vma.file.clone() else { return };
-            (f, vma.pgoff + ((addr & !4095) - vma.start) / 4096)
-        };
-        if let Ok(pfn) = f.get_page(idx) { frame::put(pfn) }
-    }
-
-    /// Speculatively prepare (allocate + zero/copy) a page OUTSIDE `Mm::inner`
-    /// on SMP, then re-verify under `Mm::inner.write()` and install.
+    /// Speculatively prepare a faulting page OUTSIDE `Mm::inner` (file I/O may sleep,
+    /// and page allocation/zeroing/copying scales across CPUs without holding the write
+    /// lock), then re-verify under `Mm::inner.write()` and install in a single pass.
     /// Returns `Some(KResult)` if handled, or `None` to fall back to `fault_locked`.
     #[inline(never)]
-    fn fault_smp_prepare(&self, addr: u64, write: bool, exec: bool) -> Option<KResult<()>> {
+    fn fault_prepare(&self, addr: u64, write: bool, exec: bool) -> Option<KResult<()>> {
         let page = addr & !4095;
-        enum Prep { Huge(u64), Anon4k, Cow(u64, usize) }
+        let is_smp = smp::online_cpus() > 1;
+        enum Prep {
+            Huge(u64),
+            Anon4k,
+            Cow(u64, usize),
+            File { file: Arc<dyn Inode>, idx: u64, priv_copy: bool },
+        }
         let prep = {
             let r = self.inner.read();
             let vma = find_vma(&r.vmas, addr)?;
             if write && vma.prot & PROT_WRITE == 0 { return Some(Err(EACCES)) }
             if exec && vma.prot & PROT_EXEC == 0 { return Some(Err(EACCES)) }
             if vma.prot == 0 { return Some(Err(EACCES)) }
-            if write && vma.file.is_none() && !vma.shared() && vma.flags & MAP_GROWSDOWN == 0 {
+            if is_smp && write && vma.file.is_none() && !vma.shared() && vma.flags & MAP_GROWSDOWN == 0 {
                 let h = page & !(HUGE - 1);
                 if h >= vma.start && h + HUGE <= vma.end {
                     let pde_empty = paging::pde(self.pml4, h, false).map(|p| *p == 0).unwrap_or(true);
@@ -633,7 +622,7 @@ impl Mm {
                     None => 0,
                 };
                 if pte_val & P != 0 {
-                    if write && pte_val & W == 0 && !vma.shared() {
+                    if is_smp && write && pte_val & W == 0 && !vma.shared() {
                         let old_pfn = ((pte_val & ADDR_MASK) >> 12) as usize;
                         if old_pfn == zero_pfn() || frame::refcount(old_pfn) > 1 {
                             frame::get(old_pfn);
@@ -641,7 +630,14 @@ impl Mm {
                         }
                     }
                     None
-                } else if vma.file.is_none() && (write || vma.shared()) {
+                } else if let Some(ref f) = vma.file {
+                    let idx = vma.pgoff + (page - vma.start) / 4096;
+                    if f.mmio_page(idx).is_some() {
+                        None
+                    } else {
+                        Some(Prep::File { file: f.clone(), idx, priv_copy: write && !vma.shared() })
+                    }
+                } else if is_smp && (write || vma.shared()) {
                     Some(Prep::Anon4k)
                 } else {
                     None
@@ -650,6 +646,53 @@ impl Mm {
         }?;
 
         match prep {
+            Prep::File { file, idx, priv_copy } => {
+                let fp = match file.get_page(idx) {
+                    Ok(p) => p,
+                    Err(e) => return Some(Err(e)),
+                };
+                let prepared = if priv_copy {
+                    match frame::alloc_page() {
+                        Some(np) => {
+                            unsafe { core::ptr::copy_nonoverlapping(page_ptr(fp), page_ptr(np), PAGE_SIZE) };
+                            frame::put(fp);
+                            (np, true)
+                        }
+                        None => { frame::put(fp); return Some(Err(ENOMEM)) }
+                    }
+                } else {
+                    (fp, false)
+                };
+                let w = self.inner.write();
+                if let Some(vma) = find_vma(&w.vmas, addr) {
+                    let same_file = vma.file.as_ref().map(|vf| Arc::ptr_eq(vf, &file)).unwrap_or(false);
+                    let same_idx = same_file && (vma.pgoff + (page - vma.start) / 4096) == idx;
+                    let same_priv = write && !vma.shared();
+                    if same_idx && same_priv == prepared.1 && vma.prot != 0
+                        && (!write || vma.prot & PROT_WRITE != 0)
+                        && (!exec || vma.prot & PROT_EXEC != 0)
+                    {
+                        if let Some(pte) = paging::walk(self.pml4, page, true) {
+                            if *pte & P == 0 {
+                                let new = if vma.shared() {
+                                    let mut fl = pte_flags(vma.prot, true) & !D;
+                                    if write { fl |= D; }
+                                    ((prepared.0 as u64) << 12) | fl
+                                } else if prepared.1 {
+                                    ((prepared.0 as u64) << 12) | pte_flags(vma.prot, true)
+                                } else {
+                                    ((prepared.0 as u64) << 12) | pte_flags(vma.prot, false)
+                                };
+                                *pte = new;
+                                return Some(Ok(()));
+                            }
+                        }
+                    }
+                }
+                drop(w);
+                frame::put(prepared.0);
+                None
+            }
             Prep::Huge(h) => {
                 let pfn = frame::alloc_huge()?;
                 let w = self.inner.write();
@@ -914,6 +957,7 @@ impl Mm {
 
 impl Drop for Mm {
     fn drop(&mut self) {
+        let _p = crate::prof::span(crate::prof::P::MmDrop);
         let pml4 = self.pml4;
         let dirty = Self::collect_dirty_in_range(pml4, self.inner.get_mut(), 0, USER_END);
         if !dirty.is_empty() {

@@ -7,11 +7,13 @@ use crate::task::{self, current, current_arc, futex, process::{self, *}, signal:
 use super::R;
 
 pub fn sys_clone(f: &mut TrapFrame, flags: u64, stack: u64, ptid: u64, ctid: u64, tls: u64) -> R {
+    let _p = crate::prof::span(crate::prof::P::Fork);
     let a = CloneArgs { flags: flags & !0xff, stack, parent_tid: ptid, child_tid: ctid, tls, exit_signal: (flags & 0xff) as u32 };
     Ok(process::clone(f, a)? as i64)
 }
 
 pub fn sys_clone3(f: &mut TrapFrame, args: u64, size: usize) -> R {
+    let _p = crate::prof::span(crate::prof::P::Fork);
     if size < 64 { return Err(EINVAL) }
     let a: [u64; 8] = uaccess::read(args)?;
     // flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls
@@ -21,6 +23,7 @@ pub fn sys_clone3(f: &mut TrapFrame, args: u64, size: usize) -> R {
 }
 
 pub fn sys_execve(f: &mut TrapFrame, dirfd: i32, path: u64, argv: u64, envp: u64, flags: u32) -> R {
+    let _p = crate::prof::span(crate::prof::P::Execve);
     let p = uaccess::read_cstr(path, 4096)?;
     let argv = uaccess::read_strv(argv)?;
     let envp = uaccess::read_strv(envp)?;

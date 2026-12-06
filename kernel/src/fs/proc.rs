@@ -72,6 +72,29 @@ impl Inode for ProcComm {
     fn fs_magic(&self) -> u64 { PROC_MAGIC }
 }
 
+/// Writable `/proc/prof`: read cycle-counter table, write anything to reset.
+struct ProfFile { ino: u64 }
+impl Inode for ProfFile {
+    fn stat(&self) -> Stat { Stat { dev: 3, ino: self.ino, mode: S_IFREG | 0o666, nlink: 1, blksize: 1024, ..Default::default() } }
+    fn read_at(&self, off: u64, buf: &mut IoBuf, _f: Option<&File>) -> KResult<usize> {
+        let data = crate::prof::format_table().into_bytes();
+        if off >= data.len() as u64 { return Ok(0) }
+        let n = buf.len().min(data.len() - off as usize);
+        buf.put(0, &data[off as usize..off as usize + n])?;
+        Ok(n)
+    }
+    fn write_at(&self, _off: u64, src: &IoSrc, _f: Option<&File>) -> KResult<usize> {
+        crate::prof::reset();
+        Ok(src.len())
+    }
+    fn truncate(&self, _l: u64) -> KResult<()> {
+        crate::prof::reset();
+        Ok(())
+    }
+    fn as_any(&self) -> &dyn Any { self }
+    fn fs_magic(&self) -> u64 { PROC_MAGIC }
+}
+
 /// Top-level entries drivers add (Linux's proc_mkdir("driver/...")).
 static EXTRA: crate::sync::SpinLock<Vec<(&'static str, Arc<dyn Inode>)>> = crate::sync::SpinLock::new(Vec::new());
 pub fn register_root_entry(name: &'static str, node: Arc<dyn Inode>) { EXTRA.lock().push((name, node)); }
@@ -85,7 +108,7 @@ impl ProcDir {
     fn names(&self) -> Vec<Vec<u8>> {
         match &self.kind {
             DirKind::Root => {
-                let mut v: Vec<Vec<u8>> = ["self", "thread-self", "meminfo", "cpuinfo", "uptime", "loadavg", "mounts", "filesystems", "version", "stat", "sys", "cmdline", "devices", "modules", "kmsg"]
+                let mut v: Vec<Vec<u8>> = ["self", "thread-self", "meminfo", "cpuinfo", "uptime", "loadavg", "mounts", "filesystems", "version", "stat", "sys", "cmdline", "devices", "modules", "kmsg", "prof"]
                     .iter().map(|s| s.as_bytes().to_vec()).collect();
                 for e in EXTRA.lock().iter() { v.push(e.0.as_bytes().to_vec()); }
                 for p in process::all_procs() { v.push(format!("{}", p.pid).into_bytes()); }
@@ -155,6 +178,7 @@ impl Inode for ProcDir {
                     "devices" => ProcFile::new(0o444, Box::new(|| Ok(format!("Character devices:\n  1 mem\n  4 /dev/vc/0\n  4 tty\n  4 ttyS\n  5 /dev/tty\n  5 /dev/console\n{}\nBlock devices:\n", super::dev::chrdev_lines()).into_bytes()))),
                     "modules" => ProcFile::new(0o444, Box::new(|| Ok(Vec::new()))),
                     "kmsg" => ProcFile::new(0o400, Box::new(|| Ok(crate::console::kmsg_snapshot()))),
+                    "prof" => Arc::new(ProfFile { ino: alloc_ino() }),
                     "sys" => dir(DirKind::Sys(&["kernel", "vm", "fs", "net"]), me),
                     _ => return EXTRA.lock().iter().find(|e| e.0 == s).map(|e| e.1.clone()).ok_or(ENOENT),
                 })

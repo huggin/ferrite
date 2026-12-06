@@ -6,6 +6,7 @@ use crate::task::current;
 use super::R;
 
 pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -> R {
+    let _p = crate::prof::span(crate::prof::P::Mmap);
     if len == 0 || off & 4095 != 0 { return Err(EINVAL) }
     if len > 1 << 47 { return Err(ENOMEM) }
     let kind = flags & 3;
@@ -44,7 +45,11 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off: u64) -
     Ok(r as i64)
 }
 
-pub fn sys_munmap(addr: u64, len: u64) -> R { current().mm_ref().munmap(addr, len)?; Ok(0) }
+pub fn sys_munmap(addr: u64, len: u64) -> R {
+    let _p = crate::prof::span(crate::prof::P::Munmap);
+    current().mm_ref().munmap(addr, len)?;
+    Ok(0)
+}
 pub fn sys_mprotect(addr: u64, len: u64, prot: u32) -> R {
     if prot & !7 != 0 { return Err(EINVAL) }
     current().mm_ref().mprotect(addr, len, prot)?;

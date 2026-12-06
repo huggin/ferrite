@@ -449,11 +449,13 @@ pub const AT_FDCWD: i32 = -100;
 
 /// Resolve `path`. Returns the inode and its canonical absolute path.
 pub fn resolve(start: Option<Start>, path: &[u8], follow: bool) -> KResult<(Arc<dyn Inode>, Vec<u8>)> {
+    let _p = crate::prof::span(crate::prof::P::VfsResolve);
     let (i, p) = resolve_depth(start, path, follow, 0, true)?;
     Ok((i, p))
 }
 /// Resolve without building the canonical path (stat, access, ...).
 pub fn resolve_inode(start: Option<Start>, path: &[u8], follow: bool) -> KResult<Arc<dyn Inode>> {
+    let _p = crate::prof::span(crate::prof::P::VfsResolve);
     Ok(resolve_depth(start, path, follow, 0, false)?.0)
 }
 /// Stat an absolute path in-place without cloning or dropping any `Arc<dyn Inode>`

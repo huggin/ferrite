@@ -4,7 +4,7 @@
 //! `REVOKE | 64BIT`), full 3-pass crash recovery (`PASS_SCAN -> PASS_REVOKE ->
 //! PASS_REPLAY`), `JBD2_FLAG_ESCAPE` magic escaping, and `data=ordered` atomic
 //! metadata transactions with NVMe/block `flush()` barriers.
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -60,6 +60,8 @@ pub struct Journal {
     incompat: u32,
     uuid: [u8; 16],
     uncheckpointed: u32,
+    journaled_blks: BTreeSet<u64>,
+    uncheckpointed_home: BTreeMap<u64, Vec<u8>>,
 }
 
 #[derive(Clone, Copy)]
@@ -126,10 +128,16 @@ impl Journal {
         self.write_fs_block(p, src)
     }
 
+    #[inline]
+    pub fn is_journaled(&self, fs_blk: u64) -> bool {
+        self.journaled_blks.contains(&fs_blk)
+    }
+
     fn write_sb(&mut self) -> KResult<()> {
         put_be32(&mut self.sb_raw, 24, self.sequence);
         put_be32(&mut self.sb_raw, 28, self.start);
-        self.write_jblk(0, &self.sb_raw.clone())
+        let p = self.map_jblk(0)?;
+        self.write_fs_block(p, &self.sb_raw)
     }
 
     /// Parse descriptor block tags (non-CSUM_V3 format).
@@ -178,6 +186,8 @@ impl Journal {
             incompat: 0,
             uuid: [0; 16],
             uncheckpointed: 0,
+            journaled_blks: BTreeSet::new(),
+            uncheckpointed_home: BTreeMap::new(),
         };
         j.read_jblk(0, &mut sb_raw)?;
         let magic = be32(&sb_raw, 0);
@@ -315,26 +325,29 @@ impl Journal {
         }
 
         // Persist replayed home blocks, then mark journal clean
-        self.dev.flush()?;
+        { let _f = crate::prof::span(crate::prof::P::Jbd2Flush); self.dev.flush()?; }
         self.sequence = seq;
         self.start = 0;
         self.head = self.first;
         self.uncheckpointed = 0;
         self.write_sb()?;
-        self.dev.flush()?;
+        { let _f = crate::prof::span(crate::prof::P::Jbd2Flush); self.dev.flush()?; }
 
         Ok((committed.len() as u32, replayed_blks))
     }
 
-    /// Atomically journal and apply a batch of dirty metadata blocks.
+    /// Atomically journal a batch of dirty metadata blocks.
     ///
     /// Caller must already have written any associated file data blocks to disk
-    /// (`data=ordered` semantics). If `checkpoint_now` is true (e.g., blocks were
-    /// freed), the home blocks are flushed and `s_start` is cleared immediately so
-    /// freed blocks can never be overwritten by a stale replay.
-    pub fn commit_tx(&mut self, dirty: &BTreeMap<u64, Vec<u8>>, checkpoint_now: bool) -> KResult<()> {
+    /// (`data=ordered` semantics). Once the commit block is flushed to the journal
+    /// ring, the transaction is durable & crash-recoverable; home-location writes
+    /// are coalesced and deferred until `checkpoint()` (unless `checkpoint_now` is
+    /// true or the deferred set reaches 256 blocks). Returns `Ok(true)` if a
+    /// checkpoint was performed at the end of this commit.
+    pub fn commit_tx(&mut self, dirty: &BTreeMap<u64, Vec<u8>>, checkpoint_now: bool) -> KResult<bool> {
+        let _ps = crate::prof::span(crate::prof::P::Jbd2Commit);
         if dirty.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let ring_cap = self.maxlen - self.first;
         // Max tags per descriptor block: header(12) + first tag(base+16) + rest(base)
@@ -356,16 +369,21 @@ impl Journal {
         if self.start == 0 {
             self.start = self.head;
             self.write_sb()?;
-            self.dev.flush()?;
+            { let _f = crate::prof::span(crate::prof::P::Jbd2Flush); self.dev.flush()?; }
         }
 
         let seq = self.sequence;
         let entries: Vec<(u64, &[u8])> = dirty.iter().map(|(&k, v)| (k, v.as_slice())).collect();
         let mut cursor = self.head;
-        let mut desc_buf = vec![0u8; self.block_size];
-        let mut esc_buf = vec![0u8; self.block_size];
+        let bs = self.block_size;
+        let max_run_blks = ((256 * 1024) / bs).max(1);
+        let mut desc_buf = vec![0u8; bs];
+        let mut run_buf: Vec<u8> = Vec::with_capacity((num_descs + num_blks).min(max_run_blks) * bs);
+        let mut run_start_phys: u64 = 0;
+        let mut run_blks: usize = 0;
 
-        // 1. Write descriptor block(s) + metadata payload copies into journal ring
+        // 1. Write descriptor block(s) + metadata payload copies into journal ring,
+        //    coalescing contiguous physical journal blocks into multi-block NVMe writes.
         for chunk in entries.chunks(max_tags_per_desc) {
             desc_buf.fill(0);
             put_be32(&mut desc_buf, 0, JBD2_MAGIC);
@@ -397,23 +415,41 @@ impl Journal {
                 }
             }
 
-            self.write_jblk(cursor, &desc_buf)?;
+            let dp = self.map_jblk(cursor)?;
+            if run_blks > 0 && (dp != run_start_phys + run_blks as u64 || run_blks >= max_run_blks) {
+                self.write_fs_block(run_start_phys, &run_buf)?;
+                run_buf.clear();
+                run_blks = 0;
+            }
+            if run_blks == 0 { run_start_phys = dp; }
+            run_buf.extend_from_slice(&desc_buf);
+            run_blks += 1;
             cursor = self.next_jblk(cursor);
 
             for &(_, data) in chunk {
-                if data.len() >= 4 && be32(data, 0) == JBD2_MAGIC {
-                    esc_buf.copy_from_slice(data);
-                    esc_buf[0..4].fill(0);
-                    self.write_jblk(cursor, &esc_buf)?;
-                } else {
-                    self.write_jblk(cursor, data)?;
+                let p = self.map_jblk(cursor)?;
+                if run_blks > 0 && (p != run_start_phys + run_blks as u64 || run_blks >= max_run_blks) {
+                    self.write_fs_block(run_start_phys, &run_buf)?;
+                    run_buf.clear();
+                    run_blks = 0;
                 }
+                if run_blks == 0 { run_start_phys = p; }
+                let start_len = run_buf.len();
+                run_buf.extend_from_slice(data);
+                if data.len() >= 4 && be32(data, 0) == JBD2_MAGIC {
+                    run_buf[start_len..start_len + 4].fill(0);
+                }
+                run_blks += 1;
                 cursor = self.next_jblk(cursor);
             }
         }
+        if run_blks > 0 {
+            self.write_fs_block(run_start_phys, &run_buf)?;
+            run_buf.clear();
+        }
 
         // 2. Barrier #1: ensure all data blocks + descriptor + payload blocks are durable
-        self.dev.flush()?;
+        { let _f = crate::prof::span(crate::prof::P::Jbd2Flush); self.dev.flush()?; }
 
         // 3. Write commit block + Barrier #2: transaction is now atomic & recoverable
         desc_buf.fill(0);
@@ -422,35 +458,63 @@ impl Journal {
         put_be32(&mut desc_buf, 8, seq);
         self.write_jblk(cursor, &desc_buf)?;
         cursor = self.next_jblk(cursor);
-        self.dev.flush()?;
+        { let _f = crate::prof::span(crate::prof::P::Jbd2Flush); self.dev.flush()?; }
 
         self.sequence = seq.wrapping_add(1);
         if self.sequence == 0 { self.sequence = 1; }
         self.head = cursor;
         self.uncheckpointed += needed;
-
-        // 4. Write dirty metadata blocks to their home locations
         for &(fs_blk, data) in &entries {
-            self.write_fs_block(fs_blk, data)?;
+            self.journaled_blks.insert(fs_blk);
+            self.uncheckpointed_home.insert(fs_blk, data.to_vec());
         }
 
-        if checkpoint_now {
+        if checkpoint_now || self.uncheckpointed_home.len() >= 256 {
             self.checkpoint()?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
-    /// Flush all home-location writes and reset journal `s_start = 0` (clean).
+    /// Flush all deferred home-location writes (coalesced into contiguous runs)
+    /// and reset journal `s_start = 0` (clean).
     pub fn checkpoint(&mut self) -> KResult<()> {
+        if !self.uncheckpointed_home.is_empty() {
+            let bs = self.block_size;
+            let max_run_blks = ((256 * 1024) / bs).max(1);
+            let entries: Vec<(u64, Vec<u8>)> = core::mem::take(&mut self.uncheckpointed_home).into_iter().collect();
+            let mut run_buf: Vec<u8> = Vec::new();
+            let mut i = 0usize;
+            while i < entries.len() {
+                let start_blk = entries[i].0;
+                let mut j = i + 1;
+                while j < entries.len() && entries[j].0 == start_blk + (j - i) as u64 && (j - i) < max_run_blks {
+                    j += 1;
+                }
+                if j == i + 1 {
+                    self.write_fs_block(start_blk, &entries[i].1)?;
+                } else {
+                    run_buf.clear();
+                    run_buf.reserve((j - i) * bs);
+                    for k in i..j {
+                        run_buf.extend_from_slice(&entries[k].1);
+                    }
+                    self.write_fs_block(start_blk, &run_buf)?;
+                }
+                i = j;
+            }
+        }
         if self.start == 0 {
+            self.journaled_blks.clear();
             return Ok(());
         }
-        self.dev.flush()?;
+        { let _f = crate::prof::span(crate::prof::P::Jbd2Flush); self.dev.flush()?; }
         self.start = 0;
         self.head = self.first;
         self.uncheckpointed = 0;
+        self.journaled_blks.clear();
         self.write_sb()?;
-        self.dev.flush()?;
+        { let _f = crate::prof::span(crate::prof::P::Jbd2Flush); self.dev.flush()?; }
         Ok(())
     }
 }
