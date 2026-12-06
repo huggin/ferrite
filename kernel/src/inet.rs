@@ -16,7 +16,7 @@ use crate::errno::*;
 use crate::fs::{File, Inode, IoBuf, IoSrc, Stat, S_IFSOCK};
 use crate::mm::uaccess;
 use crate::net::{In, Iov, Out};
-use crate::sync::SpinLock;
+use crate::sync::{RawSpinLock, SpinLock};
 use crate::task::wait::{wait_until, WaitQueue};
 use crate::nic::Nic;
 
@@ -41,6 +41,75 @@ const UDP_PKTS: usize = 64;
 const UDP_BUF: usize = 256 * 1024;
 const LISTEN_POOL: usize = 8;
 const LISTEN_BUF: usize = 64 * 1024;
+/// Direct 2-copy loopback TCP ring size (256 KiB per direction = 512 KiB/pair,
+/// staying hot in L2 cache instead of thrashing 2 MiB across 3 copies in smoltcp).
+const LOOP_RING_CAP: usize = 256 * 1024;
+const LOOP_RING_POOL_MAX: usize = 16;
+
+struct LoopBuf {
+    buf: Vec<u8>,
+    head: usize,
+    len: usize,
+    wr_closed: bool,
+    rd_closed: bool,
+}
+
+static LOOP_RING_POOL: RawSpinLock<Vec<Vec<u8>>> = RawSpinLock::new(Vec::new());
+
+impl LoopBuf {
+    fn new() -> Self {
+        let buf = LOOP_RING_POOL.lock().pop().unwrap_or_else(|| vec![0u8; LOOP_RING_CAP]);
+        Self { buf, head: 0, len: 0, wr_closed: false, rd_closed: false }
+    }
+}
+
+impl Drop for LoopBuf {
+    fn drop(&mut self) {
+        if self.buf.len() == LOOP_RING_CAP {
+            let mut pool = LOOP_RING_POOL.lock();
+            if pool.len() < LOOP_RING_POOL_MAX {
+                pool.push(core::mem::take(&mut self.buf));
+            }
+        }
+    }
+}
+
+struct LoopChan {
+    st: RawSpinLock<LoopBuf>,
+    wr_wq: Arc<WaitQueue>,
+    rd_wq: Arc<WaitQueue>,
+}
+
+#[derive(Clone)]
+struct LoopEnd {
+    tx: Arc<LoopChan>,
+    rx: Arc<LoopChan>,
+    local: IpEndpoint,
+    remote: IpEndpoint,
+}
+
+static LOOP_LISTENERS: RawSpinLock<Vec<(IpListenEndpoint, Weak<Sock>)>> = RawSpinLock::new(Vec::new());
+
+fn loop_listener_find(addr: Ipv4Address, port: u16) -> Option<Arc<Sock>> {
+    let mut ls = LOOP_LISTENERS.lock();
+    let mut found = None;
+    ls.retain(|(ep, w)| {
+        let Some(s) = w.upgrade() else { return false };
+        if found.is_none() && ep.port == port {
+            let addr_ok = match ep.addr {
+                None => true,
+                Some(IpAddress::Ipv4(a)) => a == addr,
+                #[allow(unreachable_patterns)]
+                _ => false,
+            };
+            if addr_ok {
+                found = Some(s);
+            }
+        }
+        true
+    });
+    found
+}
 
 // ---- device glue ----
 
@@ -521,6 +590,9 @@ fn ephemeral(n: &mut Net) -> u16 {
 #[derive(Default)]
 struct St {
     h: Option<SocketHandle>,
+    loop_end: Option<LoopEnd>,
+    loop_accept: VecDeque<(LoopEnd, Arc<WaitQueue>)>,
+    loop_backlog: usize,
     listen: Vec<SocketHandle>,
     listening: bool,
     local: Option<IpListenEndpoint>,
@@ -545,6 +617,7 @@ struct St {
 pub struct Sock {
     v6: bool,
     ty: u32,
+    is_loop: AtomicBool,
     st: SpinLock<St>,
     wq: Arc<WaitQueue>,
     waker: core::task::Waker,
@@ -582,9 +655,12 @@ fn cork(h: SocketHandle) -> bool {
 
 impl Sock {
     fn new(v6: bool, ty: u32) -> Arc<Sock> {
-        let wq = Arc::new(WaitQueue::new());
+        Self::new_with_wq(v6, ty, Arc::new(WaitQueue::new()))
+    }
+    fn new_with_wq(v6: bool, ty: u32, wq: Arc<WaitQueue>) -> Arc<Sock> {
         Arc::new_cyclic(|me| Sock {
             v6, ty,
+            is_loop: AtomicBool::new(false),
             st: SpinLock::new(St { keepidle: 7200, rcvbuf: TCP_RCVBUF as i32, sndbuf: TCP_BUF as i32, ..Default::default() }),
             wq: wq.clone(), waker: core::task::Waker::from(wq), ino: crate::fs::alloc_ino(), me: me.clone(),
         })
@@ -641,6 +717,26 @@ impl Sock {
 
     fn mask(&self) -> u32 {
         let mut st = self.st.lock();
+        if let Some(ref le) = st.loop_end {
+            let (rx_len, rx_wr_closed) = {
+                let rx = le.rx.st.lock();
+                (rx.len, rx.wr_closed)
+            };
+            let (tx_len, tx_cap, tx_wr_closed, tx_rd_closed) = {
+                let tx = le.tx.st.lock();
+                (tx.len, tx.buf.len(), tx.wr_closed, tx.rd_closed)
+            };
+            let mut m = 0u32;
+            if rx_len > 0 || rx_wr_closed || st.shut_rd { m |= POLLIN | POLLRDNORM; }
+            if rx_wr_closed { m |= POLLRDHUP; }
+            if rx_wr_closed && (tx_wr_closed || tx_rd_closed) { m |= POLLHUP; }
+            if tx_rd_closed { m |= POLLERR; }
+            if !st.shut_wr && !tx_wr_closed && !tx_rd_closed && tx_len < tx_cap { m |= POLLOUT | POLLWRNORM; }
+            return m;
+        }
+        if st.listening && !st.loop_accept.is_empty() {
+            return POLLIN | POLLRDNORM;
+        }
         if let Some(n) = NET.lock().as_ref() { Self::settle(&mut st, n); }
         if st.connecting { return 0 }
         if st.err != 0 { return POLLERR | POLLIN | POLLOUT }
@@ -691,7 +787,30 @@ fn accepted(s: tcp::State) -> bool { !matches!(s, tcp::State::Listen | tcp::Stat
 
 impl Drop for Sock {
     fn drop(&mut self) {
+        let me_ptr = self as *const Sock;
         let st = self.st.get_mut();
+        if let Some(le) = st.loop_end.take() {
+            {
+                let mut tx = le.tx.st.lock();
+                tx.wr_closed = true;
+            }
+            le.tx.rd_wq.wake_all();
+            {
+                let mut rx = le.rx.st.lock();
+                rx.rd_closed = true;
+            }
+            le.rx.wr_wq.wake_all();
+        }
+        if st.listening {
+            LOOP_LISTENERS.lock().retain(|(_, w)| w.as_ptr() != me_ptr && w.strong_count() > 0);
+            for (le, _) in st.loop_accept.drain(..) {
+                le.tx.st.lock().wr_closed = true;
+                le.tx.rd_wq.wake_all();
+                le.rx.st.lock().rd_closed = true;
+                le.rx.wr_wq.wake_all();
+            }
+        }
+        if st.h.is_none() && st.listen.is_empty() { return }
         let mut g = NET.lock();
         let Some(n) = g.as_mut() else { return };
         for h in st.listen.drain(..) { retire(n, h); }
@@ -752,22 +871,34 @@ impl Inode for Sock {
         let nb = f.map(|f| f.nonblock()).unwrap_or(false);
         self.send(&crate::net::SrcIn(src), None, 0, nb)
     }
-    fn poll(&self, _f: &File) -> u32 { softirq(); let _s = crate::prof::span(crate::prof::P::Mask); self.mask() }
+    fn poll(&self, _f: &File) -> u32 {
+        if !self.is_loop.load(Ordering::Relaxed) { softirq(); }
+        let _s = crate::prof::span(crate::prof::P::Mask);
+        self.mask()
+    }
     fn wait_queue(&self) -> Option<&WaitQueue> { Some(&*self.wq) }
     fn ioctl(&self, _f: &File, cmd: u32, arg: u64) -> KResult<i64> {
         match cmd {
             0x541B => { // FIONREAD
                 let st = self.st.lock();
-                let n = match st.h {
-                    Some(h) => with(|n| if self.ty == SOCK_STREAM { n.set.get::<tcp::Socket>(h).recv_queue() } else { n.set.get_mut::<udp::Socket>(h).peek().map(|p| p.0.len()).unwrap_or(0) })?,
-                    None => 0,
+                let n = if let Some(ref le) = st.loop_end {
+                    le.rx.st.lock().len
+                } else {
+                    match st.h {
+                        Some(h) => with(|n| if self.ty == SOCK_STREAM { n.set.get::<tcp::Socket>(h).recv_queue() } else { n.set.get_mut::<udp::Socket>(h).peek().map(|p| p.0.len()).unwrap_or(0) })?,
+                        None => 0,
+                    }
                 };
                 uaccess::write(arg, &(n as i32))?;
                 Ok(0)
             }
             0x5411 => { // SIOCOUTQ
                 let st = self.st.lock();
-                let n = match (st.h, self.ty) { (Some(h), SOCK_STREAM) => with(|n| n.set.get::<tcp::Socket>(h).send_queue())?, _ => 0 };
+                let n = if let Some(ref le) = st.loop_end {
+                    le.tx.st.lock().len
+                } else {
+                    match (st.h, self.ty) { (Some(h), SOCK_STREAM) => with(|n| n.set.get::<tcp::Socket>(h).send_queue())?, _ => 0 }
+                };
                 uaccess::write(arg, &(n as i32))?;
                 Ok(0)
             }
@@ -819,11 +950,50 @@ impl Sock {
             Peer::V6Unreachable(_) => return Err(ENETUNREACH),
             Peer::Unspec => return Err(EAFNOSUPPORT),
         };
+        // Direct 2-copy L2-hot loopback fast path for local 127/8 TCP connections.
+        if a.is_loopback() {
+            if let Some(lis) = loop_listener_find(a, port) {
+                let local_port = {
+                    let st = self.st.lock();
+                    if st.listening { return Err(EINVAL) }
+                    if st.connecting { return Err(EALREADY) }
+                    if st.h.is_some() || st.loop_end.is_some() { return Err(EISCONN) }
+                    match st.local { Some(l) => l.port, None => with(ephemeral)? }
+                };
+                let local_ep = IpEndpoint::new(IpAddress::Ipv4(a), local_port);
+                let remote_ep = IpEndpoint::new(IpAddress::Ipv4(a), port);
+                let server_wq = Arc::new(WaitQueue::new());
+                let c2s = Arc::new(LoopChan { st: RawSpinLock::new(LoopBuf::new()), wr_wq: self.wq.clone(), rd_wq: server_wq.clone() });
+                let s2c = Arc::new(LoopChan { st: RawSpinLock::new(LoopBuf::new()), wr_wq: server_wq.clone(), rd_wq: self.wq.clone() });
+                let client_end = LoopEnd { tx: c2s.clone(), rx: s2c.clone(), local: local_ep, remote: remote_ep };
+                let server_end = LoopEnd { tx: s2c, rx: c2s, local: remote_ep, remote: local_ep };
+                let queued = {
+                    let mut ls = lis.st.lock();
+                    if ls.listening && ls.loop_accept.len() < ls.loop_backlog.max(1) {
+                        ls.loop_accept.push_back((server_end, server_wq));
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if queued {
+                    {
+                        let mut st = self.st.lock();
+                        st.loop_end = Some(client_end);
+                        st.local = Some(IpListenEndpoint { addr: Some(IpAddress::Ipv4(a)), port: local_port });
+                        st.remote = Some(remote_ep);
+                    }
+                    self.is_loop.store(true, Ordering::Release);
+                    lis.wq.wake_all();
+                    return Ok(());
+                }
+            }
+        }
         {
             let mut st = self.st.lock();
             if st.listening { return Err(EINVAL) }
             if st.connecting { return Err(EALREADY) }
-            if st.h.is_some() { return Err(EISCONN) }
+            if st.h.is_some() || st.loop_end.is_some() { return Err(EISCONN) }
             let local_port = match st.local { Some(l) => l.port, None => with(ephemeral)? };
             let (rb, sb) = (st.rcvbuf.max(4096) as usize, st.sndbuf.max(4096) as usize);
             let (nodelay, ka) = (st.nodelay, st.keepalive.then_some(st.keepidle));
@@ -869,9 +1039,10 @@ impl Sock {
     fn listen(&self, backlog: i32) -> KResult<()> {
         if self.ty != SOCK_STREAM { return Err(EOPNOTSUPP) }
         let mut st = self.st.lock();
-        if st.h.is_some() { return Err(EINVAL) }
+        if st.h.is_some() || st.loop_end.is_some() { return Err(EINVAL) }
         if st.local.is_none() { st.local = Some(IpListenEndpoint { addr: None, port: with(ephemeral)? }); }
         st.listening = true;
+        st.loop_backlog = backlog.clamp(1, 128) as usize;
         let want = (backlog.clamp(1, LISTEN_POOL as i32)) as usize;
         let ep = st.local.unwrap();
         while st.listen.len() < want {
@@ -885,19 +1056,48 @@ impl Sock {
             })??;
             st.listen.push(h);
         }
+        drop(st);
+        let me_ptr = self as *const Sock;
+        let mut ls = LOOP_LISTENERS.lock();
+        if !ls.iter().any(|(_, w)| w.as_ptr() == me_ptr) {
+            ls.push((ep, self.me.clone()));
+        }
         Ok(())
     }
 
     fn accept(&self, nonblock: bool) -> KResult<Arc<Sock>> {
-        softirq();
-        let h = wait_until(&[&*self.wq], None, || {
+        enum Accepted {
+            Loop(LoopEnd, Arc<WaitQueue>),
+            Smol(SocketHandle),
+        }
+        if self.st.lock().loop_accept.is_empty() { softirq(); }
+        let got = wait_until(&[&*self.wq], None, || {
             let mut st = self.st.lock();
             if !st.listening { return Some(Err(EINVAL)) }
+            if let Some((le, wq)) = st.loop_accept.pop_front() {
+                return Some(Ok(Accepted::Loop(le, wq)));
+            }
             let idx = with(|n| st.listen.iter().position(|&h| accepted(n.set.get::<tcp::Socket>(h).state()))).ok().flatten();
-            if let Some(i) = idx { return Some(Ok(st.listen.remove(i))) }
+            if let Some(i) = idx { return Some(Ok(Accepted::Smol(st.listen.remove(i)))) }
             if nonblock { return Some(Err(EAGAIN)) }
             None
         })??;
+        let h = match got {
+            Accepted::Loop(le, wq) => {
+                let c = Sock::new_with_wq(self.v6, SOCK_STREAM, wq);
+                let nd = self.st.lock().nodelay;
+                {
+                    let mut cs = c.st.lock();
+                    cs.nodelay = nd;
+                    cs.local = Some(IpListenEndpoint { addr: Some(le.local.addr), port: le.local.port });
+                    cs.remote = Some(le.remote);
+                    cs.loop_end = Some(le);
+                }
+                c.is_loop.store(true, Ordering::Release);
+                return Ok(c);
+            }
+            Accepted::Smol(h) => h,
+        };
         // refill the pool
         {
             let mut st = self.st.lock();
@@ -969,6 +1169,74 @@ impl Sock {
             { let _s = crate::prof::span(crate::prof::P::SendFlush); flush(); }
             return r;
         }
+        // Direct 2-copy L2-hot loopback send fast path
+        if self.is_loop.load(Ordering::Acquire) {
+            let (le, deadline) = {
+                let st = self.st.lock();
+                if st.shut_wr { drop(st); return self.epipe(flags) }
+                let le = st.loop_end.clone().ok_or(ENOTCONN)?;
+                let t = st.sndtimeo;
+                (le, (t > 0).then(|| crate::time::now() + t))
+            };
+            let mut done = 0usize;
+            while done < len {
+                let mut copied = 0usize;
+                let mut err: Option<Errno> = None;
+                {
+                    let mut tx = le.tx.st.lock();
+                    if tx.wr_closed || tx.rd_closed {
+                        err = Some(EPIPE);
+                    } else {
+                        let cap = tx.buf.len();
+                        let room = cap - tx.len;
+                        let want = room.min(len - done);
+                        if want > 0 {
+                            let tail = (tx.head + tx.len) & (cap - 1);
+                            let n1 = want.min(cap - tail);
+                            if let Err(e) = src.get(done, &mut tx.buf[tail..tail + n1]) {
+                                err = Some(e);
+                            } else {
+                                tx.len += n1;
+                                copied = n1;
+                                let n2 = want - n1;
+                                if n2 > 0 {
+                                    if let Err(e) = src.get(done + n1, &mut tx.buf[..n2]) {
+                                        err = Some(e);
+                                    } else {
+                                        tx.len += n2;
+                                        copied += n2;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if copied > 0 {
+                    done += copied;
+                    le.tx.rd_wq.wake_all();
+                }
+                if let Some(e) = err {
+                    if e == EPIPE && done == 0 { return self.epipe(flags) }
+                    return if done > 0 { Ok(done) } else { Err(e) };
+                }
+                if done == len { break }
+                if nonblock {
+                    return if done > 0 { Ok(done) } else { Err(EAGAIN) };
+                }
+                let r = wait_until(&[&*self.wq], deadline, || {
+                    let tx = le.tx.st.lock();
+                    if tx.wr_closed || tx.rd_closed { Some(Err(EPIPE)) }
+                    else if tx.len < tx.buf.len() { Some(Ok(())) }
+                    else { None }
+                });
+                match r {
+                    Ok(Ok(())) => {}
+                    Ok(Err(EPIPE)) if done == 0 => return self.epipe(flags),
+                    Ok(Err(e)) | Err(e) => return if done > 0 { Ok(done) } else { Err(if e == ETIMEDOUT { EAGAIN } else { e }) },
+                }
+            }
+            return Ok(done);
+        }
         let h = {
             let st = self.st.lock();
             if st.shut_wr { drop(st); return self.epipe(flags) }
@@ -1021,8 +1289,78 @@ impl Sock {
     /// Returns (bytes copied, full datagram length, source sockaddr).
     fn recv(&self, dst: &mut dyn Out, len: usize, flags: u32, nonblock: bool) -> KResult<(usize, usize, Vec<u8>)> {
         let _s = crate::prof::span(crate::prof::P::Recv);
-        softirq();
         let peek = flags & MSG_PEEK != 0;
+        if self.is_loop.load(Ordering::Acquire) {
+            let (le, deadline, shut_rd) = {
+                let st = self.st.lock();
+                let t = st.rcvtimeo;
+                (st.loop_end.clone().ok_or(ENOTCONN)?, (t > 0).then(|| crate::time::now() + t), st.shut_rd)
+            };
+            if shut_rd || len == 0 { return Ok((0, 0, Vec::new())) }
+            let waitall = flags & MSG_WAITALL != 0 && !peek;
+            let mut done = 0usize;
+            loop {
+                let mut copied = 0usize;
+                let mut eof = false;
+                let mut err: Option<Errno> = None;
+                {
+                    let mut rx = le.rx.st.lock();
+                    let avail = rx.len;
+                    if avail > 0 {
+                        let cap = rx.buf.len();
+                        let want = avail.min(len - done);
+                        let head = rx.head;
+                        let n1 = want.min(cap - head);
+                        if let Err(e) = dst.put(done, &rx.buf[head..head + n1]) {
+                            err = Some(e);
+                        } else {
+                            copied = n1;
+                            let n2 = want - n1;
+                            if n2 > 0 {
+                                if let Err(e) = dst.put(done + n1, &rx.buf[..n2]) {
+                                    err = Some(e);
+                                } else {
+                                    copied += n2;
+                                }
+                            }
+                            if !peek && copied > 0 {
+                                rx.head = (rx.head + copied) & (cap - 1);
+                                rx.len -= copied;
+                            }
+                        }
+                    } else if rx.wr_closed {
+                        eof = true;
+                    }
+                }
+                if copied > 0 {
+                    done += copied;
+                    if !peek { le.rx.wr_wq.wake_all(); }
+                }
+                if let Some(e) = err {
+                    return if done > 0 { Ok((done, done, Vec::new())) } else { Err(e) };
+                }
+                if eof || done == len || (done > 0 && !waitall) || peek && done > 0 {
+                    break;
+                }
+                if nonblock {
+                    return if done > 0 { Ok((done, done, Vec::new())) } else { Err(EAGAIN) };
+                }
+                let r = wait_until(&[&*self.wq], deadline, || {
+                    if self.st.lock().shut_rd { return Some(Ok(true)) }
+                    let rx = le.rx.st.lock();
+                    if rx.len > 0 { Some(Ok(false)) }
+                    else if rx.wr_closed { Some(Ok(true)) }
+                    else { None }
+                });
+                match r {
+                    Ok(Ok(true)) => break,
+                    Ok(Ok(false)) => {}
+                    Ok(Err(e)) | Err(e) => return if done > 0 { Ok((done, done, Vec::new())) } else { Err(if e == ETIMEDOUT { EAGAIN } else { e }) },
+                }
+            }
+            return Ok((done, done, Vec::new()));
+        }
+        softirq();
         let deadline = { let t = self.st.lock().rcvtimeo; (t > 0).then(|| crate::time::now() + t) };
         if self.ty == SOCK_DGRAM {
             let h = { let mut st = self.st.lock(); self.udp_bind(&mut st)? };
@@ -1103,6 +1441,21 @@ impl Sock {
     fn shutdown(&self, how: u64) -> KResult<()> {
         if how > 2 { return Err(EINVAL) }
         let mut st = self.st.lock();
+        if let Some(le) = st.loop_end.clone() {
+            if how != 1 { st.shut_rd = true; }
+            if how != 0 { st.shut_wr = true; }
+            drop(st);
+            if how != 1 {
+                le.rx.st.lock().rd_closed = true;
+                le.rx.wr_wq.wake_all();
+            }
+            if how != 0 {
+                le.tx.st.lock().wr_closed = true;
+                le.tx.rd_wq.wake_all();
+            }
+            self.wq.wake_all();
+            return Ok(());
+        }
         if self.ty == SOCK_STREAM && st.h.is_none() && !st.listening { return Err(ENOTCONN) }
         if how != 1 { st.shut_rd = true; }
         if how != 0 {
@@ -1117,6 +1470,9 @@ impl Sock {
 
     fn name(&self, peer: bool) -> KResult<Vec<u8>> {
         let st = self.st.lock();
+        if let Some(ref le) = st.loop_end {
+            return Ok(self.sockaddr(Some(if peer { le.remote } else { le.local }), None));
+        }
         if peer {
             if self.ty == SOCK_DGRAM { return st.remote.map(|r| self.sockaddr(Some(r), None)).ok_or(ENOTCONN) }
             let h = st.h.ok_or(ENOTCONN)?;
