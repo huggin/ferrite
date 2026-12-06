@@ -66,9 +66,13 @@ pub fn sys_msync(addr: u64, len: u64, flags: u32) -> R {
 pub fn sys_madvise(addr: u64, len: u64, advice: u32) -> R {
     if addr & 4095 != 0 { return Err(EINVAL) }
     if !matches!(advice, 0..=25 | 100..=103) { return Err(EINVAL) }
-    // MADV_DONTNEED on private anonymous memory: drop pages so they read back as zero
-    if advice == 4 {
-        current().mm_ref().dontneed(addr, len);
+    match advice {
+        // MADV_DONTNEED on private anonymous memory: drop pages so they read back as zero
+        4 => current().mm_ref().dontneed(addr, len),
+        // MADV_HUGEPAGE / MADV_NOHUGEPAGE: control 2 MiB THP promotion per VMA
+        14 => current().mm_ref().set_nohuge(addr, len, false),
+        15 => current().mm_ref().set_nohuge(addr, len, true),
+        _ => {}
     }
     Ok(0)
 }

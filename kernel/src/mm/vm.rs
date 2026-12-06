@@ -22,6 +22,11 @@ pub const MAP_GROWSDOWN: u32 = 0x100;
 pub const MAP_NORESERVE: u32 = 0x4000;
 pub const MAP_POPULATE: u32 = 0x8000;
 pub const MAP_FIXED_NOREPLACE: u32 = 0x100000;
+/// Internal VMA flag: disable automatic 2 MiB THP promotion (set by `MADV_NOHUGEPAGE`
+/// or sub-2 MiB `MADV_DONTNEED` so allocator arenas like jemalloc avoid THP split storms).
+const VMA_NOHUGEPAGE: u32 = 1 << 30;
+/// Single-page `invlpg` threshold before falling back to full TLB reload (matches Linux's 33).
+const TLB_SINGLE_PAGE_CEILING: usize = 32;
 
 /// PTE software bit: page is mapped but PROT_NONE (P cleared, frame kept).
 const SW_PROTNONE: u64 = 1 << 9;
@@ -92,7 +97,7 @@ pub fn tlb_shootdown_ipi() {
             if cur_mm.pml4 == pml4 {
                 let start = SD_START.load(Ordering::Relaxed);
                 let end = SD_END.load(Ordering::Relaxed);
-                if end > start && (end - start) <= 4 * 4096 {
+                if end > start && (end - start) <= (TLB_SINGLE_PAGE_CEILING as u64) * 4096 {
                     let mut a = start;
                     while a < end {
                         unsafe { cpu::invlpg(a) };
@@ -609,7 +614,7 @@ impl Mm {
             if write && vma.prot & PROT_WRITE == 0 { return Some(Err(EACCES)) }
             if exec && vma.prot & PROT_EXEC == 0 { return Some(Err(EACCES)) }
             if vma.prot == 0 { return Some(Err(EACCES)) }
-            if is_smp && write && vma.file.is_none() && !vma.shared() && vma.flags & MAP_GROWSDOWN == 0 {
+            if is_smp && write && vma.file.is_none() && !vma.shared() && vma.flags & (MAP_GROWSDOWN | VMA_NOHUGEPAGE) == 0 {
                 let h = page & !(HUGE - 1);
                 if h >= vma.start && h + HUGE <= vma.end {
                     let pde_empty = paging::pde(self.pml4, h, false).map(|p| *p == 0).unwrap_or(true);
@@ -838,7 +843,7 @@ impl Mm {
         if vma.prot == 0 { return Err(EACCES) }
         // transparent huge page: a write to untouched private anonymous
         // memory whose aligned 2 MiB block lies inside the VMA
-        if write && vma.file.is_none() && !vma.shared() && vma.flags & MAP_GROWSDOWN == 0 {
+        if write && vma.file.is_none() && !vma.shared() && vma.flags & (MAP_GROWSDOWN | VMA_NOHUGEPAGE) == 0 {
             let h = page & !(HUGE - 1);
             if h >= vma.start && h + HUGE <= vma.end {
                 let pde = paging::pde(self.pml4, h, true).ok_or(ENOMEM)?;
@@ -934,32 +939,130 @@ impl Mm {
         Ok(())
     }
 
+    /// Set or clear `VMA_NOHUGEPAGE` on VMAs overlapping `[start, start + len)`.
+    pub fn set_nohuge(&self, start: u64, len: u64, nohuge: bool) {
+        let end = start.saturating_add((len + 4095) & !4095).min(USER_END);
+        if start >= end { return }
+        let mut inner = self.inner.write();
+        let first = inner.vmas.range(..=start).next_back().map(|(&s, _)| s).unwrap_or(start);
+        for (_, v) in inner.vmas.range_mut(first..end) {
+            if v.end > start && v.start < end {
+                if nohuge { v.flags |= VMA_NOHUGEPAGE; } else { v.flags &= !VMA_NOHUGEPAGE; }
+            }
+        }
+    }
+
     /// Drop private anonymous pages in `[start, start + len)` (for `MADV_DONTNEED`)
     /// with SMP gather-then-free + remote TLB shootdown.
+    ///
+    /// Fast path runs under shared `self.inner.read()` using atomic leaf-PTE swaps
+    /// and releases `self.inner` BEFORE remote TLB shootdown & frame freeing, so
+    /// concurrent multi-threaded page faults never stall behind `MADV_DONTNEED`.
     pub fn dontneed(&self, start: u64, len: u64) {
         let end = start.saturating_add((len + 4095) & !4095).min(USER_END);
-        let inner = self.inner.write();
-        let mut a = start;
+        if start >= end { return }
+        let sub_huge = (start & (HUGE - 1)) != 0 || (end - start) < HUGE;
         let mut flushed = 0usize;
+        let mut huge_zapped = false;
         let mut gather = GatherFree::new();
-        while a < end {
-            if let Some(v) = find_vma(&inner.vmas, a) {
-                if v.file.is_none() && v.flags & MAP_SHARED == 0 {
-                    if let Some(pte) = paging::walk(self.pml4, a, false) {
-                        let e = *pte;
-                        if e & P != 0 {
-                            *pte = 0;
-                            gather.push(((e & ADDR_MASK) >> 12) as usize);
-                            if flushed < 4 { unsafe { cpu::invlpg(a) }; }
-                            flushed += 1;
+
+        // Fast path: shared read lock when no VMA needs VMA_NOHUGEPAGE stamped and no 2 MiB THP is hit.
+        let mut need_write = false;
+        {
+            let r = self.inner.read();
+            let first = r.vmas.range(..=start).next_back().map(|(&s, _)| s).unwrap_or(start);
+            'vma_read: for (_, v) in r.vmas.range(first..end) {
+                if v.end <= start { continue }
+                if v.start >= end { break }
+                if v.file.is_some() || v.flags & MAP_SHARED != 0 { continue }
+                if sub_huge && (v.flags & VMA_NOHUGEPAGE) == 0 {
+                    need_write = true;
+                    break 'vma_read;
+                }
+                let lo = start.max(v.start);
+                let hi = end.min(v.end);
+                let mut a = lo;
+                while a < hi {
+                    let l4 = table(self.pml4)[((a >> 39) & 511) as usize];
+                    if l4 & P == 0 { a = ((a >> 39) + 1) << 39; continue }
+                    let l3 = table(l4 & ADDR_MASK)[((a >> 30) & 511) as usize];
+                    if l3 & P == 0 { a = ((a >> 30) + 1) << 30; continue }
+                    let pd = table(l3 & ADDR_MASK)[((a >> 21) & 511) as usize];
+                    if pd & P == 0 { a = ((a >> 21) + 1) << 21; continue }
+                    if pd & PS != 0 {
+                        need_write = true;
+                        break 'vma_read;
+                    }
+                    let pt = table(pd & ADDR_MASK);
+                    let next_2m = (((a >> 21) + 1) << 21).min(hi);
+                    while a < next_2m {
+                        let i = ((a >> 12) & 511) as usize;
+                        let atom = unsafe { &*(pt.as_ptr().add(i) as *const AtomicU64) };
+                        if atom.load(Ordering::Relaxed) & P != 0 {
+                            let old = atom.swap(0, Ordering::AcqRel);
+                            if old & P != 0 {
+                                gather.push(((old & ADDR_MASK) >> 12) as usize);
+                                if flushed < TLB_SINGLE_PAGE_CEILING { unsafe { cpu::invlpg(a) }; }
+                                flushed += 1;
+                            }
                         }
+                        a += 4096;
                     }
                 }
             }
-            a += 4096;
         }
-        if flushed >= 4 { flush_all(); }
-        if flushed > 0 {
+
+        // Fallback under exclusive write lock: stamps VMA_NOHUGEPAGE once on sub-2M arenas
+        // and handles 2 MiB THP unmap (whole-page free without splitting) or split.
+        if need_write {
+            let mut w = self.inner.write();
+            let first = w.vmas.range(..=start).next_back().map(|(&s, _)| s).unwrap_or(start);
+            for (_, v) in w.vmas.range_mut(first..end) {
+                if v.end <= start { continue }
+                if v.start >= end { break }
+                if v.file.is_some() || v.flags & MAP_SHARED != 0 { continue }
+                if sub_huge { v.flags |= VMA_NOHUGEPAGE; }
+                let lo = start.max(v.start);
+                let hi = end.min(v.end);
+                let mut a = lo;
+                while a < hi {
+                    let l4 = table(self.pml4)[((a >> 39) & 511) as usize];
+                    if l4 & P == 0 { a = ((a >> 39) + 1) << 39; continue }
+                    let l3 = table(l4 & ADDR_MASK)[((a >> 30) & 511) as usize];
+                    if l3 & P == 0 { a = ((a >> 30) + 1) << 30; continue }
+                    let pd = &mut table(l3 & ADDR_MASK)[((a >> 21) & 511) as usize];
+                    if *pd & P == 0 { a = ((a >> 21) + 1) << 21; continue }
+                    if *pd & PS != 0 {
+                        if a & (HUGE - 1) == 0 && a + HUGE <= hi {
+                            let e = *pd;
+                            *pd = 0;
+                            unsafe { cpu::invlpg(a) };
+                            gather.push_huge(e);
+                            huge_zapped = true;
+                            a += HUGE;
+                            continue;
+                        }
+                        if paging::split_huge(pd).is_none() { a += 4096; continue }
+                    }
+                    let pt = table(*pd & ADDR_MASK);
+                    let next_2m = (((a >> 21) + 1) << 21).min(hi);
+                    while a < next_2m {
+                        let i = ((a >> 12) & 511) as usize;
+                        let e = pt[i];
+                        if e & P != 0 {
+                            pt[i] = 0;
+                            gather.push(((e & ADDR_MASK) >> 12) as usize);
+                            if flushed < TLB_SINGLE_PAGE_CEILING { unsafe { cpu::invlpg(a) }; }
+                            flushed += 1;
+                        }
+                        a += 4096;
+                    }
+                }
+            }
+        }
+
+        if flushed >= TLB_SINGLE_PAGE_CEILING { flush_all(); }
+        if flushed > 0 || huge_zapped {
             self.shootdown_others(start, end);
             gather.free_all();
         }
@@ -1133,12 +1236,12 @@ impl Mm {
                 if e & SW_MMIO == 0 {
                     gather.push(((e & ADDR_MASK) >> 12) as usize);
                 }
-                if flushed < 4 { unsafe { cpu::invlpg(a) }; }
+                if flushed < TLB_SINGLE_PAGE_CEILING { unsafe { cpu::invlpg(a) }; }
                 flushed += 1;
             }
             a += 4096;
         }
-        if flushed >= 4 { flush_all(); }
+        if flushed >= TLB_SINGLE_PAGE_CEILING { flush_all(); }
         if flushed > 0 || huge_zapped {
             self.shootdown_others(start, end);
             gather.free_all();

@@ -23,7 +23,7 @@ use crate::arch::{gdt, smp};
 use crate::blk::{self, BlockDevice};
 use crate::errno::*;
 use crate::mm::{frame, p2v};
-use crate::sync::{CachePadded, SpinLock};
+use crate::sync::{CachePadded, RawSpinLock, SpinLock};
 use crate::task::wait::{wait_until, WaitQueue};
 use policy::*;
 
@@ -241,7 +241,7 @@ impl IoQueue {
 struct NvmeCtrl {
     name: String,
     bar_va: u64,
-    io_queues: Vec<CachePadded<SpinLock<IoQueue>>>,
+    io_queues: Vec<CachePadded<RawSpinLock<IoQueue>>>,
     waiters: Vec<WaitQueue>,
     has_irq: bool,
     max_transfer: usize,
@@ -550,7 +550,7 @@ fn init_one(ctrl_idx: usize, pci: &crate::pci::Dev) {
         let sq_cdw11 = ((qid as u32) << 16) | 1; // CQID=qid, PC=1
         if admin_cmd(&mut admin, Sqe { cdw0: ADM_CREATE_IOSQ as u32, prp1: iq.ring.sq_pa, cdw10: sq_cdw10, cdw11: sq_cdw11, ..Default::default() }).is_err() { break }
 
-        io_queues.push(CachePadded::new(SpinLock::new(iq)));
+        io_queues.push(CachePadded::new(RawSpinLock::new(iq)));
         waiters.push(WaitQueue::new());
     }
     if io_queues.is_empty() {

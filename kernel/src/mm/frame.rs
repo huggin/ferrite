@@ -317,8 +317,8 @@ pub fn meta(pfn: usize) -> &'static PageMeta { unsafe { &*META.add(pfn) } }
 /// Per-CPU cache of free order-0 (4 KiB) and order-9 (2 MiB huge) pages:
 /// hot 4 KiB and 2 MiB THP alloc/free hit only this CPU's cache-line-isolated
 /// list with zero global buddy contention across cores.
-const PCP_HIGH: usize = 256;
-const PCP_BATCH: usize = 64;
+const PCP_HIGH: usize = 512;
+const PCP_BATCH: usize = 128;
 const PCP_HUGE_HIGH: usize = 4;
 struct Pcp {
     n: usize,
