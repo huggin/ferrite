@@ -368,7 +368,7 @@ pub fn sync_all(clear_recover: bool) -> bool {
         if fs.read_only { continue; }
         let _mg = fs.meta_lock.lock();
         let target = fs.dirty_gen.load(Ordering::Acquire);
-        let (committed, _flushed_data) = fs.flush_pending_locked(clear_recover).unwrap_or((false, false));
+        let (committed, flushed_data_fua) = fs.flush_pending_locked(clear_recover).unwrap_or((false, false));
         if clear_recover {
             if let Some(j) = fs.journal.lock().as_mut() {
                 if j.checkpoint().is_ok() {
@@ -382,13 +382,13 @@ pub fn sync_all(clear_recover: bool) -> bool {
             }
             fs.synced_gen.fetch_max(target, Ordering::Release);
             flushed_any = true;
-        } else if !committed {
-            // Data-only fsync/sync with no pending metadata: single NVMe flush suffices
+        } else if !committed && !flushed_data_fua {
+            // Unflushed/streamed data with no pending metadata: single NVMe flush suffices
             let _ = fs.dev.flush();
             fs.synced_gen.fetch_max(target, Ordering::Release);
             flushed_any = true;
         } else {
-            // commit_tx() already issued durable NVMe flush barriers
+            // commit_tx() or FUA data flush already ensured durability
             fs.synced_gen.fetch_max(target, Ordering::Release);
             flushed_any = true;
         }
@@ -615,17 +615,30 @@ impl Ext4Fs {
         Ok(())
     }
 
+    fn write_bytes_raw_fua(&self, byte_off: u64, src: &[u8]) -> KResult<bool> {
+        let bs = self.dev.block_size() as u64;
+        if byte_off % bs == 0 && (src.len() as u64) % bs == 0 {
+            self.dev.write_blocks_fua(byte_off / bs, src)?;
+            return Ok(true);
+        }
+        self.write_bytes_raw(byte_off, src)?;
+        Ok(false)
+    }
+
     /// Flush all deferred `data=ordered` file data blocks to NVMe in coalesced contiguous
-    /// runs (up to 256 KiB per command). Caller MUST hold `meta_lock`.
-    fn flush_dirty_data_locked(&self) -> KResult<bool> {
+    /// runs (up to 256 KiB per command). When `use_fua` is true (data-only sync with no
+    /// pending JBD2 metadata), writes with NVMe FUA so no separate `FLUSH` barrier is needed.
+    /// Returns `Ok((flushed_any, all_durable_via_fua))`. Caller MUST hold `meta_lock`.
+    fn flush_dirty_data_locked(&self, use_fua: bool) -> KResult<(bool, bool)> {
         let entries: Vec<(u64, BlockBuf)> = {
             let tx = self.tx.lock();
-            if tx.dirty_data.is_empty() { return Ok(false); }
+            if tx.dirty_data.is_empty() { return Ok((false, false)); }
             tx.dirty_data.iter().map(|(&k, v)| (k, v.clone())).collect()
         };
         let bs = self.block_size;
         let max_run = ((256 * 1024) / bs).max(1);
         let mut run_buf: Vec<u8> = Vec::new();
+        let mut all_fua = use_fua;
         let mut i = 0usize;
         while i < entries.len() {
             let start_blk = entries[i].0;
@@ -634,14 +647,22 @@ impl Ext4Fs {
                 j += 1;
             }
             if j == i + 1 {
-                self.write_bytes_raw(start_blk * bs as u64, &entries[i].1)?;
+                if use_fua {
+                    if !self.write_bytes_raw_fua(start_blk * bs as u64, &entries[i].1)? { all_fua = false; }
+                } else {
+                    self.write_bytes_raw(start_blk * bs as u64, &entries[i].1)?;
+                }
             } else {
                 run_buf.clear();
                 run_buf.reserve((j - i) * bs);
                 for k in i..j {
                     run_buf.extend_from_slice(&entries[k].1);
                 }
-                self.write_bytes_raw(start_blk * bs as u64, &run_buf)?;
+                if use_fua {
+                    if !self.write_bytes_raw_fua(start_blk * bs as u64, &run_buf)? { all_fua = false; }
+                } else {
+                    self.write_bytes_raw(start_blk * bs as u64, &run_buf)?;
+                }
             }
             i = j;
         }
@@ -649,7 +670,7 @@ impl Ext4Fs {
         for (blk, _) in entries {
             tx.dirty_data.remove(&blk);
         }
-        Ok(true)
+        Ok((true, all_fua))
     }
 
     fn write_data_block_buf(&self, blk: u64, arc: BlockBuf) -> KResult<()> {
@@ -664,7 +685,7 @@ impl Ext4Fs {
             tx.dirty_data.len() >= DIRTY_DATA_MAX_BLKS
         };
         if need_flush {
-            self.flush_dirty_data_locked()?;
+            self.flush_dirty_data_locked(false)?;
         }
         Ok(())
     }
@@ -720,7 +741,7 @@ impl Ext4Fs {
             tx.dirty_data.len() >= DIRTY_DATA_MAX_BLKS
         };
         if need_flush {
-            self.flush_dirty_data_locked()?;
+            self.flush_dirty_data_locked(false)?;
         }
         Ok(())
     }
@@ -758,24 +779,31 @@ impl Ext4Fs {
 
     /// Flush deferred `data=ordered` file data blocks and commit any buffered compound
     /// JBD2 transaction to disk (caller holds `meta_lock`).
-    /// Returns `Ok((committed_jbd2, flushed_data))`.
+    /// Returns `Ok((committed_jbd2, data_durable_via_fua))`.
     fn flush_pending_locked(&self, checkpoint_now: bool) -> KResult<(bool, bool)> {
-        let flushed_data = self.flush_dirty_data_locked()?;
+        let has_meta = !self.tx.lock().pending_dirty.is_empty();
+        // When there is no pending JBD2 metadata (data-only overwrite + fsync),
+        // write dirty data with NVMe FUA to achieve durability in a single command!
+        let (flushed_data, data_fua) = self.flush_dirty_data_locked(!has_meta && !checkpoint_now)?;
         let (dirty, freed) = {
             let tx = self.tx.lock();
             if tx.pending_dirty.is_empty() {
-                return Ok((false, flushed_data));
+                return Ok((false, flushed_data && data_fua));
             }
             (tx.pending_dirty.clone(), tx.pending_freed.clone())
         };
         let commit_res = {
             let mut jg = self.journal.lock();
             if let Some(j) = jg.as_mut() {
-                // Only checkpoint on freed blocks if any freed block was actually journaled
-                // (metadata block); ordinary unlinked file data blocks are never in the journal.
-                let need_cp = checkpoint_now
-                    || freed.iter().any(|&b| j.is_journaled(b) || dirty.contains_key(&b));
-                j.commit_tx(&dirty, need_cp)
+                // Collect freed blocks that overlap previously-journaled metadata;
+                // emit a coalesced JBD2 REVOKE block instead of forcing a full checkpoint!
+                let mut revokes: Vec<u64> = Vec::new();
+                for &b in &freed {
+                    if j.is_journaled(b) || dirty.contains_key(&b) {
+                        revokes.push(b);
+                    }
+                }
+                j.commit_tx(&dirty, &revokes, checkpoint_now)
             } else {
                 Ok(true)
             }
@@ -820,9 +848,12 @@ impl Ext4Fs {
                 for (blk, b) in cached_meta {
                     tx.committed_meta.insert(blk, b);
                 }
+                for &b in &freed {
+                    tx.committed_meta.remove(&b);
+                }
             }
         }
-        Ok((true, flushed_data))
+        Ok((true, false))
     }
 
     /// Run a metadata mutation inside an atomic JBD2 compound transaction (caller holds `meta_lock`).
@@ -3279,8 +3310,8 @@ impl Inode for Ext4Inode {
             return Ok(());
         }
         let target = self.fs.dirty_gen.load(Ordering::Acquire);
-        let (committed, _flushed_data) = self.fs.flush_pending_locked(false)?;
-        if !committed {
+        let (committed, data_fua) = self.fs.flush_pending_locked(false)?;
+        if !committed && !data_fua {
             self.fs.dev.flush()?;
         }
         self.fs.synced_gen.fetch_max(target, Ordering::Release);

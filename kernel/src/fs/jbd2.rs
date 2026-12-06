@@ -39,6 +39,8 @@ fn be64(b: &[u8], o: usize) -> u64 {
 fn put_be16(b: &mut [u8], o: usize, v: u16) { b[o..o + 2].copy_from_slice(&v.to_be_bytes()); }
 #[inline]
 fn put_be32(b: &mut [u8], o: usize, v: u32) { b[o..o + 4].copy_from_slice(&v.to_be_bytes()); }
+#[inline]
+fn put_be64(b: &mut [u8], o: usize, v: u64) { b[o..o + 8].copy_from_slice(&v.to_be_bytes()); }
 
 #[derive(Clone, Copy)]
 pub struct JournalExtent {
@@ -62,6 +64,9 @@ pub struct Journal {
     uncheckpointed: u32,
     journaled_blks: BTreeSet<u64>,
     uncheckpointed_home: BTreeMap<u64, Vec<u8>>,
+    /// Reusable scratch buffers for `commit_tx` / `checkpoint` (zero per-commit heap allocs).
+    desc_buf: Vec<u8>,
+    run_buf: Vec<u8>,
 }
 
 #[derive(Clone, Copy)]
@@ -143,6 +148,11 @@ impl Journal {
         self.journaled_blks.contains(&fs_blk)
     }
 
+    #[inline]
+    pub fn supports_revoke(&self) -> bool {
+        (self.incompat & JBD2_FEATURE_INCOMPAT_REVOKE) != 0
+    }
+
     fn write_sb(&mut self) -> KResult<()> {
         put_be32(&mut self.sb_raw, 24, self.sequence);
         put_be32(&mut self.sb_raw, 28, self.start);
@@ -198,6 +208,8 @@ impl Journal {
             uncheckpointed: 0,
             journaled_blks: BTreeSet::new(),
             uncheckpointed_home: BTreeMap::new(),
+            desc_buf: vec![0u8; block_size],
+            run_buf: Vec::new(),
         };
         j.read_jblk(0, &mut sb_raw)?;
         let magic = be32(&sb_raw, 0);
@@ -346,26 +358,31 @@ impl Journal {
         Ok((committed.len() as u32, replayed_blks))
     }
 
-    /// Atomically journal a batch of dirty metadata blocks.
+    /// Atomically journal a batch of dirty metadata blocks (plus optional JBD2
+    /// `REVOKE` blocks for freed previously-journaled blocks).
     ///
     /// Caller must already have written any associated file data blocks to disk
     /// (`data=ordered` semantics). Once the commit block is flushed to the journal
     /// ring, the transaction is durable & crash-recoverable; home-location writes
     /// are coalesced and deferred until `checkpoint()` (unless `checkpoint_now` is
-    /// true or the deferred set reaches 256 blocks). Returns `Ok(true)` if a
+    /// true or the deferred set reaches 512 blocks). Returns `Ok(true)` if a
     /// checkpoint was performed at the end of this commit.
-    pub fn commit_tx(&mut self, dirty: &BTreeMap<u64, Vec<u8>>, checkpoint_now: bool) -> KResult<bool> {
+    pub fn commit_tx(&mut self, dirty: &BTreeMap<u64, Vec<u8>>, revokes: &[u64], checkpoint_now: bool) -> KResult<bool> {
         let _ps = crate::prof::span(crate::prof::P::Jbd2Commit);
-        if dirty.is_empty() {
+        if dirty.is_empty() && revokes.is_empty() {
             return Ok(false);
         }
         let ring_cap = self.maxlen - self.first;
-        // Max tags per descriptor block: header(12) + first tag(base+16) + rest(base)
+        let bs = self.block_size;
         let base_sz = self.tag_base_size();
-        let max_tags_per_desc = 1 + (self.block_size - 12 - base_sz - 16) / base_sz;
+        let max_tags_per_desc = 1 + (bs - 12 - base_sz - 16) / base_sz;
         let num_blks = dirty.len();
-        let num_descs = num_blks.div_ceil(max_tags_per_desc);
-        let needed = (num_descs + num_blks + 1) as u32;
+        let num_descs = if num_blks > 0 { num_blks.div_ceil(max_tags_per_desc) } else { 0 };
+        let revoke_entry_sz = if self.is_64bit() { 8 } else { 4 };
+        let max_revokes_per_blk = (bs - 16) / revoke_entry_sz;
+        let emit_revokes = !revokes.is_empty() && self.supports_revoke();
+        let num_revoke_blks = if emit_revokes { revokes.len().div_ceil(max_revokes_per_blk) } else { 0 };
+        let needed = (num_descs + num_blks + num_revoke_blks + 1) as u32;
         if needed >= ring_cap / 2 {
             return Err(ENOSPC);
         }
@@ -385,90 +402,134 @@ impl Journal {
         let seq = self.sequence;
         let entries: Vec<(u64, &[u8])> = dirty.iter().map(|(&k, v)| (k, v.as_slice())).collect();
         let mut cursor = self.head;
-        let bs = self.block_size;
         let max_run_blks = ((256 * 1024) / bs).max(1);
-        let mut desc_buf = vec![0u8; bs];
-        let mut run_buf: Vec<u8> = Vec::with_capacity((num_descs + num_blks).min(max_run_blks) * bs);
+        let mut desc_buf = core::mem::take(&mut self.desc_buf);
+        if desc_buf.len() != bs { desc_buf.resize(bs, 0); }
+        let mut run_buf = core::mem::take(&mut self.run_buf);
+        run_buf.clear();
+        let want_cap = (num_descs + num_blks + num_revoke_blks).min(max_run_blks) * bs;
+        if run_buf.capacity() < want_cap {
+            run_buf.reserve(want_cap - run_buf.len());
+        }
         let mut run_start_phys: u64 = 0;
         let mut run_blks: usize = 0;
 
-        // 1. Write descriptor block(s) + metadata payload copies into journal ring,
-        //    coalescing contiguous physical journal blocks into multi-block NVMe writes.
-        for chunk in entries.chunks(max_tags_per_desc) {
-            desc_buf.fill(0);
-            put_be32(&mut desc_buf, 0, JBD2_MAGIC);
-            put_be32(&mut desc_buf, 4, JBD2_DESCRIPTOR_BLOCK);
-            put_be32(&mut desc_buf, 8, seq);
+        let commit_io = (|| -> KResult<()> {
+            // 1. Write descriptor block(s) + metadata payload copies into journal ring,
+            //    coalescing contiguous physical journal blocks into multi-block NVMe writes.
+            for chunk in entries.chunks(max_tags_per_desc) {
+                desc_buf.fill(0);
+                put_be32(&mut desc_buf, 0, JBD2_MAGIC);
+                put_be32(&mut desc_buf, 4, JBD2_DESCRIPTOR_BLOCK);
+                put_be32(&mut desc_buf, 8, seq);
 
-            let mut off = 12usize;
-            for (idx, &(fs_blk, data)) in chunk.iter().enumerate() {
-                let mut flags = 0u16;
-                if data.len() >= 4 && be32(data, 0) == JBD2_MAGIC {
-                    flags |= JBD2_FLAG_ESCAPE;
+                let mut off = 12usize;
+                for (idx, &(fs_blk, data)) in chunk.iter().enumerate() {
+                    let mut flags = 0u16;
+                    if data.len() >= 4 && be32(data, 0) == JBD2_MAGIC {
+                        flags |= JBD2_FLAG_ESCAPE;
+                    }
+                    if idx > 0 {
+                        flags |= JBD2_FLAG_SAME_UUID;
+                    }
+                    if idx + 1 == chunk.len() {
+                        flags |= JBD2_FLAG_LAST_TAG;
+                    }
+                    put_be32(&mut desc_buf, off, (fs_blk & 0xffff_ffff) as u32);
+                    put_be16(&mut desc_buf, off + 4, 0); // checksum (none)
+                    put_be16(&mut desc_buf, off + 6, flags);
+                    if self.is_64bit() {
+                        put_be32(&mut desc_buf, off + 8, (fs_blk >> 32) as u32);
+                    }
+                    off += base_sz;
+                    if idx == 0 {
+                        desc_buf[off..off + 16].copy_from_slice(&self.uuid);
+                        off += 16;
+                    }
                 }
-                if idx > 0 {
-                    flags |= JBD2_FLAG_SAME_UUID;
-                }
-                if idx + 1 == chunk.len() {
-                    flags |= JBD2_FLAG_LAST_TAG;
-                }
-                put_be32(&mut desc_buf, off, (fs_blk & 0xffff_ffff) as u32);
-                put_be16(&mut desc_buf, off + 4, 0); // checksum (none)
-                put_be16(&mut desc_buf, off + 6, flags);
-                if self.is_64bit() {
-                    put_be32(&mut desc_buf, off + 8, (fs_blk >> 32) as u32);
-                }
-                off += base_sz;
-                if idx == 0 {
-                    desc_buf[off..off + 16].copy_from_slice(&self.uuid);
-                    off += 16;
-                }
-            }
 
-            let dp = self.map_jblk(cursor)?;
-            if run_blks > 0 && (dp != run_start_phys + run_blks as u64 || run_blks >= max_run_blks) {
-                self.write_fs_block(run_start_phys, &run_buf)?;
-                run_buf.clear();
-                run_blks = 0;
-            }
-            if run_blks == 0 { run_start_phys = dp; }
-            run_buf.extend_from_slice(&desc_buf);
-            run_blks += 1;
-            cursor = self.next_jblk(cursor);
-
-            for &(_, data) in chunk {
-                let p = self.map_jblk(cursor)?;
-                if run_blks > 0 && (p != run_start_phys + run_blks as u64 || run_blks >= max_run_blks) {
+                let dp = self.map_jblk(cursor)?;
+                if run_blks > 0 && (dp != run_start_phys + run_blks as u64 || run_blks >= max_run_blks) {
                     self.write_fs_block(run_start_phys, &run_buf)?;
                     run_buf.clear();
                     run_blks = 0;
                 }
-                if run_blks == 0 { run_start_phys = p; }
-                let start_len = run_buf.len();
-                run_buf.extend_from_slice(data);
-                if data.len() >= 4 && be32(data, 0) == JBD2_MAGIC {
-                    run_buf[start_len..start_len + 4].fill(0);
-                }
+                if run_blks == 0 { run_start_phys = dp; }
+                run_buf.extend_from_slice(&desc_buf);
                 run_blks += 1;
                 cursor = self.next_jblk(cursor);
+
+                for &(_, data) in chunk {
+                    let p = self.map_jblk(cursor)?;
+                    if run_blks > 0 && (p != run_start_phys + run_blks as u64 || run_blks >= max_run_blks) {
+                        self.write_fs_block(run_start_phys, &run_buf)?;
+                        run_buf.clear();
+                        run_blks = 0;
+                    }
+                    if run_blks == 0 { run_start_phys = p; }
+                    let start_len = run_buf.len();
+                    run_buf.extend_from_slice(data);
+                    if data.len() >= 4 && be32(data, 0) == JBD2_MAGIC {
+                        run_buf[start_len..start_len + 4].fill(0);
+                    }
+                    run_blks += 1;
+                    cursor = self.next_jblk(cursor);
+                }
             }
-        }
-        if run_blks > 0 {
-            self.write_fs_block(run_start_phys, &run_buf)?;
-            run_buf.clear();
-        }
 
-        // 2. Barrier #1: ensure all data blocks + descriptor + payload blocks are durable
-        { let _f = crate::prof::span(crate::prof::P::Jbd2Flush); self.dev.flush()?; }
+            // 1b. Emit JBD2_REVOKE_BLOCK(s) coalesced into the same contiguous journal write
+            //     so freed previously-journaled blocks never require an immediate checkpoint.
+            if emit_revokes {
+                for rchunk in revokes.chunks(max_revokes_per_blk) {
+                    desc_buf.fill(0);
+                    put_be32(&mut desc_buf, 0, JBD2_MAGIC);
+                    put_be32(&mut desc_buf, 4, JBD2_REVOKE_BLOCK);
+                    put_be32(&mut desc_buf, 8, seq);
+                    let r_count = 16 + rchunk.len() * revoke_entry_sz;
+                    put_be32(&mut desc_buf, 12, r_count as u32);
+                    let mut off = 16usize;
+                    for &fs_blk in rchunk {
+                        if revoke_entry_sz == 8 {
+                            put_be64(&mut desc_buf, off, fs_blk);
+                        } else {
+                            put_be32(&mut desc_buf, off, fs_blk as u32);
+                        }
+                        off += revoke_entry_sz;
+                    }
+                    let rp = self.map_jblk(cursor)?;
+                    if run_blks > 0 && (rp != run_start_phys + run_blks as u64 || run_blks >= max_run_blks) {
+                        self.write_fs_block(run_start_phys, &run_buf)?;
+                        run_buf.clear();
+                        run_blks = 0;
+                    }
+                    if run_blks == 0 { run_start_phys = rp; }
+                    run_buf.extend_from_slice(&desc_buf);
+                    run_blks += 1;
+                    cursor = self.next_jblk(cursor);
+                }
+            }
 
-        // 3. Write commit block with FUA (Force Unit Access): commits atomically
-        //    to durable media in a single NVMe command (saves a full FLUSH barrier).
-        desc_buf.fill(0);
-        put_be32(&mut desc_buf, 0, JBD2_MAGIC);
-        put_be32(&mut desc_buf, 4, JBD2_COMMIT_BLOCK);
-        put_be32(&mut desc_buf, 8, seq);
-        self.write_jblk_fua(cursor, &desc_buf)?;
-        cursor = self.next_jblk(cursor);
+            if run_blks > 0 {
+                self.write_fs_block(run_start_phys, &run_buf)?;
+                run_buf.clear();
+            }
+
+            // 2. Barrier #1: ensure all data blocks + descriptor + payload + revoke blocks are durable
+            { let _f = crate::prof::span(crate::prof::P::Jbd2Flush); self.dev.flush()?; }
+
+            // 3. Write commit block with FUA (Force Unit Access): commits atomically
+            //    to durable media in a single NVMe command (saves a full FLUSH barrier).
+            desc_buf.fill(0);
+            put_be32(&mut desc_buf, 0, JBD2_MAGIC);
+            put_be32(&mut desc_buf, 4, JBD2_COMMIT_BLOCK);
+            put_be32(&mut desc_buf, 8, seq);
+            self.write_jblk_fua(cursor, &desc_buf)?;
+            cursor = self.next_jblk(cursor);
+            Ok(())
+        })();
+        self.desc_buf = desc_buf;
+        self.run_buf = run_buf;
+        commit_io?;
 
         self.sequence = seq.wrapping_add(1);
         if self.sequence == 0 { self.sequence = 1; }
@@ -476,10 +537,21 @@ impl Journal {
         self.uncheckpointed += needed;
         for &(fs_blk, data) in &entries {
             self.journaled_blks.insert(fs_blk);
-            self.uncheckpointed_home.insert(fs_blk, data.to_vec());
+            if let Some(existing) = self.uncheckpointed_home.get_mut(&fs_blk) {
+                existing.copy_from_slice(data);
+            } else {
+                self.uncheckpointed_home.insert(fs_blk, data.to_vec());
+            }
+        }
+        if emit_revokes {
+            for &fs_blk in revokes {
+                self.journaled_blks.remove(&fs_blk);
+                self.uncheckpointed_home.remove(&fs_blk);
+            }
         }
 
-        if checkpoint_now || self.uncheckpointed_home.len() >= 256 {
+        let force_cp = checkpoint_now || (!revokes.is_empty() && !emit_revokes) || self.uncheckpointed_home.len() >= 512;
+        if force_cp {
             self.checkpoint()?;
             return Ok(true);
         }
