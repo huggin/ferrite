@@ -319,7 +319,7 @@ pub fn meta(pfn: usize) -> &'static PageMeta { unsafe { &*META.add(pfn) } }
 /// list with zero global buddy contention across cores.
 const PCP_HIGH: usize = 512;
 const PCP_BATCH: usize = 128;
-const PCP_HUGE_HIGH: usize = 4;
+const PCP_HUGE_HIGH: usize = 16;
 struct Pcp {
     n: usize,
     pfns: [usize; PCP_HIGH],

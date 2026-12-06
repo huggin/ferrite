@@ -136,12 +136,7 @@ pub fn membarrier_sync(private_only: bool) {
     if targets == 0 { return }
     SD_PML4.store(0, Ordering::Release);
     SD_PENDING.store(targets.count_ones(), Ordering::Release);
-    let mut m = targets;
-    while m != 0 {
-        let c = m.trailing_zeros() as usize;
-        m &= m - 1;
-        crate::irq::send_ipi(smp::apic_id_of(c), crate::irq::TLB_SHOOTDOWN_VEC);
-    }
+    crate::irq::send_ipi_mask(targets, crate::irq::TLB_SHOOTDOWN_VEC);
     while SD_PENDING.load(Ordering::Acquire) != 0 {
         cpu::pause();
     }
@@ -267,12 +262,7 @@ impl Mm {
         SD_END.store(end, Ordering::Relaxed);
         SD_GEN.store(new_gen, Ordering::Relaxed);
         SD_PENDING.store(targets.count_ones(), Ordering::Release);
-        let mut m = targets;
-        while m != 0 {
-            let c = m.trailing_zeros() as usize;
-            m &= m - 1;
-            crate::irq::send_ipi(smp::apic_id_of(c), crate::irq::TLB_SHOOTDOWN_VEC);
-        }
+        crate::irq::send_ipi_mask(targets, crate::irq::TLB_SHOOTDOWN_VEC);
         while SD_PENDING.load(Ordering::Acquire) != 0 {
             cpu::pause();
         }
@@ -573,15 +563,34 @@ impl Mm {
     /// pages OUTSIDE `Mm::inner` so multiple threads in the same address space
     /// zero/copy memory in parallel instead of serializing behind `Mm::inner`.
     /// Atomically install `new_pte` into an empty leaf PTE slot while holding only
-    /// shared `self.inner.read()`. Safe because all page-table teardown/splitting
-    /// paths (`munmap`, `mprotect`, `fork`, `dontneed`, `Mm::drop`) take `inner.write()`.
+    /// shared `self.inner.read()`, allocating missing intermediate L3/L2/L1 page
+    /// tables lock-freely via `AtomicU64::compare_exchange(0, ...)`.
+    /// Safe because all page-table teardown/splitting paths (`munmap`, `mprotect`,
+    /// `fork`, `Mm::drop`, THP-split `dontneed`) take `inner.write()`.
     #[inline]
     fn try_install_pte_shared(&self, page: u64, new_pte: u64) -> bool {
-        let Some(pde) = paging::pde(self.pml4, page, false) else { return false };
-        let d = *pde;
-        if (d & P) == 0 || (d & PS) != 0 { return false }
-        let pt = table(d & ADDR_MASK);
-        let slot = unsafe { &*(&pt[((page >> 12) & 511) as usize] as *const u64 as *const AtomicU64) };
+        let mut cur_pa = self.pml4;
+        for level in [3u32, 2, 1] {
+            let t = table(cur_pa);
+            let idx = ((page >> (12 + 9 * level)) & 511) as usize;
+            let slot = unsafe { &*(t.as_ptr().add(idx) as *const AtomicU64) };
+            let mut e = slot.load(Ordering::Acquire);
+            if e & P == 0 {
+                let Some(np) = frame::alloc_zeroed() else { return false };
+                let entry = ((np as u64) << 12) | P | W | U;
+                match slot.compare_exchange(0, entry, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => e = entry,
+                    Err(existing) => {
+                        frame::free_pages(np, 0);
+                        e = existing;
+                    }
+                }
+            }
+            if e & P == 0 || e & PS != 0 { return false }
+            cur_pa = e & ADDR_MASK;
+        }
+        let pt = table(cur_pa);
+        let slot = unsafe { &*(pt.as_ptr().add(((page >> 12) & 511) as usize) as *const AtomicU64) };
         slot.compare_exchange(0, new_pte, Ordering::AcqRel, Ordering::Relaxed).is_ok()
     }
 
@@ -604,7 +613,6 @@ impl Mm {
         let is_smp = smp::online_cpus() > 1;
         enum Prep {
             Huge(u64),
-            Anon4k,
             Cow(u64, usize),
             File { file: Arc<dyn Inode>, idx: u64, priv_copy: bool },
         }
@@ -614,16 +622,16 @@ impl Mm {
             if write && vma.prot & PROT_WRITE == 0 { return Some(Err(EACCES)) }
             if exec && vma.prot & PROT_EXEC == 0 { return Some(Err(EACCES)) }
             if vma.prot == 0 { return Some(Err(EACCES)) }
-            if is_smp && write && vma.file.is_none() && !vma.shared() && vma.flags & (MAP_GROWSDOWN | VMA_NOHUGEPAGE) == 0 {
+            let huge_cand = if is_smp && write && vma.file.is_none() && !vma.shared() && vma.flags & (MAP_GROWSDOWN | VMA_NOHUGEPAGE) == 0 {
                 let h = page & !(HUGE - 1);
                 if h >= vma.start && h + HUGE <= vma.end {
                     let pde_empty = paging::pde(self.pml4, h, false).map(|p| *p == 0).unwrap_or(true);
-                    if pde_empty {
-                        Some(Prep::Huge(h))
-                    } else { None }
+                    if pde_empty { Some(Prep::Huge(h)) } else { None }
                 } else { None }
-            } else { None }
-            .or_else(|| {
+            } else { None };
+            if let Some(p) = huge_cand {
+                Some(p)
+            } else {
                 // Read-only PTE probe: never call `paging::walk` under `.read()`
                 // because `walk()` splits huge PDEs!
                 let pte_val = match paging::pde(self.pml4, page, false) {
@@ -644,10 +652,13 @@ impl Mm {
                         let old_pfn = ((pte_val & ADDR_MASK) >> 12) as usize;
                         if old_pfn == zero_pfn() || frame::refcount(old_pfn) > 1 {
                             frame::get(old_pfn);
-                            return Some(Prep::Cow(pte_val, old_pfn));
+                            Some(Prep::Cow(pte_val, old_pfn))
+                        } else {
+                            None
                         }
+                    } else {
+                        None
                     }
-                    None
                 } else if let Some(ref f) = vma.file {
                     let idx = vma.pgoff + (page - vma.start) / 4096;
                     if f.mmio_page(idx).is_some() {
@@ -656,11 +667,20 @@ impl Mm {
                         Some(Prep::File { file: f.clone(), idx, priv_copy: write && !vma.shared() })
                     }
                 } else if is_smp && (write || vma.shared()) {
-                    Some(Prep::Anon4k)
+                    // Single-acquire SMP fast path: allocate + install 4 KiB anonymous page
+                    // under the ALREADY-HELD `self.inner.read()` (halves Mm::inner atomic RMWs
+                    // and installs missing L3/L2/L1 tables lock-freely with zero write lock!).
+                    let Some(np) = frame::alloc_zeroed() else { return Some(Err(ENOMEM)) };
+                    let new = ((np as u64) << 12) | pte_flags(vma.prot, true);
+                    if self.try_install_pte_shared(page, new) {
+                        return Some(Ok(()));
+                    }
+                    frame::put(np);
+                    None
                 } else {
                     None
                 }
-            })
+            }
         }?;
 
         match prep {
@@ -755,39 +775,6 @@ impl Mm {
                 }
                 drop(w);
                 frame::put_huge(pfn);
-                None
-            }
-            Prep::Anon4k => {
-                let np = frame::alloc_zeroed()?;
-                // Fast SMP path: install leaf PTE atomically under shared `inner.read()`.
-                {
-                    let r = self.inner.read();
-                    if let Some(vma) = find_vma(&r.vmas, addr) {
-                        if vma.file.is_none() && (write || vma.shared())
-                            && (!write || vma.prot & PROT_WRITE != 0) && vma.prot != 0
-                        {
-                            let new = ((np as u64) << 12) | pte_flags(vma.prot, true);
-                            if self.try_install_pte_shared(page, new) {
-                                return Some(Ok(()));
-                            }
-                        }
-                    }
-                }
-                let w = self.inner.write();
-                if let Some(vma) = find_vma(&w.vmas, addr) {
-                    if vma.file.is_none() && (write || vma.shared())
-                        && (!write || vma.prot & PROT_WRITE != 0) && vma.prot != 0
-                    {
-                        if let Some(pte) = paging::walk(self.pml4, page, true) {
-                            if *pte & P == 0 {
-                                *pte = ((np as u64) << 12) | pte_flags(vma.prot, true);
-                                return Some(Ok(()));
-                            }
-                        }
-                    }
-                }
-                drop(w);
-                frame::put(np);
                 None
             }
             Prep::Cow(expected_e, old_pfn) => {
