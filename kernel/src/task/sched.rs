@@ -731,6 +731,7 @@ pub fn idle_loop() -> ! {
     let my_bit = 1u64 << my_cpu;
     let mut poll_ns: u64 = if smp::online_cpus() > 1 { HALT_POLL_START_SMP_NS } else { 0 };
     loop {
+        if my_cpu == 0 { crate::poll_deferred_init(); }
         if my_cpu == 0 && crate::inet::pending() { cpu::irq_enable(); crate::inet::softirq(); }
         cpu::irq_disable();
         if my_cpu == 0 && crate::inet::pending() { cpu::irq_enable(); continue }

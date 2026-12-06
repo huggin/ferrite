@@ -58,6 +58,58 @@ use fs::Inode;
 static CMDLINE: sync::Once<&'static str> = sync::Once::new();
 pub fn cmdline() -> &'static str { CMDLINE.try_get().copied().unwrap_or("") }
 
+static ROOT_MOUNTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static DEFERRED_INIT_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static DEFERRED_INIT_PATH: sync::SpinLock<Option<alloc::vec::Vec<u8>>> = sync::SpinLock::new(None);
+static PANIC_DEPTH: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Best-effort write of the kernel log ring (+ optional trailing message) to
+/// `/var/log/<basename>` on the mounted root filesystem and flush ext4/NVMe.
+pub fn persist_log(path: &[u8], extra: &str) {
+    if !ROOT_MOUNTED.load(core::sync::atomic::Ordering::Acquire) { return }
+    let mut data = console::kmsg_snapshot();
+    if !extra.is_empty() {
+        data.extend_from_slice(extra.as_bytes());
+    }
+    if data.is_empty() { return }
+    let root = fs::root();
+    let Ok(var) = root.lookup(b"var").or_else(|_| root.create(b"var", fs::S_IFDIR | 0o755, 0)) else { return };
+    let Ok(log) = var.lookup(b"log").or_else(|_| var.create(b"log", fs::S_IFDIR | 0o755, 0)) else { return };
+    let name = path.rsplit(|&b| b == b'/').next().unwrap_or(b"ferrite-panic.log");
+    let file = match log.lookup(name) {
+        Ok(f) => { let _ = f.truncate(0); f }
+        Err(_) => match log.create(name, fs::S_IFREG | 0o644, 0) {
+            Ok(f) => f,
+            Err(_) => return,
+        }
+    };
+    let mut off = 0usize;
+    while off < data.len() {
+        let Ok(n) = file.write_at(off as u64, &fs::IoSrc::K(&data[off..]), None) else { break };
+        if n == 0 { break }
+        off += n;
+    }
+    let _ = fs::ext4::sync_all(true);
+}
+
+#[cfg(feature = "nvidia")]
+pub fn trigger_deferred_init() {
+    DEFERRED_INIT_READY.store(true, core::sync::atomic::Ordering::Release);
+    unsafe { (*arch::smp::percpu_of(0)).need_resched.store(true, core::sync::atomic::Ordering::SeqCst); }
+    if arch::gdt::cpu_id() != 0 {
+        irq::send_ipi(arch::smp::apic_id_of(0), irq::RESCHED_VEC);
+    }
+}
+
+/// Called from CPU 0's `idle_loop`: launches PID 1 once deferred kthread init (NVIDIA RM/NVKMS) completes.
+pub fn poll_deferred_init() {
+    if !DEFERRED_INIT_READY.swap(false, core::sync::atomic::Ordering::AcqRel) { return }
+    let Some(path) = DEFERRED_INIT_PATH.lock().take() else { return };
+    cpu::irq_disable();
+    start_init(&path);
+    cpu::irq_enable();
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn kmain(start_info: u64) -> ! {
     console::init();
@@ -139,6 +191,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
             let _ = disk_root.create(b"dev", fs::S_IFDIR | 0o755, 0);
         }
         let _ = fs::mount(b"/dev", devdir, "devtmpfs", b"devtmpfs");
+        ROOT_MOUNTED.store(true, core::sync::atomic::Ordering::Release);
         println!("ferrite: mounted root {} ({})", root_dev_path, fstype_name);
     }
     tty::init();
@@ -158,10 +211,6 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     task::sched::start_aps(idle_proc, idle_fs, kmm);
     task::kthread::init();
 
-    #[cfg(feature = "nvidia")]
-    if bi.cmdline.split(' ').any(|a| a == "nvidia") { nvidia::init(); }
-    #[cfg(feature = "nvdriver")]
-    nv_rs::init();
     let init_path: &[u8] = if let Some(p) = bi.cmdline.split(' ').find_map(|a| a.strip_prefix("init=")) {
         p.as_bytes()
     } else if fs::resolve_inode(None, b"/init", true).is_ok() {
@@ -169,7 +218,27 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     } else {
         b"/sbin/init"
     };
-    start_init(init_path);
+    #[cfg(feature = "nvidia")]
+    let defer_nvidia = bi.cmdline.split(' ').any(|a| a == "nvidia");
+    #[cfg(not(feature = "nvidia"))]
+    let defer_nvidia = false;
+    #[cfg(feature = "nvdriver")]
+    nv_rs::init();
+    if defer_nvidia {
+        #[cfg(feature = "nvidia")]
+        {
+            // Run NVIDIA RM/NVKMS bring-up in a real kernel thread (IRQs enabled,
+            // tid != 0, may_sleep() == true, 64 KiB kstack, MSI-X IRQs active) and
+            // start PID 1 on CPU 0 immediately upon completion.
+            *DEFERRED_INIT_PATH.lock() = Some(init_path.to_vec());
+            task::kthread::spawn("nvidia_init", || {
+                nvidia::init();
+                trigger_deferred_init();
+            });
+        }
+    } else {
+        start_init(init_path);
+    }
     task::sched::idle_loop();
 }
 
@@ -202,17 +271,35 @@ fn start_init(path: &[u8]) {
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    cpu::irq_disable();
+    let depth = PANIC_DEPTH.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
     console::port80(0xEE);
-    arch::smp::stop_other_cpus();
-    console::mark_ram_ring_panic();
-    power::mark_panic();
     unsafe {
         console::force_unlock();
         fb::force_unlock_panic();
     }
-    println!("\n================ KERNEL PANIC (CPU {}) ================", arch::gdt::cpu_id_safe());
+    let cpu = arch::gdt::cpu_id_safe();
+    println!("\n================ KERNEL PANIC (CPU {}) ================", cpu);
     println!("{}", info);
     println!("=======================================================");
-    power::poweroff(0x7f);
+    if depth == 0 && ROOT_MOUNTED.load(core::sync::atomic::Ordering::Acquire) {
+        let extra = alloc::format!("\n[KERNEL PANIC CPU {}] {}\n", cpu, info);
+        persist_log(b"/var/log/ferrite-panic.log", &extra);
+    }
+    cpu::irq_disable();
+    arch::smp::stop_other_cpus();
+    console::mark_ram_ring_panic();
+    power::mark_panic();
+    // Instant exit under QEMU (`isa-debug-exit` is a no-op on bare metal).
+    unsafe { cpu::outl(0xf4, 0x7f) };
+    // On bare metal, keep the panic visible instead of powering off immediately:
+    // diagnostic boots (`ferrite.poweroff`) wait 10 s then power off; interactive
+    // boots halt cleanly after parking NVMe so the screen stays readable.
+    if cmdline().split(' ').any(|a| a == "ferrite.poweroff") {
+        let deadline = time::now().saturating_add(10_000_000_000);
+        while time::now() < deadline { cpu::pause(); }
+        power::poweroff(0x7f);
+    }
+    nvme::shutdown(true);
+    println!("ferrite: HALTED after panic (log saved to /var/log/ferrite-panic.log; press power/reset to reboot)");
+    loop { cpu::halt() }
 }

@@ -562,6 +562,7 @@ pub extern "C" fn os_map_device_paddr_range_protected(_phys: u64, _size: u64) ->
 pub struct NvDmaDevice {
     pub addr_start: u64,
     pub addr_limit: u64,
+    pub dev: *mut c_void,
 }
 
 #[unsafe(no_mangle)] pub extern "C" fn nv_requires_dma_remap(_nv: *mut c_void) -> u8 { 0 }
@@ -1136,6 +1137,123 @@ pub unsafe extern "C" fn nv_log_error(nv: *mut c_void, err_num: u32, fmt: *const
 #[unsafe(no_mangle)] pub extern "C" fn os_device_vm_present() -> NvStatus { NV_ERR_NOT_SUPPORTED }
 #[unsafe(no_mangle)] pub extern "C" fn os_get_reclaimable_memory_usage() -> u64 { 0 }
 
+// ---- Blackwell DVSEC3 PDI, ACPI/PM/I2C/CXL/Crashlog/NUMA/Cgroup/UVM/DMA safe dGPU implementations ----
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_pci_read_gpu_pdi_from_dvsec(nv: *mut c_void, pdi: *mut u64) -> NvStatus {
+    if nv.is_null() || pdi.is_null() { return NV_ERR_INVALID_ARGUMENT }
+    let handle = unsafe { *((nv as *const u8).add(NV_STATE_HANDLE) as *const *mut c_void) };
+    let Some(d) = unpack_pci_handle(handle) else { return NV_ERR_INVALID_ARGUMENT };
+    // Walk PCIe extended capabilities (0x100..0x1000) looking for DVSEC (0x23) with
+    // NVIDIA vendor ID (0x10de) and Designated ID 3 (GPU PDI, cap len >= 0x14).
+    let mut off = 0x100u16;
+    for _ in 0..64 {
+        if off == 0 || off > 0xffc || (off & 3) != 0 { break }
+        let hdr0 = d.r32(off);
+        if hdr0 == 0 || hdr0 == 0xffff_ffff { break }
+        if (hdr0 & 0xffff) == 0x23 && off <= 0x1000 - 0x14 {
+            let hdr1 = d.r32(off + 4);
+            let hdr2 = d.r32(off + 8);
+            let vendor = (hdr1 & 0xffff) as u16;
+            let len = (hdr1 >> 20) & 0xfff;
+            let desig = (hdr2 & 0xffff) as u16;
+            if vendor == NV_VENDOR && desig == 0x3 && len >= 0x14 {
+                let lo = d.r32(off + 0xc) as u64;
+                let hi = d.r32(off + 0x10) as u64;
+                let val = (hi << 32) | lo;
+                if val == 0 || val == u64::MAX { return NV_ERR_NOT_SUPPORTED }
+                unsafe { *pdi = val };
+                return NV_OK;
+            }
+        }
+        off = ((hdr0 >> 20) & 0xffc) as u16;
+    }
+    NV_ERR_NOT_SUPPORTED
+}
+#[unsafe(no_mangle)] pub extern "C" fn nv_pci_cxl_set_caching(_nv: *mut c_void, _en: u8) {}
+
+// ACPI optional methods (desktop dGPU: safely unsupported, matching Linux !CONFIG_ACPI stubs)
+#[unsafe(no_mangle)] pub extern "C" fn nv_acpi_d3cold_dsm_for_upstream_port(_nv: *mut c_void, _g: *mut u8, _r: u32, _s: u32, _o: *mut u32) -> NvStatus { NV_ERR_NOT_SUPPORTED }
+#[unsafe(no_mangle)] pub extern "C" fn nv_acpi_ddc_method(_nv: *mut c_void, _p: *mut c_void, _l: *mut u32, _b: u8) -> NvStatus { NV_ERR_NOT_SUPPORTED }
+#[unsafe(no_mangle)] pub extern "C" fn nv_acpi_dod_method(_nv: *mut c_void, _p: *mut u32, _l: *mut u32) -> NvStatus { NV_ERR_NOT_SUPPORTED }
+#[unsafe(no_mangle)] pub extern "C" fn nv_acpi_mux_method(_nv: *mut c_void, _p: *mut u32, _m: u32, _n: *const u8) -> NvStatus { NV_ERR_NOT_SUPPORTED }
+#[unsafe(no_mangle)] pub extern "C" fn nv_acpi_rom_method(_nv: *mut c_void, _p: *mut u32, _l: *mut u32) -> NvStatus { NV_ERR_NOT_SUPPORTED }
+
+// Dynamic power / runtime PM (desktop dGPU stays always powered on)
+#[unsafe(no_mangle)] pub extern "C" fn nv_dynamic_power_available(_nv: *mut c_void) -> u8 { 0 }
+#[unsafe(no_mangle)] pub extern "C" fn nv_allow_runtime_suspend(_nv: *mut c_void) {}
+#[unsafe(no_mangle)] pub extern "C" fn nv_disallow_runtime_suspend(_nv: *mut c_void) {}
+#[unsafe(no_mangle)] pub extern "C" fn nv_indicate_idle(_nv: *mut c_void) -> NvStatus { NV_ERR_NOT_SUPPORTED }
+#[unsafe(no_mangle)] pub extern "C" fn nv_indicate_not_idle(_nv: *mut c_void) -> NvStatus { NV_ERR_NOT_SUPPORTED }
+#[unsafe(no_mangle)] pub extern "C" fn nv_idle_holdoff(_nv: *mut c_void) {}
+#[unsafe(no_mangle)] pub extern "C" fn nv_audio_dynamic_power(_nv: *mut c_void) {}
+#[unsafe(no_mangle)] pub extern "C" fn nv_s2idle_pm_configured() -> u8 { 0 }
+
+// I2C Linux adapter bridge (matching Linux !CONFIG_I2C stubs in nv-i2c.c)
+#[unsafe(no_mangle)] pub extern "C" fn nv_i2c_add_adapter(_nv: *mut c_void, _port: u32) -> *mut c_void { core::ptr::null_mut() }
+#[unsafe(no_mangle)] pub extern "C" fn nv_i2c_del_adapter(_nv: *mut c_void, _data: *mut c_void) {}
+#[unsafe(no_mangle)] pub extern "C" fn nv_i2c_transfer(_nv: *mut c_void, _p: u32, _a: u8, _m: *mut c_void, _n: i32) -> NvStatus { NV_ERR_NOT_SUPPORTED }
+#[unsafe(no_mangle)] pub extern "C" fn nv_i2c_unregister_clients(_nv: *mut c_void) {}
+#[unsafe(no_mangle)] pub extern "C" fn nv_i2c_bus_status(_nv: *mut c_void, _p: u32, _scl: *mut i32, _sda: *mut i32) -> NvStatus { NV_ERR_NOT_SUPPORTED }
+
+// Crashlog / Tegra / IMEX / TDISP / NUMA / Attestation / Cgroups / IOMMU / UVM / Peer-DMA
+#[unsafe(no_mangle)] pub extern "C" fn os_add_record_for_crashLog(_buf: *mut c_void, _sz: u32) {}
+#[unsafe(no_mangle)] pub extern "C" fn os_delete_record_for_crashLog(_buf: *mut c_void) {}
+#[unsafe(no_mangle)] pub extern "C" fn os_get_tegra_platform(_p: *mut u32) -> NvStatus { NV_ERR_NOT_SUPPORTED }
+#[unsafe(no_mangle)] pub extern "C" fn os_tegra_igpu_perf_boost(_nv: *mut c_void, _en: u8, _d: u32) -> NvStatus { NV_ERR_NOT_SUPPORTED }
+#[unsafe(no_mangle)] pub extern "C" fn os_imex_channel_count() -> i32 { 0 }
+#[unsafe(no_mangle)] pub extern "C" fn os_imex_channel_get(_id: u64) -> i32 { -1 }
+#[unsafe(no_mangle)] pub extern "C" fn os_is_tdisp_tdi_run_state(_nv: *mut c_void) -> u8 { 0 }
+#[unsafe(no_mangle)] pub extern "C" fn os_numa_memblock_size(_sz: *mut u64) -> NvStatus { NV_ERR_NOT_SUPPORTED }
+#[unsafe(no_mangle)] pub extern "C" fn os_get_numa_node_memory_usage(_n: i32, _f: *mut u64, _t: *mut u64) -> NvStatus { NV_ERR_NOT_SUPPORTED }
+#[unsafe(no_mangle)] pub extern "C" fn os_numa_add_gpu_memory(_nv: *mut c_void, _a: u64, _s: u64, _i: *mut u32) -> NvStatus { NV_ERR_NOT_SUPPORTED }
+#[unsafe(no_mangle)] pub extern "C" fn os_numa_remove_gpu_memory(_nv: *mut c_void, _a: u64, _s: u64, _i: u32) -> NvStatus { NV_ERR_NOT_SUPPORTED }
+#[unsafe(no_mangle)] pub extern "C" fn os_offline_page_at_address(_a: u64) -> NvStatus { NV_ERR_NOT_SUPPORTED }
+#[unsafe(no_mangle)] pub extern "C" fn os_read_device_certificate(_nv: *mut c_void, _i: u32, _b: *mut u8, _s: *mut u32) -> NvStatus { NV_ERR_NOT_SUPPORTED }
+#[unsafe(no_mangle)] pub extern "C" fn os_read_device_cert_digests(_nv: *mut c_void, _n: *mut u32, _d: *mut u8) -> NvStatus { NV_ERR_NOT_SUPPORTED }
+#[unsafe(no_mangle)] pub extern "C" fn os_iommu_sva_bind(_nv: *mut c_void, _m: *mut c_void, _p: *mut u32) -> *mut c_void { core::ptr::null_mut() }
+#[unsafe(no_mangle)] pub extern "C" fn os_iommu_sva_unbind(_h: *mut c_void) {}
+#[unsafe(no_mangle)] pub extern "C" fn os_call_vgpu_vfio(_nv: *mut c_void, _c: *mut c_void, _t: u32) -> NvStatus { NV_ERR_NOT_SUPPORTED }
+#[unsafe(no_mangle)] pub extern "C" fn os_inject_vgx_msi(_d: u16, _b: u8, _s: u8, _f: u8) -> NvStatus { NV_ERR_NOT_SUPPORTED }
+#[unsafe(no_mangle)] pub extern "C" fn os_cgroup_for_pid(_p: u32) -> *mut c_void { core::ptr::null_mut() }
+#[unsafe(no_mangle)] pub extern "C" fn os_cgroup_get(_c: *mut c_void) -> *mut c_void { core::ptr::null_mut() }
+#[unsafe(no_mangle)] pub extern "C" fn os_cgroup_get_from_fd(_fd: i32) -> *mut c_void { core::ptr::null_mut() }
+#[unsafe(no_mangle)] pub extern "C" fn os_cgroup_parent(_c: *mut c_void) -> *mut c_void { core::ptr::null_mut() }
+#[unsafe(no_mangle)] pub extern "C" fn os_cgroup_put(_c: *mut c_void) {}
+#[unsafe(no_mangle)] pub extern "C" fn os_dmem_cgroup_pool_state_put(_p: *mut c_void) {}
+#[unsafe(no_mangle)] pub extern "C" fn os_dmem_cgroup_register_region(_nv: *mut c_void, _n: *const u8, _s: u64, _o: *mut *mut c_void) -> NvStatus { NV_ERR_NOT_SUPPORTED }
+#[unsafe(no_mangle)] pub extern "C" fn os_dmem_cgroup_unregister_region(_r: *mut c_void) {}
+#[unsafe(no_mangle)] pub extern "C" fn os_dmem_cgroup_try_charge(_r: *mut c_void, _s: u64, _o: *mut *mut c_void) -> NvStatus { NV_ERR_NOT_SUPPORTED }
+#[unsafe(no_mangle)] pub extern "C" fn os_dmem_cgroup_uncharge(_p: *mut c_void, _s: u64) {}
+#[unsafe(no_mangle)] pub extern "C" fn os_dmem_cgroup_state_evict_valuable(_r: *mut c_void, _s: *mut c_void, _o: u8, _h: *mut u8) -> u8 { 0 }
+#[unsafe(no_mangle)] pub extern "C" fn nv_acquire_fabric_mgmt_cap(_fd: i32, _dup: *mut i32) -> NvStatus { NV_ERR_NOT_SUPPORTED }
+#[unsafe(no_mangle)] pub extern "C" fn nv_uvm_suspend() -> NvStatus { NV_OK }
+#[unsafe(no_mangle)] pub extern "C" fn nv_uvm_resume() -> NvStatus { NV_OK }
+#[unsafe(no_mangle)] pub extern "C" fn nv_schedule_uvm_drain_p2p(_u: *mut u8) -> NvStatus { NV_OK }
+#[unsafe(no_mangle)] pub extern "C" fn nv_schedule_uvm_resume_p2p(_u: *mut u8) {}
+#[unsafe(no_mangle)] pub extern "C" fn nv_dma_get_dev_pagemap(_a: u64) -> *mut c_void { core::ptr::null_mut() }
+#[unsafe(no_mangle)] pub extern "C" fn nv_dma_put_dev_pagemap(_p: *mut c_void) {}
+#[unsafe(no_mangle)] pub extern "C" fn nv_dma_import_dma_buf(_d: *mut c_void, _b: *mut c_void, _l: *mut u64, _s: *mut *mut c_void, _p: *mut *mut c_void) -> NvStatus { NV_ERR_NOT_SUPPORTED }
+#[unsafe(no_mangle)] pub extern "C" fn nv_dma_release_dma_buf(_d: *mut c_void, _p: *mut c_void) {}
+#[unsafe(no_mangle)] pub extern "C" fn nv_dma_import_from_fd(_d: *mut c_void, _fd: i32, _l: *mut u64, _s: *mut *mut c_void, _p: *mut *mut c_void) -> NvStatus { NV_ERR_NOT_SUPPORTED }
+#[unsafe(no_mangle)] pub extern "C" fn nv_dma_import_sgt(_d: *mut c_void, _s: *mut c_void, _g: *mut c_void) -> NvStatus { NV_ERR_NOT_SUPPORTED }
+#[unsafe(no_mangle)] pub extern "C" fn nv_dma_release_sgt(_s: *mut c_void, _g: *mut c_void) {}
+#[unsafe(no_mangle)] pub extern "C" fn nv_dma_map_peer(_d: *mut c_void, _p: *mut c_void, _b: u8, _n: u64, _v: *mut u64) -> NvStatus { NV_ERR_NOT_SUPPORTED }
+#[unsafe(no_mangle)] pub extern "C" fn nv_dma_unmap_peer(_d: *mut c_void, _n: u64, _v: u64) {}
+#[unsafe(no_mangle)] pub extern "C" fn nv_register_sgt(_nv: *mut c_void, _p: *mut u64, _n: u64, _c: u32, _o: *mut *mut c_void, _s: *mut c_void, _g: *mut c_void, _i: u8) -> NvStatus { NV_ERR_NOT_SUPPORTED }
+#[unsafe(no_mangle)] pub extern "C" fn nv_unregister_sgt(_nv: *mut c_void, _s: *mut *mut c_void, _g: *mut *mut c_void, _p: *mut c_void) {}
+#[unsafe(no_mangle)] pub extern "C" fn nv_register_peer_io_mem(_nv: *mut c_void, _p: *mut u64, _n: u64, _o: *mut *mut c_void) -> NvStatus { NV_ERR_NOT_SUPPORTED }
+#[unsafe(no_mangle)] pub extern "C" fn nv_unregister_peer_io_mem(_nv: *mut c_void, _p: *mut c_void) {}
+#[unsafe(no_mangle)] pub extern "C" fn nv_dma_init_sysmem_window_for_fabric_access(_d: *mut c_void, _a: u64, _l: u64) -> NvStatus { NV_ERR_NOT_SUPPORTED }
+#[unsafe(no_mangle)] pub extern "C" fn nv_dma_destroy_sysmem_window_for_fabric_access(_d: *mut c_void) {}
+#[unsafe(no_mangle)] pub extern "C" fn nv_get_carveout_info(_nv: *mut c_void, _a: *mut u64, _s: *mut u64) -> NvStatus { NV_ERR_NOT_SUPPORTED }
+#[unsafe(no_mangle)] pub extern "C" fn nv_get_egm_info(_nv: *mut c_void, _a: *mut u64, _s: *mut u64, _n: *mut i32) -> NvStatus { NV_ERR_NOT_SUPPORTED }
+#[unsafe(no_mangle)] pub extern "C" fn nv_get_disp_smmu_stream_ids(_nv: *mut c_void, _i: *mut u32, _c: *mut u32) -> NvStatus { NV_ERR_NOT_SUPPORTED }
+#[unsafe(no_mangle)] pub extern "C" fn nv_get_num_dpaux_instances(_nv: *mut c_void, _c: *mut u32) -> NvStatus { NV_ERR_NOT_SUPPORTED }
+#[unsafe(no_mangle)] pub extern "C" fn nv_get_syncpoint_aperture(_i: u32, _a: *mut u64, _s: *mut u64, _o: *mut u32) -> NvStatus { NV_ERR_NOT_SUPPORTED }
+#[unsafe(no_mangle)] pub extern "C" fn nv_tegra_get_rm_interface_type(_nv: *mut c_void) -> u32 { 0 }
+#[unsafe(no_mangle)] pub extern "C" fn nv_pci_tegra_pm_init(_nv: *mut c_void) -> NvStatus { NV_ERR_NOT_SUPPORTED }
+#[unsafe(no_mangle)] pub extern "C" fn nv_pci_tegra_pm_deinit(_nv: *mut c_void) {}
+
 // ============================================================================
 // 6. PCI GPU Probe, MSI-X Interrupts & Adapter Bring-up
 // ============================================================================
@@ -1217,13 +1335,7 @@ pub fn probe_gpus() {
             continue;
         }
 
-        // Detach UEFI GOP firmware framebuffer before taking over the boot VGA GPU
-        // so fbcon/simpledrm never write into BAR1 after GSP-RM reclaims VRAM.
         let is_boot_vga = pci::boot_vga().as_deref() == Some(pci.name().as_str());
-        if is_boot_vga {
-            crate::println!("nvidia: {}: detaching firmware framebuffer before RM init", pci.name());
-            crate::fb::detach();
-        }
         pci.enable();
 
         let d = NvDevice::new_gpu(minor, pci.bus, pci.dev, pci.func);
@@ -1247,6 +1359,7 @@ pub fn probe_gpus() {
             *(nv.add(NV_STATE_SUBSYSTEM_VENDOR) as *mut u16) = pci.sub_vendor;
             *(nv.add(NV_STATE_HANDLE) as *mut *mut c_void) = pack_pci_handle(pci.bus, pci.dev, pci.func);
             *(nv.add(NV_STATE_DMA_DEV) as *mut *mut NvDmaDevice) = d.dma_dev_ptr();
+            *(nv.add(NV_STATE_DMA_MASK) as *mut u64) = 0xffff_ffff;
             *(nv.add(NV_STATE_CPU_NUMA_NODE_ID) as *mut i32) = -1;
             *(nv.add(NV_STATE_PRIMARY_VGA) as *mut u8) = is_boot_vga as u8;
 
@@ -1331,7 +1444,19 @@ pub fn probe_gpus() {
         }
 
         crate::println!("nvidia: {}: calling rm_init_adapter (GSP-RM boot)...", pci.name());
+        crate::persist_log(b"/var/log/ferrite-nvidia.log", "\n[checkpoint] pre-rm_init_adapter\n");
+        // Detach UEFI GOP firmware framebuffer right before rm_init_adapter so
+        // every pre-adapter log line is visible on fbcon while preventing any
+        // BAR1 write once GSP-RM reclaims VRAM.
+        if is_boot_vga {
+            crate::println!("nvidia: {}: detaching firmware framebuffer before rm_init_adapter", pci.name());
+            crate::fb::detach();
+        }
         let ok = unsafe { rm_init_adapter(core::ptr::null_mut(), nv as *mut c_void) };
+        crate::persist_log(
+            b"/var/log/ferrite-nvidia.log",
+            if ok != 0 { "\n[checkpoint] rm_init_adapter OK\n" } else { "\n[checkpoint] rm_init_adapter FAILED\n" },
+        );
         if ok == 0 {
             crate::println!("nvidia: {}: rm_init_adapter FAILED", pci.name());
             unsafe {

@@ -4,7 +4,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use crate::sync::SpinLock;
 use super::{p2v, PAGE_SIZE};
 
-pub const MAX_ORDER: usize = 11; // up to 4 MiB blocks
+pub const MAX_ORDER: usize = 15; // up to 64 MiB contiguous blocks (needed for Blackwell GSP-RM DMA)
 
 #[repr(C)]
 pub struct PageMeta {

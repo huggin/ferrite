@@ -90,7 +90,7 @@ impl NvDevice {
             usage_count: AtomicU64::new(0),
             numa_memblock_size: AtomicU64::new(0),
             mmap_lock: lock,
-            dma_dev: NvDmaDevice { addr_start: 0, addr_limit: 0xffff_ffff },
+            dma_dev: NvDmaDevice { addr_start: 0, addr_limit: 0xffff_ffff, dev: core::ptr::null_mut() },
             bh_pending: AtomicBool::new(false),
             bh_unlocked_pending: AtomicBool::new(false),
             bh_wq: WaitQueue::new(),

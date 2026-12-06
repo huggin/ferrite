@@ -21,7 +21,10 @@ use crate::sync::{LazyBrRwLock, SpinLock};
 use signal::SigInfo;
 use wait::WaitQueue;
 
-pub const KSTACK_ORDER: usize = 2;
+#[cfg(feature = "nvidia")]
+pub const KSTACK_ORDER: usize = 4; // 64 KiB kernel stack for nv-kernel.o / nv-modeset-kernel.o RM/KMS call depth
+#[cfg(not(feature = "nvidia"))]
+pub const KSTACK_ORDER: usize = 2; // 16 KiB kernel stack
 pub const KSTACK_SIZE: u64 = 4096 << KSTACK_ORDER;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

@@ -44,6 +44,8 @@ extern "C" fn nv_missing(name: *const u8) -> ! {
     let mut n = 0;
     while unsafe { *name.add(n) } != 0 { n += 1; }
     let s = core::str::from_utf8(unsafe { core::slice::from_raw_parts(name, n) }).unwrap_or("?");
+    let msg = alloc::format!("\n[NV_MISSING] unimplemented RM/NVKMS import: {s}\n");
+    crate::persist_log(b"/var/log/ferrite-panic.log", &msg);
     panic!("nvidia: RM/NVKMS core called unimplemented import {s}");
 }
 
@@ -55,9 +57,14 @@ unsafe extern "C" {
 static GPUS_PROC_DIR: Once<Arc<dyn crate::fs::Inode>> = Once::new();
 
 pub fn init() {
+    crate::println!("nvidia: initializing RM/NVKMS in kthread (irq={}, tid={})", crate::arch::cpu::irq_enabled(), crate::task::current().tid);
+    crate::persist_log(b"/var/log/ferrite-nvidia.log", "\n[checkpoint] nvidia::init start\n");
     let ok = unsafe { rm_init_rm(core::ptr::null_mut()) };
     crate::println!("nvidia: rm_init_rm -> {}", ok != 0);
-    if ok == 0 { return }
+    if ok == 0 {
+        crate::persist_log(b"/var/log/ferrite-nvidia.log", "\n[checkpoint] rm_init_rm FAILED\n");
+        return;
+    }
     dev::TRACE.store(crate::cmdline().split(' ').any(|a| a == "nvtrace"), core::sync::atomic::Ordering::Relaxed);
     dev::init();
     procfs();
@@ -65,6 +72,7 @@ pub fn init() {
     pci_mem::probe_gpus();
     modeset::init();
     drm_nv::init();
+    crate::persist_log(b"/var/log/ferrite-nvidia.log", "\n[checkpoint] nvidia::init complete\n");
 }
 
 fn cstr(p: *const u8) -> &'static str {
