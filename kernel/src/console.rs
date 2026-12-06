@@ -153,8 +153,21 @@ pub fn enable_rx_irq() {
     }
 }
 
-struct EarlyBuf { buf: [u8; 4096], len: usize, active: bool }
-static LOCK: SpinLock<EarlyBuf> = SpinLock::new(EarlyBuf { buf: [0; 4096], len: 0, active: true });
+struct EarlyBuf {
+    buf: [u8; 8192],
+    len: usize,
+    active: bool,
+    fb_line: [u8; 512],
+    fb_line_len: usize,
+}
+static LOCK: SpinLock<EarlyBuf> = SpinLock::new(EarlyBuf {
+    buf: [0; 8192],
+    len: 0,
+    active: true,
+    fb_line: [0; 512],
+    fb_line_len: 0,
+});
+static PANIC_MODE: AtomicBool = AtomicBool::new(false);
 
 /// Return early kernel boot bytes captured before `fb::init()` and stop buffering.
 pub fn take_early_log() -> alloc::vec::Vec<u8> {
@@ -163,7 +176,59 @@ pub fn take_early_log() -> alloc::vec::Vec<u8> {
     g.buf[..g.len].to_vec()
 }
 
+/// Emit plain text to COM1 serial + RAM log ring, and pre-styled ANSI directly to `fbcon`.
+pub fn write_plain_and_styled(plain: &str, styled_fbcon: &str) {
+    let mut g = LOCK.lock();
+    let bytes = plain.as_bytes();
+    for &b in bytes {
+        if b == b'\n' { putb(b'\r'); }
+        putb(b);
+    }
+    ring_append(bytes);
+    if g.active {
+        let len = g.len;
+        let rem = g.buf.len() - len;
+        let n = bytes.len().min(rem);
+        g.buf[len..len + n].copy_from_slice(&bytes[..n]);
+        g.len = len + n;
+    } else if crate::fb::fbcon_active() {
+        // Flush any partial buffered line before emitting a section header
+        if g.fb_line_len > 0 {
+            let n = g.fb_line_len;
+            g.fb_line_len = 0;
+            crate::fb::fbcon_write(&g.fb_line[..n]);
+            crate::fb::fbcon_write(b"\r\n");
+        }
+        crate::fb::fbcon_write(styled_fbcon.as_bytes());
+    }
+}
+
 struct Con<'a>(&'a mut EarlyBuf);
+impl Con<'_> {
+    fn fb_push_chunk(&mut self, chunk: &[u8]) {
+        let rem = self.0.fb_line.len() - self.0.fb_line_len;
+        let n = chunk.len().min(rem);
+        self.0.fb_line[self.0.fb_line_len..self.0.fb_line_len + n].copy_from_slice(&chunk[..n]);
+        self.0.fb_line_len += n;
+    }
+    fn fb_flush_line(&mut self) {
+        let n = self.0.fb_line_len;
+        self.0.fb_line_len = 0;
+        if PANIC_MODE.load(Ordering::Relaxed) {
+            crate::fb::fbcon_write(&self.0.fb_line[..n]);
+            crate::fb::fbcon_write(b"\r\n");
+            return;
+        }
+        if let Ok(line) = core::str::from_utf8(&self.0.fb_line[..n]) {
+            if let Some(styled) = crate::klog::render_fbcon_line(line) {
+                crate::fb::fbcon_write(styled.as_bytes());
+            }
+        } else {
+            crate::fb::fbcon_write(&self.0.fb_line[..n]);
+            crate::fb::fbcon_write(b"\r\n");
+        }
+    }
+}
 impl Write for Con<'_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         let fb_on = crate::fb::fbcon_active();
@@ -173,8 +238,8 @@ impl Write for Con<'_> {
             if b == b'\n' {
                 putb(b'\r');
                 putb(b'\n');
+                let chunk = &bytes[start..i];
                 if self.0.active {
-                    let chunk = &bytes[start..i];
                     let rem = self.0.buf.len() - self.0.len;
                     let n = chunk.len().min(rem);
                     self.0.buf[self.0.len..self.0.len + n].copy_from_slice(&chunk[..n]);
@@ -186,8 +251,8 @@ impl Write for Con<'_> {
                     }
                 }
                 if fb_on {
-                    crate::fb::fbcon_write(&bytes[start..i]);
-                    crate::fb::fbcon_write(b"\r\n");
+                    self.fb_push_chunk(chunk);
+                    self.fb_flush_line();
                 }
                 start = i + 1;
             } else {
@@ -202,7 +267,13 @@ impl Write for Con<'_> {
                 self.0.buf[self.0.len..self.0.len + n].copy_from_slice(&tail[..n]);
                 self.0.len += n;
             }
-            if fb_on { crate::fb::fbcon_write(tail); }
+            if fb_on {
+                if PANIC_MODE.load(Ordering::Relaxed) {
+                    crate::fb::fbcon_write(tail);
+                } else {
+                    self.fb_push_chunk(tail);
+                }
+            }
         }
         ring_append(bytes);
         Ok(())
@@ -213,7 +284,10 @@ pub fn _print(args: fmt::Arguments) {
     let mut g = LOCK.lock();
     let _ = Con(&mut g).write_fmt(args);
 }
-pub unsafe fn force_unlock() { unsafe { LOCK.force_unlock() } }
+pub unsafe fn force_unlock() {
+    PANIC_MODE.store(true, Ordering::Release);
+    unsafe { LOCK.force_unlock() }
+}
 
 #[macro_export]
 macro_rules! print { ($($a:tt)*) => { $crate::console::_print(format_args!($($a)*)) } }

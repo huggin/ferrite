@@ -241,14 +241,15 @@ pub fn sysfs() {
 }
 
 // ---- Full VT102 / `TERM=linux` framebuffer console (`fbcon`) ----
-const FBC_BG: u32 = 0x0011_111b; // Catppuccin Mocha Crust
-const FBC_FG: u32 = 0x00cd_d6f4; // Catppuccin Mocha Text
+// Matched to Ferrite's Sway/foot palette (#08050e background, #e5e0ef text, #f59fff accent)
+const FBC_BG: u32 = 0x0008_050e;
+const FBC_FG: u32 = 0x00e5_e0ef;
 
 const PALETTE16: [u32; 16] = [
-    0x0045_475a, 0x00f3_8ba8, 0x00a6_e3a1, 0x00f9_e2af,
-    0x0089_b4fa, 0x00f5_c2e7, 0x0094_e2d5, 0x00ba_c2de,
-    0x0058_5b70, 0x00f3_8ba8, 0x00a6_e3a1, 0x00f9_e2af,
-    0x0089_b4fa, 0x00f5_c2e7, 0x0094_e2d5, 0x00cd_d6f4,
+    0x0024_1d33, 0x00ff_6b8a, 0x007e_f0a6, 0x00ff_d180,
+    0x008d_b4ff, 0x00f5_9fff, 0x007c_e7f0, 0x00d5_cee6,
+    0x005c_5273, 0x00ff_859f, 0x0099_f5bb, 0x00ff_dd9e,
+    0x00a8_c7ff, 0x00f9_bcff, 0x009e_eff5, 0x00f2_eeff,
 ];
 
 fn color256(idx: u32) -> u32 {
@@ -895,17 +896,23 @@ pub fn init(cmdline: &str) {
     if enable_con {
         let mut con = FbCon::new(va, width, height, stride_bytes);
         let (rows, cols) = (con.rows as u16, con.cols as u16);
-        let banner = format!(
-            "\x1b[36m=== Ferrite OS (Rust x86_64) - {} {}x{} ({}x{} VT102) ===\x1b[0m\r\n",
-            id, width, height, cols, rows
-        );
+        let banner = crate::klog::format_banner(id, width, height, cols, rows);
         con.write_bytes(banner.as_bytes());
         if !prev_panic.is_empty() {
-            con.write_bytes(b"\x1b[31m=== Previous Boot Panic Log (from RAM ring) ===\x1b[0m\r\n");
+            con.write_bytes(b"\r\n  \x1b[48;2;54;16;26m\x1b[38;2;255;107;138m PREV PANIC \x1b[0m \x1b[38;2;255;107;138mRecovered from RAM log ring:\x1b[0m\r\n");
             con.write_bytes(&prev_panic);
-            con.write_bytes(b"\r\n\x1b[31m=== End Previous Boot Log ===\x1b[0m\r\n");
+            con.write_bytes(b"\r\n  \x1b[38;2;114;104;138m------------------------------------------------------------\x1b[0m\r\n");
         }
-        con.write_bytes(&early);
+        // Replay early boot lines through structured klog formatter (filters noisy ram/pci dumps unless verbose)
+        if let Ok(early_str) = core::str::from_utf8(&early) {
+            for line in early_str.split('\n') {
+                let l = line.trim_end_matches('\r');
+                if l.is_empty() { continue }
+                if let Some(styled) = crate::klog::render_fbcon_line(l) {
+                    con.write_bytes(styled.as_bytes());
+                }
+            }
+        }
         *FBCON.lock() = Some(con);
         FBCON_ACTIVE.store(true, Ordering::Release);
         crate::tty::set_console_winsize(rows, cols);

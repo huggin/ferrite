@@ -18,6 +18,7 @@ mod fs;
 mod input;
 mod irq;
 mod kexec;
+mod klog;
 mod mm;
 mod net;
 mod pci;
@@ -116,6 +117,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     console::port80(0x10);
     let bi = bootinfo::parse_pvh(start_info);
     CMDLINE.set(bi.cmdline);
+    klog::init_from_cmdline(bi.cmdline);
     let ram = &bi.ram[..bi.nram];
     let acpi = &bi.acpi[..bi.nacpi];
     for r in ram { println!("ram: {:#x}-{:#x}", r.0, r.1); }
@@ -155,14 +157,17 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     sysfs::init();
     pci::sysfs(&sysfs::root());
     fb::sysfs();
+    klog::stage(1, 5, "DISPLAY & HARDWARE PROBE");
     drm::init(bi.cmdline);
     console::port80(0x50);
     nv_rs::probe();
+    klog::stage(2, 5, "STORAGE, USB, NETWORK & AUDIO");
     nvme::init();
     usb::init();
     inet::init(bi.cmdline);
     sound::init();
     if bi.cmdline.split(' ').any(|a| a == "strace") { syscall::STRACE.store(true, core::sync::atomic::Ordering::Relaxed); }
+    klog::stage(3, 5, "ROOT FILESYSTEM");
     let root_arg = bi.cmdline.split(' ').find_map(|a| a.strip_prefix("root="));
     let root_fstype = bi.cmdline.split(' ').find_map(|a| a.strip_prefix("rootfstype=")).unwrap_or("ext4");
     if root_arg.is_none() && bi.initrd.1 > 0 {
@@ -233,10 +238,12 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
             *DEFERRED_INIT_PATH.lock() = Some(init_path.to_vec());
             task::kthread::spawn("nvidia_init", || {
                 nvidia::init();
+                klog::stage(5, 5, "USERSPACE");
                 trigger_deferred_init();
             });
         }
     } else {
+        klog::stage(5, 5, "USERSPACE");
         start_init(init_path);
     }
     task::sched::idle_loop();

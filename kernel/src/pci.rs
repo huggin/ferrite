@@ -143,6 +143,7 @@ pub fn init(rsdp: u64, mem: &[(u64, u64)]) {
     for d in &devs {
         crate::println!("pci: {} {:04x}:{:04x} class {:06x}", d.name(), d.vendor, d.device, d.class);
     }
+    crate::println!("pci: {} devices enumerated (ECAM {:#x})", devs.len(), base);
     DEVS.set(devs);
 }
 
