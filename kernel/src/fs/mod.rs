@@ -165,6 +165,8 @@ pub trait Inode: Send + Sync + Any {
     fn set_mode(&self, mode: u32) -> KResult<()> { Ok(()) }
     fn set_owner(&self, uid: u32, gid: u32) -> KResult<()> { Ok(()) }
     fn set_times(&self, atime: Option<(i64, i64)>, mtime: Option<(i64, i64)>) -> KResult<()> { Ok(()) }
+    /// Synchronize dirty data and metadata for this inode to durable storage (`fsync`/`fdatasync`).
+    fn sync(&self) -> KResult<()> { Ok(()) }
 
     // files of special kinds
     fn ioctl(&self, file: &File, cmd: u32, arg: u64) -> KResult<i64> { Err(ENOTTY) }

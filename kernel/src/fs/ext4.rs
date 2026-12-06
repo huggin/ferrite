@@ -17,7 +17,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::any::Any;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use crate::blk::BlockDevice;
 use crate::errno::*;
 use crate::fs::{
@@ -67,6 +67,7 @@ const COMPOUND_TX_MAX_BLKS: usize = 128; // auto-commit compound JBD2 tx at 128 
 const COMPOUND_TX_MAX_NS: u64 = 1_000_000_000; // max 1 s dirty metadata age before auto-commit
 const DIRTY_DATA_MAX_BLKS: usize = 2048; // flush deferred data=ordered writes at 8 MiB
 const READAHEAD_PAGES: u32 = 64; // 256 KiB contiguous demand-paging readahead (= NVMe max_io)
+const DENTRY_CACHE_MAX: usize = 4096; // max cached dentries (positive + negative) per directory
 const EXT4_MAX_INIT_EXTENT: u32 = 32768;
 
 /// Zero-heap-allocation, refcounted physical-page block buffer (`len <= 4096`).
@@ -333,6 +334,7 @@ pub fn sync_all(clear_recover: bool) -> bool {
     for fs in live {
         if fs.read_only { continue; }
         let _mg = fs.meta_lock.lock();
+        let target = fs.dirty_gen.load(Ordering::Acquire);
         let (committed, _flushed_data) = fs.flush_pending_locked(clear_recover).unwrap_or((false, false));
         if clear_recover {
             if let Some(j) = fs.journal.lock().as_mut() {
@@ -345,13 +347,16 @@ pub fn sync_all(clear_recover: bool) -> bool {
                     fs.recover_set.store(false, Ordering::Relaxed);
                 }
             }
+            fs.synced_gen.fetch_max(target, Ordering::Release);
             flushed_any = true;
         } else if !committed {
             // Data-only fsync/sync with no pending metadata: single NVMe flush suffices
             let _ = fs.dev.flush();
+            fs.synced_gen.fetch_max(target, Ordering::Release);
             flushed_any = true;
         } else {
             // commit_tx() already issued durable NVMe flush barriers
+            fs.synced_gen.fetch_max(target, Ordering::Release);
             flushed_any = true;
         }
     }
@@ -378,6 +383,8 @@ struct Ext4Fs {
     gdt_block: u64,
     next_alloc_group: AtomicU32,
     next_alloc_inode_group: AtomicU32,
+    dirty_gen: AtomicU64,
+    synced_gen: AtomicU64,
     recover_set: AtomicBool,
     meta_lock: SleepMutex<()>,
     journal: SleepMutex<Option<jbd2::Journal>>,
@@ -390,6 +397,11 @@ struct Ext4Fs {
 impl Ext4Fs {
     #[inline]
     fn sectors_per_block(&self) -> u64 { (self.block_size / 512) as u64 }
+
+    #[inline]
+    fn next_dirty_gen(&self) -> u64 {
+        self.dirty_gen.fetch_add(1, Ordering::AcqRel) + 1
+    }
 
     fn read_bytes_raw(&self, byte_off: u64, dst: &mut [u8]) -> KResult<()> {
         let bs = self.dev.block_size() as u64;
@@ -1242,6 +1254,8 @@ impl Ext4Fs {
                 i_block,
             }),
             pages: SpinLock::new(BTreeMap::new()),
+            dentries: SpinLock::new(BTreeMap::new()),
+            dirty_gen: AtomicU64::new(0),
         });
         let mut map = self.inodes.lock();
         if let Some(existing) = map.get(&ino) {
@@ -1303,6 +1317,10 @@ struct Ext4Inode {
     ino: u32,
     inner: SpinLock<InodeMeta>,
     pages: SpinLock<BTreeMap<u64, usize>>,
+    /// Per-directory positive + negative dentry cache (`name -> Some(ino) | None`).
+    dentries: SpinLock<BTreeMap<Vec<u8>, Option<u32>>>,
+    /// Generation of the most recent uncommitted mutation on this inode.
+    dirty_gen: AtomicU64,
 }
 
 impl Drop for Ext4Inode {
@@ -1316,6 +1334,30 @@ impl Drop for Ext4Inode {
 impl Ext4Inode {
     #[inline]
     fn meta_copy(&self) -> InodeMeta { self.inner.lock().clone() }
+
+    #[inline]
+    fn mark_dirty(&self) {
+        let g = self.fs.next_dirty_gen();
+        self.dirty_gen.store(g, Ordering::Release);
+    }
+
+    #[inline]
+    fn dentry_set(&self, name: &[u8], val: Option<u32>) {
+        let mut d = self.dentries.lock();
+        if let Some(slot) = d.get_mut(name) {
+            *slot = val;
+            return;
+        }
+        if d.len() >= DENTRY_CACHE_MAX {
+            d.clear();
+        }
+        d.insert(name.to_vec(), val);
+    }
+
+    #[inline]
+    fn dentry_remove(&self, name: &[u8]) {
+        self.dentries.lock().remove(name);
+    }
 
     fn resolve_block_from(&self, flags: u32, i_block: &[u8; 60], lblock: u32) -> KResult<Option<u64>> {
         Ok(self.resolve_run_from(flags, i_block, lblock, 1)?.map(|(p, _)| p))
@@ -1335,13 +1377,15 @@ impl Ext4Inode {
 
     /// Iterative descent through the ext4 extent tree (`eh_magic == 0xF30A`),
     /// returning `(phys_start, contiguous_run_len)` clamped to `max_blks`.
+    /// Zero heap allocations at every tree depth.
     fn resolve_extent_run(&self, root_block: &[u8; 60], lblock: u32, max_blks: u32) -> KResult<Option<(u64, u32)>> {
-        let mut node_buf: Vec<u8> = root_block.to_vec();
+        let mut owned: Option<BlockBuf> = None;
         loop {
+            let node_buf: &[u8] = owned.as_deref().unwrap_or(root_block);
             if node_buf.len() < 12 { return Err(EIO); }
-            let magic = u16_le(&node_buf, 0);
-            let entries = u16_le(&node_buf, 2) as usize;
-            let depth = u16_le(&node_buf, 6);
+            let magic = u16_le(node_buf, 0);
+            let entries = u16_le(node_buf, 2) as usize;
+            let depth = u16_le(node_buf, 6);
             if magic != EXT4_EH_MAGIC { return Err(EIO); }
             if entries == 0 { return Ok(None); }
             if 12 + entries * 12 > node_buf.len() { return Err(EIO); }
@@ -1352,8 +1396,8 @@ impl Ext4Inode {
                 while lo < hi {
                     let mid = lo + (hi - lo) / 2;
                     let off = 12 + mid * 12;
-                    let ee_block = u32_le(&node_buf, off);
-                    let raw_len = u16_le(&node_buf, off + 4);
+                    let ee_block = u32_le(node_buf, off);
+                    let raw_len = u16_le(node_buf, off + 4);
                     let unwritten = raw_len > 32768;
                     let len = if unwritten { (raw_len - 32768) as u32 } else { raw_len as u32 };
                     if lblock < ee_block {
@@ -1362,8 +1406,8 @@ impl Ext4Inode {
                         lo = mid + 1;
                     } else {
                         if unwritten { return Ok(None); }
-                        let start_hi = u16_le(&node_buf, off + 6) as u64;
-                        let start_lo = u32_le(&node_buf, off + 8) as u64;
+                        let start_hi = u16_le(node_buf, off + 6) as u64;
+                        let start_lo = u32_le(node_buf, off + 8) as u64;
                         let phys = (start_hi << 32) | start_lo;
                         let delta = lblock - ee_block;
                         let avail = (len - delta).min(max_blks.max(1));
@@ -1379,7 +1423,7 @@ impl Ext4Inode {
             let mut hi = entries;
             while lo < hi {
                 let mid = lo + (hi - lo) / 2;
-                let ei_block = u32_le(&node_buf, 12 + mid * 12);
+                let ei_block = u32_le(node_buf, 12 + mid * 12);
                 if ei_block <= lblock {
                     chosen = Some(mid);
                     lo = mid + 1;
@@ -1389,10 +1433,10 @@ impl Ext4Inode {
             }
             let Some(idx) = chosen else { return Ok(None) };
             let off = 12 + idx * 12;
-            let leaf_lo = u32_le(&node_buf, off + 4) as u64;
-            let leaf_hi = u16_le(&node_buf, off + 8) as u64;
+            let leaf_lo = u32_le(node_buf, off + 4) as u64;
+            let leaf_hi = u16_le(node_buf, off + 8) as u64;
             let child_blk = (leaf_hi << 32) | leaf_lo;
-            node_buf = self.fs.read_block(child_blk)?.to_vec();
+            owned = Some(self.fs.read_block(child_blk)?);
         }
     }
 
@@ -2058,6 +2102,7 @@ impl Inode for Ext4Inode {
                 Ok(meta)
             })?;
             *self.inner.lock() = meta;
+            self.mark_dirty();
             self.sync_pages_write(chunk_off, chunk);
             drop(_mg);
 
@@ -2135,6 +2180,7 @@ impl Inode for Ext4Inode {
             Ok((meta, false, trimmed))
         })?;
         *self.inner.lock() = meta;
+        self.mark_dirty();
         if cleared_all {
             self.clear_all_pages();
         } else if trimmed {
@@ -2274,8 +2320,18 @@ impl Inode for Ext4Inode {
     fn lookup(&self, name: &[u8]) -> KResult<Arc<dyn Inode>> {
         let _ps = crate::prof::span(crate::prof::P::Ext4Lookup);
         if !self.is_dir() { return Err(ENOTDIR); }
-        let Some((ino, _, _, _)) = self.find_dir_entry(name)? else { return Err(ENOENT) };
-        Ok(self.fs.load_inode(ino)? as Arc<dyn Inode>)
+        if let Some(&cached) = self.dentries.lock().get(name) {
+            return match cached {
+                Some(ino) => Ok(self.fs.load_inode(ino)? as Arc<dyn Inode>),
+                None => Err(ENOENT),
+            };
+        }
+        let found = self.find_dir_entry(name)?.map(|(ino, _, _, _)| ino);
+        self.dentry_set(name, found);
+        match found {
+            Some(ino) => Ok(self.fs.load_inode(ino)? as Arc<dyn Inode>),
+            None => Err(ENOENT),
+        }
     }
 
     fn create(&self, name: &[u8], mode: u32, _rdev: u64) -> KResult<Arc<dyn Inode>> {
@@ -2376,12 +2432,17 @@ impl Inode for Ext4Inode {
             Ok((child_ino, child_meta, parent_meta))
         })?;
         *self.inner.lock() = parent_meta;
+        self.dentry_set(name, Some(child_ino));
+        let g = self.fs.next_dirty_gen();
+        self.dirty_gen.store(g, Ordering::Release);
 
         let child = Arc::new(Ext4Inode {
             fs: self.fs.clone(),
             ino: child_ino,
             inner: SpinLock::new(child_meta),
             pages: SpinLock::new(BTreeMap::new()),
+            dentries: SpinLock::new(BTreeMap::new()),
+            dirty_gen: AtomicU64::new(g),
         });
         self.fs.inodes.lock().insert(child_ino, child.clone());
         Ok(child as Arc<dyn Inode>)
@@ -2464,12 +2525,17 @@ impl Inode for Ext4Inode {
             Ok((child_ino, child_meta, parent_meta))
         })?;
         *self.inner.lock() = parent_meta;
+        self.dentry_set(name, Some(child_ino));
+        let g = self.fs.next_dirty_gen();
+        self.dirty_gen.store(g, Ordering::Release);
 
         let child = Arc::new(Ext4Inode {
             fs: self.fs.clone(),
             ino: child_ino,
             inner: SpinLock::new(child_meta),
             pages: SpinLock::new(BTreeMap::new()),
+            dentries: SpinLock::new(BTreeMap::new()),
+            dirty_gen: AtomicU64::new(g),
         });
         self.fs.inodes.lock().insert(child_ino, child.clone());
         Ok(child as Arc<dyn Inode>)
@@ -2525,8 +2591,13 @@ impl Inode for Ext4Inode {
         })?;
         *self.inner.lock() = parent_meta;
         *child.inner.lock() = child_meta;
+        self.dentry_set(name, None);
+        let g = self.fs.next_dirty_gen();
+        self.dirty_gen.store(g, Ordering::Release);
+        child.dirty_gen.store(g, Ordering::Release);
         if unlinked {
             child.clear_all_pages();
+            child.dentries.lock().clear();
         }
         Ok(())
     }
@@ -2564,6 +2635,10 @@ impl Inode for Ext4Inode {
         })?;
         *self.inner.lock() = parent_meta;
         *tgt.inner.lock() = tgt_meta;
+        self.dentry_set(name, Some(tgt.ino));
+        let g = self.fs.next_dirty_gen();
+        self.dirty_gen.store(g, Ordering::Release);
+        tgt.dirty_gen.store(g, Ordering::Release);
         Ok(())
     }
 
@@ -2703,15 +2778,28 @@ impl Inode for Ext4Inode {
         })?;
 
         if let Some((old_parent_meta, new_parent_meta, src, src_meta, dst_info)) = res {
+            let src_ino = src.ino;
+            let src_is_dir = (src_meta.mode & S_IFMT) == S_IFDIR;
             *self.inner.lock() = old_parent_meta;
             if let Some(npm) = new_parent_meta {
                 *nd.inner.lock() = npm;
             }
             *src.inner.lock() = src_meta;
+            self.dentry_set(old, None);
+            nd.dentry_set(new, Some(src_ino));
+            if src_is_dir && !same_dir {
+                src.dentry_remove(b"..");
+            }
+            let g = self.fs.next_dirty_gen();
+            self.dirty_gen.store(g, Ordering::Release);
+            nd.dirty_gen.store(g, Ordering::Release);
+            src.dirty_gen.store(g, Ordering::Release);
             if let Some((dst, dst_meta, _, unlinked)) = dst_info {
                 *dst.inner.lock() = dst_meta;
+                dst.dirty_gen.store(g, Ordering::Release);
                 if unlinked {
                     dst.clear_all_pages();
+                    dst.dentries.lock().clear();
                 }
             }
         }
@@ -2754,6 +2842,7 @@ impl Inode for Ext4Inode {
             Ok(m)
         })?;
         *self.inner.lock() = m;
+        self.mark_dirty();
         Ok(())
     }
 
@@ -2769,6 +2858,7 @@ impl Inode for Ext4Inode {
             Ok(m)
         })?;
         *self.inner.lock() = m;
+        self.mark_dirty();
         Ok(())
     }
 
@@ -2784,6 +2874,26 @@ impl Inode for Ext4Inode {
             Ok(m)
         })?;
         *self.inner.lock() = m;
+        self.mark_dirty();
+        Ok(())
+    }
+
+    fn sync(&self) -> KResult<()> {
+        if self.fs.read_only { return Ok(()); }
+        let need = self.dirty_gen.load(Ordering::Acquire);
+        if need <= self.fs.synced_gen.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _mg = self.fs.meta_lock.lock();
+        if need <= self.fs.synced_gen.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let target = self.fs.dirty_gen.load(Ordering::Acquire);
+        let (committed, _flushed_data) = self.fs.flush_pending_locked(false)?;
+        if !committed {
+            self.fs.dev.flush()?;
+        }
+        self.fs.synced_gen.fetch_max(target, Ordering::Release);
         Ok(())
     }
 
@@ -2877,6 +2987,8 @@ pub fn mount(dev: Arc<dyn BlockDevice>) -> KResult<Arc<dyn Inode>> {
         gdt_block,
         next_alloc_group: AtomicU32::new(0),
         next_alloc_inode_group: AtomicU32::new(0),
+        dirty_gen: AtomicU64::new(1),
+        synced_gen: AtomicU64::new(1),
         recover_set: AtomicBool::new(needs_recover),
         meta_lock: SleepMutex::new(()),
         journal: SleepMutex::new(None),

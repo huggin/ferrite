@@ -140,7 +140,11 @@ fn dispatch(f: &mut TrapFrame, nr: u64) -> R {
         63 => sys_uname(f.rdi),
         72 => sys_fcntl(i(f.rdi), f.rsi as u32, f.rdx),
         73 => sys_flock(i(f.rdi), f.rsi as u32),
-        74 | 75 => { task::current().fdt().lock().get(i(f.rdi))?; if !crate::fs::ext4::sync_all(false) { crate::nvme::flush_all(); } Ok(0) }
+        74 | 75 => {
+            let file = task::current().fdt().lock().get(i(f.rdi))?;
+            file.inode.sync()?;
+            Ok(0)
+        }
         76 => sys_truncate(f.rdi, f.rsi as i64),
         77 => sys_ftruncate(i(f.rdi), f.rsi as i64),
         78 => sys_getdents(i(f.rdi), f.rsi, f.rdx as usize, false),
