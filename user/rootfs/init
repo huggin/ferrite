@@ -39,7 +39,24 @@ fi
 ) &
 chmod 0666 /dev/input/event* /dev/ttyS0 /dev/console 2>/dev/null || true
 [ -x /etc/rc.local ] && /etc/rc.local
-echo "ferrite $(uname -r): root $(awk '$2 == "/" {print $1}' /proc/mounts), $(df -h / | awk 'NR == 2 {print $4}') free. Type 'desktop' for Sway."
+ROOT_DEV=$(awk '$2 == "/" {print $1}' /proc/mounts)
+ROOT_FREE=$(df -h / | awk 'NR == 2 {print $4}')
+FB_SZ=$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null || echo "")
+if [ -n "$FB_SZ" ]; then
+  FB_W=${FB_SZ%,*}; FB_H=${FB_SZ#*,}
+  FB_SC=1; [ "$FB_W" -ge 3200 ] && FB_SC=1.333333
+  DISP_STR="${FB_W}x${FB_H} @ 120Hz KMS (scale ${FB_SC})"
+else
+  DISP_STR="serial"
+fi
+DNS_STR=$(awk '$1 == "nameserver" {printf "%s%s", (n++ ? ", " : ""), $2}' /proc/net/pnp 2>/dev/null || true)
+printf '\033[1;36m=== Ferrite OS %s ===\033[0m\n' "$(uname -r)"
+printf '  Root: %s (%s free)  |  Display: %s  |  DNS: %s\n\n' "$ROOT_DEV" "$ROOT_FREE" "$DISP_STR" "${DNS_STR:-pending}"
+if [ -r /etc/motd ]; then
+  cat /etc/motd
+else
+  echo "Type 'desktop' for Sway."
+fi
 DEF_LINE=$(awk -F: '$3 == 1000 {print $1 ":" $6; exit}' /etc/passwd 2>/dev/null || true)
 if [ -n "$DEF_LINE" ] && command -v chroot >/dev/null 2>&1; then
   DEF_USER=${DEF_LINE%%:*}

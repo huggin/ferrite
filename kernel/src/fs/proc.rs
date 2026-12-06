@@ -336,8 +336,13 @@ fn pid_status(pid: i32) -> KResult<Vec<u8>> {
             else if acts[i].handler > 1 { sig_cgt |= 1u64 << i; }
         }
     }
-    Ok(format!("Name:\t{}\nUmask:\t0022\nState:\t{}\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t0\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t\nVmSize:\t{:8} kB\nVmRSS:\t{:8} kB\nThreads:\t{}\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t0000000000000000\nCapPrm:\t000001ffffffffff\nCapEff:\t000001ffffffffff\nCapBnd:\t000001ffffffffff\nCpus_allowed:\t1\nCpus_allowed_list:\t0\nvoluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n",
-        comm, st, pid, pid, p.ppid(), c.uid, c.euid, c.suid, c.euid, c.gid, c.egid, c.sgid, c.egid, vsize_kb, rss_kb, p.inner.lock().threads.len().max(1), pend,
+    let (nthreads, groups_str) = {
+        let pi = p.inner.lock();
+        let gs: Vec<String> = pi.groups.iter().map(|g| format!("{}", g)).collect();
+        (pi.threads.len().max(1), gs.join(" "))
+    };
+    Ok(format!("Name:\t{}\nUmask:\t0022\nState:\t{}\nTgid:\t{}\nNgid:\t0\nPid:\t{}\nPPid:\t{}\nTracerPid:\t0\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t{}\nVmSize:\t{:8} kB\nVmRSS:\t{:8} kB\nThreads:\t{}\nSigPnd:\t{:016x}\nShdPnd:\t{:016x}\nSigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\nCapInh:\t0000000000000000\nCapPrm:\t000001ffffffffff\nCapEff:\t000001ffffffffff\nCapBnd:\t000001ffffffffff\nCpus_allowed:\t1\nCpus_allowed_list:\t0\nvoluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n",
+        comm, st, pid, pid, p.ppid(), c.uid, c.euid, c.suid, c.euid, c.gid, c.egid, c.sgid, c.egid, groups_str, vsize_kb, rss_kb, nthreads, pend,
         p.shared_pending.load(core::sync::atomic::Ordering::Relaxed), mask, sig_ign, sig_cgt).into_bytes())
 }
 

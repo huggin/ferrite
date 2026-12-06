@@ -101,7 +101,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     sysfs::init();
     pci::sysfs(&sysfs::root());
     fb::sysfs();
-    drm::init();
+    drm::init(bi.cmdline);
     console::port80(0x50);
     nv_rs::probe();
     nvme::init();

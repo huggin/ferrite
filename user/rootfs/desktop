@@ -3,11 +3,22 @@
 # (the kernel's KMS driver on the firmware framebuffer) with its CPU renderer
 # (pixman); inputbridge (started from the Sway config) feeds it the USB keyboard
 # and mouse. Super+Shift+E exits back to the text console.
+# Overrides: FERRITE_MODE=WxH@120Hz  FERRITE_HZ=120  FERRITE_SCALE=1.333333
 set -e
-W=$(cut -d, -f1 /sys/class/graphics/fb0/virtual_size)
+SIZE=$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null || echo 1280,800)
+W=${SIZE%,*}
+H=${SIZE#*,}
 export XDG_RUNTIME_DIR=/run/user/$(id -u) XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=sway
 mkdir -p -m 700 "$XDG_RUNTIME_DIR"
-SCALE=1; [ "$W" -ge 3200 ] && SCALE=2
-printf 'output * scale %s\n' "$SCALE" > /tmp/sway-output.conf
+if [ -n "${FERRITE_SCALE:-}" ]; then
+  SCALE="$FERRITE_SCALE"
+elif [ "$W" -ge 3200 ]; then
+  SCALE=1.333333
+else
+  SCALE=1
+fi
+HZ=${FERRITE_HZ:-120}
+MODE=${FERRITE_MODE:-${W}x${H}@${HZ}Hz}
+printf 'output * mode %s scale %s\n' "$MODE" "$SCALE" > "$XDG_RUNTIME_DIR/sway-output.conf"
 export WLR_BACKENDS=drm WLR_DRM_DEVICES=/dev/dri/card0 WLR_RENDERER=pixman LIBSEAT_BACKEND=noop
 exec sway "$@" 2>"$XDG_RUNTIME_DIR/sway.log"

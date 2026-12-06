@@ -33,6 +33,7 @@ if [ -z "$FILES_ONLY" ]; then
   sudo gpgconf --homedir "$D/etc/pacman.d/gnupg" --kill all  # pacman-key's agent holds the mount
 fi
 sudo install -m 755 user/rootfs/init "$D/init"
+sudo install -m 644 user/rootfs/motd "$D/etc/motd"
 sudo install -m 755 user/rootfs/desktop user/rootfs/ferrite-status user/inputbridge/inputbridge "$D/usr/local/bin/"
 sudo install -D -m 644 user/rootfs/zshrc "$D/root/.zshrc"
 # system-wide, so every user gets the current version (per-user copies would go stale)

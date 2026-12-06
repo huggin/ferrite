@@ -1,9 +1,11 @@
 //! DRM/KMS on the firmware framebuffer (`/dev/dri/card0`, char major 226),
 //! what Linux's `simpledrm` offers: one CRTC, primary plane, encoder and
-//! connector with the boot mode, dumb buffers, PRIME export/import, the legacy
-//! modeset/page-flip ioctls and flip-complete events at 60 Hz. A flip copies
-//! the buffer into the framebuffer. Compositors (wlroots, Smithay) drive it
-//! like any KMS device; a GPU driver's display engine can later take its place.
+//! connector with native + sub-resolution modes at 120 Hz and 60 Hz, dumb
+//! buffers, PRIME export/import, legacy modeset/mode-switching/page-flip
+//! ioctls and flip-complete events paced to the active mode's refresh rate.
+//! A flip copies the buffer into the framebuffer (centered when smaller than
+//! the hardware scanout). Compositors (wlroots, Smithay) drive it like any
+//! KMS device; a GPU driver's display engine can later take its place.
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
 use alloc::sync::{Arc, Weak};
@@ -46,7 +48,20 @@ const PROPS: [Prop; 5] = [
 ];
 const XR24: u32 = 0x3432_5258;
 const AR24: u32 = 0x3432_5241;
-const FRAME_NS: u64 = 16_666_667; // 60 Hz
+const DEFAULT_HZ: u32 = 120;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Mode { w: u32, h: u32, hz: u32, preferred: bool }
+impl Mode {
+    fn frame_ns(self) -> u64 { 1_000_000_000u64 / self.hz.max(1) as u64 }
+}
+
+/// Standard modes offered alongside the native scanout mode when they fit
+/// inside the hardware framebuffer (centered on mode switch).
+const STD_MODES: [(u32, u32); 11] = [
+    (7680, 2160), (5120, 2160), (5120, 1440), (3840, 2160), (3840, 1080),
+    (2560, 1440), (2560, 1080), (1920, 1080), (1280, 800), (1280, 720), (1024, 768),
+];
 
 /// A dumb buffer: zeroed pages, mapped by user space and copied out on flip.
 struct Bo { pages: Vec<usize>, size: usize, id: u64 }
@@ -86,6 +101,7 @@ struct Kms {
     fbs: BTreeMap<u32, Arc<Fb>>,
     next_fb: u32,
     scanout: Option<Arc<Fb>>,
+    cur_mode: Mode,
     active: bool,
     flip_pending: bool,
     dpms: u64,
@@ -93,7 +109,7 @@ struct Kms {
     next_blob: u32,
     magics: BTreeMap<u32, u64>, // magic -> file ino
 }
-struct Dev { w: u32, h: u32, master: AtomicU64, kms: SpinLock<Kms> }
+struct Dev { w: u32, h: u32, modes: Vec<Mode>, master: AtomicU64, kms: SpinLock<Kms> }
 static DEV: crate::sync::Once<Dev> = crate::sync::Once::new();
 
 /// Flip-complete events of one open file; the vblank timer holds it weakly.
@@ -108,18 +124,47 @@ struct DrmFile {
 
 fn dev() -> &'static Dev { DEV.get() }
 
-fn mode_info(w: u32, h: u32) -> [u8; 68] {
-    let mut m = [0u8; 68];
-    let clock = (w as u64 * h as u64 * 60 / 1000) as u32;
-    put32(&mut m, 0, clock);
-    for (i, v) in [w, w, w, w, 0, h, h, h, h, 0].iter().enumerate() {
-        m[4 + i * 2..6 + i * 2].copy_from_slice(&(*v as u16).to_ne_bytes());
+fn mode_info(m: Mode) -> [u8; 68] {
+    let mut out = [0u8; 68];
+    let clock = ((m.w as u64 * m.h as u64 * m.hz as u64 + 500) / 1000) as u32;
+    put32(&mut out, 0, clock);
+    for (i, v) in [m.w, m.w, m.w, m.w, 0, m.h, m.h, m.h, m.h, 0].iter().enumerate() {
+        out[4 + i * 2..6 + i * 2].copy_from_slice(&(*v as u16).to_ne_bytes());
     }
-    put32(&mut m, 24, 60);
-    put32(&mut m, 32, (1 << 3) | (1 << 6)); // PREFERRED | DRIVER
-    let name = format!("{}x{}", w, h);
-    m[36..36 + name.len().min(31)].copy_from_slice(&name.as_bytes()[..name.len().min(31)]);
-    m
+    put32(&mut out, 24, m.hz);
+    let ty = (1 << 6) | if m.preferred { 1 << 3 } else { 0 }; // DRIVER | [PREFERRED]
+    put32(&mut out, 32, ty);
+    let name = format!("{}x{}", m.w, m.h);
+    out[36..36 + name.len().min(31)].copy_from_slice(&name.as_bytes()[..name.len().min(31)]);
+    out
+}
+
+fn parse_pref_hz(cmdline: &str) -> u32 {
+    cmdline.split_ascii_whitespace()
+        .find_map(|t| t.strip_prefix("drm.hz="))
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|&hz| (30..=240).contains(&hz))
+        .unwrap_or(DEFAULT_HZ)
+}
+
+fn build_modes(w: u32, h: u32, pref_hz: u32) -> Vec<Mode> {
+    let mut rates = Vec::new();
+    rates.push(pref_hz);
+    for r in [120, 60] {
+        if !rates.contains(&r) { rates.push(r); }
+    }
+    let mut modes = Vec::new();
+    for (i, &hz) in rates.iter().enumerate() {
+        modes.push(Mode { w, h, hz, preferred: i == 0 });
+    }
+    for &(mw, mh) in &STD_MODES {
+        if mw <= w && mh <= h && (mw, mh) != (w, h) {
+            for &hz in &rates {
+                modes.push(Mode { w: mw, h: mh, hz, preferred: false });
+            }
+        }
+    }
+    modes
 }
 
 fn g32(b: &[u8], o: usize) -> u32 { u32::from_ne_bytes(b[o..o + 4].try_into().unwrap()) }
@@ -147,13 +192,24 @@ fn obj_props(obj: u32) -> KResult<Vec<(u32, u64)>> {
     })
 }
 
-/// Copy `fb` into the framebuffer (the whole visible rectangle).
-fn present(fb: &Fb) {
+/// Clear the entire hardware framebuffer to black (used on mode/viewport change).
+fn clear_scanout() {
     let Some((va, sw, sh, stride)) = crate::fb::scanout() else { return };
-    let (w, h) = (fb.w.min(sw) as usize, fb.h.min(sh) as usize);
+    for y in 0..sh as usize {
+        unsafe { core::ptr::write_bytes((va + (y * stride as usize) as u64) as *mut u8, 0, sw as usize * 4) };
+    }
+}
+
+/// Copy `fb` into the framebuffer, centered if `mode` is smaller than the hardware scanout.
+fn present(fb: &Fb, mode: Mode) {
+    let Some((va, sw, sh, stride)) = crate::fb::scanout() else { return };
+    let (w, h) = (fb.w.min(mode.w).min(sw) as usize, fb.h.min(mode.h).min(sh) as usize);
+    let ox = (sw as usize).saturating_sub(w) / 2;
+    let oy = (sh as usize).saturating_sub(h) / 2;
     for y in 0..h {
         // add_fb checked that every row lies inside the buffer
-        unsafe { fb.bo.copy_out(fb.offset as usize + y * fb.pitch as usize, (va + (y * stride as usize) as u64) as *mut u8, w * 4) };
+        let dst = (va + ((oy + y) * stride as usize + ox * 4) as u64) as *mut u8;
+        unsafe { fb.bo.copy_out(fb.offset as usize + y * fb.pitch as usize, dst, w * 4) };
     }
 }
 
@@ -184,10 +240,10 @@ impl DrmFile {
         k.fbs.remove(&id);
         Ok(())
     }
-    /// Queue a flip-complete event for the next 60 Hz tick.
-    fn queue_flip_event(&self, user_data: u64) {
+    /// Queue a flip-complete event for the next refresh tick at `frame_ns`.
+    fn queue_flip_event(&self, user_data: u64, frame_ns: u64) {
         let now = crate::time::now();
-        let at = (now / FRAME_NS + 1) * FRAME_NS;
+        let at = (now / frame_ns + 1) * frame_ns;
         let q = Arc::downgrade(&self.ev);
         crate::time::add_timer(at, alloc::boxed::Box::new(move || {
             dev().kms.lock().flip_pending = false;
@@ -198,7 +254,7 @@ impl DrmFile {
             put64(&mut e, 8, user_data);
             put32(&mut e, 16, (at / 1_000_000_000) as u32);
             put32(&mut e, 20, ((at % 1_000_000_000) / 1000) as u32);
-            put32(&mut e, 24, (at / FRAME_NS) as u32);
+            put32(&mut e, 24, (at / frame_ns) as u32);
             put32(&mut e, 28, CRTC);
             q.q.lock().push_back(e);
             q.wq.wake_all();
@@ -222,7 +278,7 @@ impl DrmFile {
                 put32(b, 16, k.scanout.as_ref().filter(|_| k.active).map(|x| x.id).unwrap_or(0));
                 put32(b, 20, 0); put32(b, 24, 0); put32(b, 28, 0);
                 put32(b, 32, k.active as u32);
-                b[36..104].copy_from_slice(&if k.active { mode_info(d.w, d.h) } else { [0; 68] });
+                b[36..104].copy_from_slice(&if k.active { mode_info(k.cur_mode) } else { [0; 68] });
             }
             0xA2 => { // SETCRTC
                 if !self.is_master() { return Err(EACCES) }
@@ -235,16 +291,43 @@ impl DrmFile {
                     return Ok(0);
                 }
                 let mode = &b[36..104];
-                if u16::from_ne_bytes([mode[4], mode[5]]) as u32 != d.w || u16::from_ne_bytes([mode[14], mode[15]]) as u32 != d.h { return Err(EINVAL) }
-                let fb = {
+                let mw = u16::from_ne_bytes([mode[4], mode[5]]) as u32;
+                let mh = u16::from_ne_bytes([mode[14], mode[15]]) as u32;
+                if mw == 0 || mh == 0 || mw > d.w || mh > d.h { return Err(EINVAL) }
+                let clock = g32(mode, 0);
+                let htotal = u16::from_ne_bytes([mode[10], mode[11]]) as u32;
+                let vtotal = u16::from_ne_bytes([mode[20], mode[21]]) as u32;
+                let vrefresh = g32(mode, 24);
+                let calc_hz = if clock > 0 && htotal > 0 && vtotal > 0 {
+                    let px = htotal as u64 * vtotal as u64;
+                    ((clock as u64 * 1000 + px / 2) / px) as u32
+                } else { 0 };
+                let hz = if (30..=240).contains(&calc_hz) {
+                    calc_hz
+                } else if (30..=240).contains(&vrefresh) {
+                    vrefresh
+                } else {
+                    d.modes[0].hz
+                };
+                let new_mode = d.modes.iter().copied()
+                    .find(|m| m.w == mw && m.h == mh && m.hz == hz)
+                    .unwrap_or(Mode { w: mw, h: mh, hz, preferred: false });
+                let (fb, need_clear, changed) = {
                     let mut k = d.kms.lock();
                     let fb = if fb_id == u32::MAX { k.scanout.clone().ok_or(EINVAL)? } else { k.fbs.get(&fb_id).cloned().ok_or(ENOENT)? };
+                    let need_clear = !k.active || k.cur_mode.w != new_mode.w || k.cur_mode.h != new_mode.h;
+                    let changed = !k.active || k.cur_mode != new_mode;
+                    k.cur_mode = new_mode;
                     k.scanout = Some(fb.clone());
                     k.active = true;
-                    fb
+                    (fb, need_clear, changed)
                 };
+                if changed {
+                    crate::println!("drm: mode set {}x{}@{}Hz", new_mode.w, new_mode.h, new_mode.hz);
+                }
                 crate::fb::fbcon_set_text(false);
-                present(&fb);
+                if need_clear { clear_scanout(); }
+                present(&fb, new_mode);
             }
             0xA3 | 0xBB => { // CURSOR / CURSOR2: no cursor plane; "off" and moves are no-ops
                 if g32(b, 4) != CRTC { return Err(ENOENT) }
@@ -260,8 +343,12 @@ impl DrmFile {
             0xA7 => { // GETCONNECTOR
                 if g32(b, 48) != CONNECTOR { return Err(ENOENT) }
                 put_ids(b, 0, 40, &[ENCODER])?;
-                if g32(b, 32) >= 1 { uaccess::copy_to_user(g64(b, 8), &mode_info(d.w, d.h))?; }
-                put32(b, 32, 1);
+                if g32(b, 32) as usize >= d.modes.len() && !d.modes.is_empty() {
+                    let mut raw = Vec::with_capacity(d.modes.len() * 68);
+                    for &m in &d.modes { raw.extend_from_slice(&mode_info(m)); }
+                    uaccess::copy_to_user(g64(b, 8), &raw)?;
+                }
+                put32(b, 32, d.modes.len() as u32);
                 let props = obj_props(CONNECTOR)?;
                 if g32(b, 36) as usize >= props.len() {
                     let ids: Vec<u8> = props.iter().flat_map(|p| p.0.to_ne_bytes()).collect();
@@ -327,23 +414,24 @@ impl DrmFile {
                 let (crtc, fb_id, flags, user_data) = (g32(b, 0), g32(b, 4), g32(b, 8), g64(b, 16));
                 if crtc != CRTC { return Err(ENOENT) }
                 if flags & !1 != 0 { return Err(EINVAL) }
-                let fb = {
+                let (fb, mode) = {
                     let mut k = d.kms.lock();
                     if !k.active { return Err(EINVAL) }
                     if k.flip_pending { return Err(EBUSY) }
                     let fb = k.fbs.get(&fb_id).cloned().ok_or(ENOENT)?;
                     k.scanout = Some(fb.clone());
                     k.flip_pending = flags & 1 != 0;
-                    fb
+                    (fb, k.cur_mode)
                 };
-                present(&fb);
-                if flags & 1 != 0 { self.queue_flip_event(user_data) }
+                present(&fb, mode);
+                if flags & 1 != 0 { self.queue_flip_event(user_data, mode.frame_ns()) }
             }
             0xB1 => { // DIRTYFB
                 let k = d.kms.lock();
                 let fb = k.scanout.clone().filter(|s| s.id == g32(b, 0) && k.active);
+                let mode = k.cur_mode;
                 drop(k);
-                if let Some(fb) = fb { present(&fb) }
+                if let Some(fb) = fb { present(&fb, mode) }
             }
             0xB2 => { // CREATE_DUMB
                 let (h, w, bpp) = (g32(b, 0), g32(b, 4), g32(b, 8));
@@ -560,13 +648,17 @@ fn open_card(rdev: u64) -> KResult<Arc<dyn Inode>> {
 /// Register card0 over the firmware framebuffer: /dev/dri/card0 and its sysfs
 /// entries (/sys/class/drm/card0, /sys/dev/char/226:0), under the boot VGA
 /// PCI device when there is one, the way libdrm and libudev look for them.
-pub fn init() {
+pub fn init(cmdline: &str) {
     let Some((_, w, h, _)) = crate::fb::scanout() else { return };
+    let pref_hz = parse_pref_hz(cmdline);
+    let modes = build_modes(w, h, pref_hz);
+    let cur_mode = modes[0];
+    let nmodes = modes.len();
     DEV.set(Dev {
-        w, h,
+        w, h, modes,
         master: AtomicU64::new(0),
         kms: SpinLock::new(Kms {
-            fbs: BTreeMap::new(), next_fb: 100, scanout: None, active: false, flip_pending: false, dpms: 0,
+            fbs: BTreeMap::new(), next_fb: 100, scanout: None, cur_mode, active: false, flip_pending: false, dpms: 0,
             blobs: BTreeMap::new(), next_blob: 200, magics: BTreeMap::new(),
         }),
     });
@@ -581,5 +673,5 @@ pub fn init() {
     let _ = card.symlink(b"device", format!("../../../{pname}").as_bytes());
     let _ = crate::sysfs::mkdirs("class/drm").symlink(b"card0", format!("../../{parent}/drm/card0").as_bytes());
     let _ = crate::sysfs::mkdirs("dev/char").symlink(b"226:0", format!("../../{parent}/drm/card0").as_bytes());
-    crate::println!("drm: /dev/dri/card0 -> simpledrm {}x{} on {}", w, h, pname);
+    crate::println!("drm: /dev/dri/card0 -> simpledrm {}x{}@{}Hz ({} modes) on {}", w, h, pref_hz, nmodes, pname);
 }
