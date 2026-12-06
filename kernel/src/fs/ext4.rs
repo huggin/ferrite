@@ -3053,6 +3053,42 @@ impl Inode for Ext4Inode {
         Ok(())
     }
 
+    fn get_cached_pages(&self, start_idx: u64, req_off: usize, out: &mut [usize]) -> usize {
+        let _ps = crate::prof::span(crate::prof::P::Ext4GetPage);
+        let pages = self.pages.read();
+        if pages.is_empty() {
+            return 0;
+        }
+        if out.len() == 1 {
+            return if let Some(&pfn) = pages.get(&start_idx) {
+                frame::get(pfn);
+                out[0] = pfn;
+                1
+            } else {
+                0
+            };
+        }
+        let end_idx = start_idx.saturating_add(out.len() as u64);
+        let mut count = 0usize;
+        for (&idx, &pfn) in pages.range(start_idx..end_idx) {
+            out[(idx - start_idx) as usize] = pfn;
+            count += 1;
+        }
+        if out[req_off] == 0 {
+            // Faulting page is not cached: clear scratch slots without taking any frame refs.
+            if count > 0 {
+                out.fill(0);
+            }
+            return 0;
+        }
+        for &pfn in out.iter() {
+            if pfn != 0 {
+                frame::get(pfn);
+            }
+        }
+        count
+    }
+
     fn get_page(&self, idx: u64) -> KResult<usize> {
         let _ps = crate::prof::span(crate::prof::P::Ext4GetPage);
         if let Some(&pfn) = self.pages.read().get(&idx) {

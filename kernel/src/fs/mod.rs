@@ -152,6 +152,13 @@ pub trait Inode: Send + Sync + Any {
     fn seekable(&self) -> bool { true }
     /// Page frame backing file page `idx` (with a reference taken), for mmap.
     fn get_page(&self, idx: u64) -> KResult<usize> { Err(ENODEV) }
+    /// Non-blocking, non-allocating batch lookup of already-cached RAM page frames
+    /// for file pages `[start_idx .. start_idx + out.len()]`.
+    /// Only populates `out` if `start_idx + req_off` is currently resident in cache;
+    /// otherwise returns `0` without taking any frame references. For each cached
+    /// slot `i`, takes a frame reference (`frame::get`) and writes `out[i] = pfn`,
+    /// leaving uncached/out-of-bounds slots as `0`. Must NOT sleep or acquire `Mm`.
+    fn get_cached_pages(&self, _start_idx: u64, _req_off: usize, _out: &mut [usize]) -> usize { 0 }
     /// Flush dirty `MAP_SHARED` page-cache pages `(page_idx, pfn)` back to storage.
     /// No-op for RAM-backed filesystems (`tmpfs`, devices).
     fn writeback_pages(&self, _pages: &[(u64, usize)]) -> KResult<()> { Ok(()) }

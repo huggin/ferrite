@@ -562,13 +562,12 @@ impl Mm {
     /// On SMP, allocates & zeroes 2 MiB THP / 4 KiB anon pages and copies COW
     /// pages OUTSIDE `Mm::inner` so multiple threads in the same address space
     /// zero/copy memory in parallel instead of serializing behind `Mm::inner`.
-    /// Atomically install `new_pte` into an empty leaf PTE slot while holding only
-    /// shared `self.inner.read()`, allocating missing intermediate L3/L2/L1 page
-    /// tables lock-freely via `AtomicU64::compare_exchange(0, ...)`.
+    /// Walk (or lock-freely allocate via `compare_exchange`) intermediate L3/L2/L1
+    /// page tables for `page` while holding only shared `self.inner.read()`.
     /// Safe because all page-table teardown/splitting paths (`munmap`, `mprotect`,
     /// `fork`, `Mm::drop`, THP-split `dontneed`) take `inner.write()`.
     #[inline]
-    fn try_install_pte_shared(&self, page: u64, new_pte: u64) -> bool {
+    fn ensure_l1_shared(&self, page: u64) -> Option<&'static mut [u64]> {
         let mut cur_pa = self.pml4;
         for level in [3u32, 2, 1] {
             let t = table(cur_pa);
@@ -576,7 +575,7 @@ impl Mm {
             let slot = unsafe { &*(t.as_ptr().add(idx) as *const AtomicU64) };
             let mut e = slot.load(Ordering::Acquire);
             if e & P == 0 {
-                let Some(np) = frame::alloc_zeroed() else { return false };
+                let np = frame::alloc_zeroed()?;
                 let entry = ((np as u64) << 12) | P | W | U;
                 match slot.compare_exchange(0, entry, Ordering::AcqRel, Ordering::Acquire) {
                     Ok(_) => e = entry,
@@ -586,12 +585,63 @@ impl Mm {
                     }
                 }
             }
-            if e & P == 0 || e & PS != 0 { return false }
+            if e & P == 0 || e & PS != 0 { return None }
             cur_pa = e & ADDR_MASK;
         }
-        let pt = table(cur_pa);
+        Some(table(cur_pa))
+    }
+
+    /// Atomically install `new_pte` into an empty leaf PTE slot while holding only
+    /// shared `self.inner.read()`.
+    #[inline]
+    fn try_install_pte_shared(&self, page: u64, new_pte: u64) -> bool {
+        let Some(pt) = self.ensure_l1_shared(page) else { return false };
         let slot = unsafe { &*(pt.as_ptr().add(((page >> 12) & 511) as usize) as *const AtomicU64) };
         slot.compare_exchange(0, new_pte, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+    }
+
+    /// Install a batch of already-referenced file page-cache frames `[win_start ..]`
+    /// into a single L1 page table under shared `self.inner.read()`.
+    /// `win_start` and `win_start + pfns.len()*4096` must lie in the same 2 MiB L1
+    /// page table. Releases any frame whose PTE slot was already populated (or all
+    /// frames on failure). Returns `true` if `fault_slot` is now mapped (`P` set).
+    #[inline]
+    fn install_file_pages_shared(
+        &self,
+        win_start: u64,
+        pfns: &[usize],
+        fault_slot: usize,
+        pte_fl: u64,
+    ) -> bool {
+        let Some(pt) = self.ensure_l1_shared(win_start) else {
+            for &pfn in pfns {
+                if pfn != 0 { frame::put(pfn); }
+            }
+            return false;
+        };
+        let base_idx = ((win_start >> 12) & 511) as usize;
+        let mut fault_ok = false;
+        let mut extra = 0u64;
+        for (i, &pfn) in pfns.iter().enumerate() {
+            if pfn == 0 { continue; }
+            let slot = unsafe { &*(pt.as_ptr().add(base_idx + i) as *const AtomicU64) };
+            let new_pte = ((pfn as u64) << 12) | pte_fl;
+            match slot.compare_exchange(0, new_pte, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => {
+                    if i == fault_slot { fault_ok = true; } else { extra += 1; }
+                }
+                Err(existing) => {
+                    frame::put(pfn);
+                    if i == fault_slot && (existing & P) != 0 {
+                        fault_ok = true;
+                    }
+                }
+            }
+        }
+        if extra > 0 {
+            crate::prof::add(crate::prof::P::FaultAround, extra);
+        }
+        fault_ok
     }
 
     pub fn fault(&self, addr: u64, write: bool, exec: bool) -> KResult<()> {
@@ -661,6 +711,40 @@ impl Mm {
                     }
                 } else if let Some(ref f) = vma.file {
                     let idx = vma.pgoff + (page - vma.start) / 4096;
+                    // Fast lock-retaining path for warm RAM page-cache hits (ext4, tmpfs):
+                    // avoids dropping Mm::inner.read(), cloning Arc<dyn Inode>, and re-walking
+                    // the VMA tree, and performs Linux-style 64 KiB read/exec fault-around in
+                    // the same L1 page table.
+                    const FAULT_AROUND_PAGES: usize = 16;
+                    const FAULT_AROUND_BYTES: u64 = (FAULT_AROUND_PAGES as u64) * 4096;
+                    if !write {
+                        let aligned = page & !(FAULT_AROUND_BYTES - 1);
+                        let win_start = aligned.max(vma.start);
+                        let win_end = (aligned + FAULT_AROUND_BYTES).min(vma.end);
+                        let win_pages = ((win_end - win_start) / 4096) as usize;
+                        let fault_slot = ((page - win_start) / 4096) as usize;
+                        let win_idx = vma.pgoff + (win_start - vma.start) / 4096;
+                        let mut pfns = [0usize; FAULT_AROUND_PAGES];
+                        if f.get_cached_pages(win_idx, fault_slot, &mut pfns[..win_pages]) > 0 {
+                            let pte_fl = if vma.shared() {
+                                pte_flags(vma.prot, true) & !D
+                            } else {
+                                pte_flags(vma.prot, false)
+                            };
+                            if self.install_file_pages_shared(win_start, &pfns[..win_pages], fault_slot, pte_fl) {
+                                return Some(Ok(()));
+                            }
+                        }
+                    } else if vma.shared() {
+                        // Single-page warm cache hit for shared writable mappings (no neighbor dirtying).
+                        let mut one = [0usize; 1];
+                        if f.get_cached_pages(idx, 0, &mut one) > 0 {
+                            let pte_fl = pte_flags(vma.prot, true) | D;
+                            if self.install_file_pages_shared(page, &one, 0, pte_fl) {
+                                return Some(Ok(()));
+                            }
+                        }
+                    }
                     if f.mmio_page(idx).is_some() {
                         None
                     } else {
@@ -724,6 +808,37 @@ impl Mm {
                                 ((prepared.0 as u64) << 12) | pte_flags(vma.prot, false) | cache
                             };
                             if self.try_install_pte_shared(page, new) {
+                                // Cold read/exec fault just ran ext4 256 KiB readahead into page cache:
+                                // opportunistically map cached neighbors in the same 64 KiB window.
+                                if !write && cache == 0 {
+                                    const FAULT_AROUND_PAGES: usize = 16;
+                                    const FAULT_AROUND_BYTES: u64 = (FAULT_AROUND_PAGES as u64) * 4096;
+                                    let aligned = page & !(FAULT_AROUND_BYTES - 1);
+                                    let win_start = aligned.max(vma.start);
+                                    let win_end = (aligned + FAULT_AROUND_BYTES).min(vma.end);
+                                    let win_pages = ((win_end - win_start) / 4096) as usize;
+                                    if win_pages > 1 {
+                                        let fault_slot = ((page - win_start) / 4096) as usize;
+                                        let win_idx = vma.pgoff + (win_start - vma.start) / 4096;
+                                        let mut pfns = [0usize; FAULT_AROUND_PAGES];
+                                        if file.get_cached_pages(win_idx, fault_slot, &mut pfns[..win_pages]) > 1 {
+                                            if pfns[fault_slot] != 0 {
+                                                frame::put(pfns[fault_slot]);
+                                                pfns[fault_slot] = 0;
+                                            }
+                                            let pte_fl = if vma.shared() {
+                                                pte_flags(vma.prot, true) & !D
+                                            } else {
+                                                pte_flags(vma.prot, false)
+                                            };
+                                            let _ = self.install_file_pages_shared(win_start, &pfns[..win_pages], fault_slot, pte_fl);
+                                        } else {
+                                            for &p in &pfns[..win_pages] {
+                                                if p != 0 { frame::put(p); }
+                                            }
+                                        }
+                                    }
+                                }
                                 return Some(Ok(()));
                             }
                         }

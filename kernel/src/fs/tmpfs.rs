@@ -238,6 +238,30 @@ impl Inode for TmpFile {
         Ok(())
     }
 
+    fn get_cached_pages(&self, start_idx: u64, req_off: usize, out: &mut [usize]) -> usize {
+        let d = self.data.read();
+        if d.size == 0 {
+            return 0;
+        }
+        let max_pages = d.size.div_ceil(4096) as usize;
+        let Ok(s) = usize::try_from(start_idx) else { return 0 };
+        let Some(req) = s.checked_add(req_off) else { return 0 };
+        if req >= max_pages || d.pages.get(req).copied().unwrap_or(0) == 0 {
+            return 0;
+        }
+        let end = s.saturating_add(out.len()).min(max_pages).min(d.pages.len());
+        let mut count = 0usize;
+        for i in s..end {
+            let pfn = d.pages[i];
+            if pfn != 0 {
+                frame::get(pfn);
+                out[i - s] = pfn;
+                count += 1;
+            }
+        }
+        count
+    }
+
     fn get_page(&self, idx: u64) -> KResult<usize> {
         {
             let d = self.data.read();
