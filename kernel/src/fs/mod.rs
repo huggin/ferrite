@@ -81,6 +81,23 @@ impl IoBuf<'_> {
             IoBuf::U(a, _) => uaccess::copy_to_user_partial(*a + off as u64, src),
         }
     }
+    /// Copy scatter `runs` (summing to `total` bytes) into the buffer at `off` under
+    /// a single `stac`/`clac` without invoking demand-paging (returns `false` on fault).
+    #[inline]
+    pub fn put_runs_nofault(&mut self, off: usize, runs: &[uaccess::CopyRun], total: usize) -> bool {
+        match self {
+            IoBuf::K(b) => {
+                let mut pos = off;
+                for r in runs {
+                    let s = unsafe { core::slice::from_raw_parts(r.src, r.len) };
+                    b[pos..pos + r.len].copy_from_slice(s);
+                    pos += r.len;
+                }
+                true
+            }
+            IoBuf::U(a, _) => uaccess::copy_runs_to_user_nofault(*a + off as u64, runs, total),
+        }
+    }
 }
 impl IoSrc<'_> {
     #[inline] pub fn len(&self) -> usize { match self { IoSrc::K(b) => b.len(), IoSrc::U(_, l) => *l } }

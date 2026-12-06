@@ -2253,11 +2253,12 @@ impl Inode for Ext4Inode {
             return Ok(done);
         }
 
-        // Fast zero-double-copy path: copy directly from cached `BlockBuf`s into `IoBuf`
-        // without allocating/zeroing an intermediate 256 KiB staging buffer.
+        // Fast zero-double-copy path: scan BTreeMap range once, coalesce physically
+        // contiguous runs (up to 1 MiB), and copy straight to user under ONE stac/clac
+        // with zero per-block refcount churn.
         static ZERO_PAGE: [u8; 4096] = [0u8; 4096];
         let bs = self.fs.block_size;
-        let max_io_blks = ((256 * 1024) / bs).max(1) as u32;
+        let max_io_blks = ((1024 * 1024) / bs).max(1) as u32;
         let mut miss_buf: Vec<u8> = Vec::new();
         let mut done = 0usize;
 
@@ -2271,40 +2272,70 @@ impl Inode for Ext4Inode {
                 let want_blks = (rem / bs).min(max_io_blks as usize) as u32;
                 match self.resolve_run_from(flags, &i_block, lblock, want_blks)? {
                     Some((pblk, run)) if run > 1 => {
-                        let nblks = run as usize;
-                        // Grab Arc refs under lock, then copy directly to user outside lock
-                        let mut cached: [Option<BlockBuf>; 64] = [const { None }; 64];
-                        let n_check = nblks.min(64);
-                        let all_hit = {
+                        let n_check = (run as usize).min(256);
+                        let mut runs = [crate::mm::uaccess::CopyRun { src: core::ptr::null(), len: 0 }; 256];
+                        let mut fallback: Vec<BlockBuf> = Vec::new();
+                        enum HitState { Copied, NeedFault, Miss }
+                        let state = {
                             let c = self.fs.cache.read();
-                            let mut ok = true;
-                            for i in 0..n_check {
-                                if let Some(b) = c.map.get(&(pblk + i as u64)) {
-                                    cached[i] = Some(b.clone());
-                                } else {
-                                    ok = false;
+                            let mut expected = pblk;
+                            let end_blk = pblk + n_check as u64;
+                            let mut nruns = 0usize;
+                            let mut prev_pfn = usize::MAX;
+                            for (&k, b) in c.map.range(pblk..end_blk) {
+                                if k != expected {
                                     break;
                                 }
+                                if bs == 4096 && nruns > 0 && b.pfn == prev_pfn.wrapping_add(1) {
+                                    runs[nruns - 1].len += 4096;
+                                } else {
+                                    runs[nruns] = crate::mm::uaccess::CopyRun {
+                                        src: p2v((b.pfn as u64) << 12) as *const u8,
+                                        len: bs,
+                                    };
+                                    nruns += 1;
+                                }
+                                prev_pfn = b.pfn;
+                                expected += 1;
                             }
-                            ok
+                            if expected == end_blk {
+                                if buf.put_runs_nofault(done, &runs[..nruns], n_check * bs) {
+                                    HitState::Copied
+                                } else {
+                                    fallback.reserve(n_check);
+                                    for (_, b) in c.map.range(pblk..end_blk) {
+                                        fallback.push(b.clone());
+                                    }
+                                    HitState::NeedFault
+                                }
+                            } else {
+                                HitState::Miss
+                            }
                         };
-                        if all_hit {
-                            for i in 0..n_check {
-                                let b = cached[i].as_ref().unwrap();
-                                buf.put(done, b)?;
-                                done += bs;
+                        match state {
+                            HitState::Copied => {
+                                done += n_check * bs;
+                                continue;
                             }
-                            continue;
+                            HitState::NeedFault => {
+                                for b in &fallback {
+                                    buf.put(done, b)?;
+                                    done += bs;
+                                }
+                                continue;
+                            }
+                            HitState::Miss => {}
                         }
                         // Cache miss: single contiguous NVMe read + cache insert + direct copy
-                        let bytes = n_check * bs;
+                        let n_miss = n_check.min(((256 * 1024) / bs).max(1));
+                        let bytes = n_miss * bs;
                         if miss_buf.len() < bytes {
                             miss_buf.resize(bytes, 0);
                         }
                         self.fs.read_bytes_raw(pblk * bs as u64, &mut miss_buf[..bytes])?;
-                        self.fs.overlay_dirty_data(pblk, n_check, &mut miss_buf[..bytes]);
-                        let mut bufs: Vec<BlockBuf> = Vec::with_capacity(n_check);
-                        for i in 0..n_check {
+                        self.fs.overlay_dirty_data(pblk, n_miss, &mut miss_buf[..bytes]);
+                        let mut bufs: Vec<BlockBuf> = Vec::with_capacity(n_miss);
+                        for i in 0..n_miss {
                             bufs.push(BlockBuf::from_slice(&miss_buf[i * bs..(i + 1) * bs])?);
                         }
                         {
