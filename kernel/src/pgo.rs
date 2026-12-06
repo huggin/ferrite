@@ -39,9 +39,10 @@ mod imp {
 
     const IPVK_LAST: u64 = 2; // IndirectCallTarget=0, MemOPSize=1, VTableTarget=2
     const DATA_RECORD_BYTES: usize = 72; // LLVM 23 InstrProfData.inc (64-bit)
+    // LLVM 23 IR-level PGO raw version: INSTR_PROF_RAW_VERSION (11) | VARIANT_MASK_IR_PROF (1 << 56)
+    const INSTR_PROF_RAW_VERSION_IR: u64 = 11 | (1u64 << 56);
 
     unsafe extern "C" {
-        static __llvm_profile_raw_version: u64;
         static __llvm_prf_data_start: u8;
         static __llvm_prf_data_end: u8;
         static mut __llvm_prf_cnts_start: u8;
@@ -76,7 +77,7 @@ mod imp {
 
         let num_data = (data_bytes / DATA_RECORD_BYTES) as u64;
         let num_counters = (cnts_bytes / 8) as u64;
-        let version = unsafe { core::ptr::read_volatile(addr_of!(__llvm_profile_raw_version)) };
+        let version = INSTR_PROF_RAW_VERSION_IR;
         let counters_delta = (cnts_start as u64).wrapping_sub(data_start as u64);
         let names_delta = names_start as u64;
         let pad_names = (8 - (names_bytes % 8)) % 8;
