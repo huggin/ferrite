@@ -132,13 +132,7 @@ pub fn clone(f: &TrapFrame, a: CloneArgs) -> KResult<i32> {
     if fl & CLONE_THREAD != 0 && fl & CLONE_SIGHAND == 0 { return Err(EINVAL) }
     if fl & CLONE_SIGHAND != 0 && fl & CLONE_VM == 0 { return Err(EINVAL) }
     let tid = alloc_tid();
-    let mm = if fl & CLONE_VM != 0 {
-        let m = cur.mm();
-        m.inner.enable_percpu();
-        m
-    } else {
-        cur.mm().fork()?
-    };
+    let mm = if fl & CLONE_VM != 0 { cur.mm() } else { cur.mm().fork()? };
     let files = if fl & CLONE_FILES != 0 {
         let f = cur.files();
         f.enable_percpu();
