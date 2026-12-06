@@ -65,7 +65,7 @@ fn mode_to_ft(mode: u32) -> u8 {
 
 const COMPOUND_TX_MAX_BLKS: usize = 512; // auto-commit compound JBD2 tx at 512 dirty metadata blocks (2 MiB)
 const COMPOUND_TX_MAX_NS: u64 = 5_000_000_000; // max 5 s dirty metadata age (matches Linux ext4 commit=5)
-const READAHEAD_PAGES: u32 = 64; // 256 KiB contiguous demand-paging readahead (= NVMe max_io)
+const READAHEAD_PAGES: u32 = 256; // 1 MiB contiguous demand-paging readahead (= NVMe MAX_DMA_BYTES)
 const DENTRY_CACHE_MAX: usize = 4096; // max cached dentries (positive + negative) per directory
 const EXT4_MAX_INIT_EXTENT: u32 = 32768;
 
@@ -1729,6 +1729,66 @@ impl Ext4Fs {
         })
     }
 
+    /// Read an inode-table block with 32 KiB (8-block = 128-inode) contiguous NVMe
+    /// readahead on cold cache miss, amortizing `git`/`cargo` inode storms by up to 8x.
+    fn read_itable_block(&self, blk: u64, itable_end: u64) -> KResult<BlockBuf> {
+        {
+            let tx = self.tx.lock();
+            if tx.op_active {
+                if let Some(b) = tx.op_dirty.get(&blk) {
+                    return BlockBuf::from_slice(b);
+                }
+            }
+            if let Some(b) = tx.pending_dirty.get(&blk) {
+                return BlockBuf::from_slice(b);
+            }
+        }
+        if let Some(b) = self.cache.read().map.get(&blk) {
+            return Ok(b.clone());
+        }
+        if let Some(b) = self.tx.lock().committed_meta.get(&blk) {
+            self.cache_insert(blk, b.clone());
+            return Ok(b.clone());
+        }
+        let dev_bs = self.dev.block_size() as u64;
+        let ra = (itable_end.saturating_sub(blk)).min(8) as usize;
+        if ra > 1 && self.block_size == 4096 && dev_bs > 0 && 4096 % dev_bs == 0 {
+            let _ps = crate::prof::span(crate::prof::P::Ext4ReadMiss);
+            let mut pfns = [0usize; 8];
+            let mut allocated = 0usize;
+            while allocated < ra {
+                match frame::alloc_page() {
+                    Some(p) => { pfns[allocated] = p; allocated += 1; }
+                    None => break,
+                }
+            }
+            if allocated > 0 {
+                if self.dev.read_pages_dma((blk * 4096) / dev_bs, &pfns[..allocated]).is_ok() {
+                    let mut target: Option<BlockBuf> = None;
+                    let mut c = self.cache.write();
+                    for i in 0..allocated {
+                        let b = BlockBuf::from_pfn(pfns[i], 4096);
+                        let bno = blk + i as u64;
+                        if i == 0 {
+                            target = Some(b.clone());
+                        }
+                        if !c.map.contains_key(&bno) {
+                            self.cache_insert_locked(&mut c, bno, b);
+                        }
+                    }
+                    if let Some(t) = target {
+                        return Ok(t);
+                    }
+                } else {
+                    for &p in &pfns[..allocated] {
+                        frame::put(p);
+                    }
+                }
+            }
+        }
+        self.read_block(blk)
+    }
+
     fn load_inode(self: &Arc<Self>, ino: u32) -> KResult<Arc<Ext4Inode>> {
         if ino == 0 || ino > self.inodes_count { return Err(ENOENT); }
         if let Some(cached) = self.inodes.read().get(&ino) {
@@ -1740,7 +1800,8 @@ impl Ext4Fs {
         let byte_off = gd.inode_table * self.block_size as u64 + idx * self.inode_size as u64;
         let blk = byte_off / self.block_size as u64;
         let off = (byte_off % self.block_size as u64) as usize;
-        let raw = self.read_block(blk)?;
+        let itable_blks = ((self.inodes_per_group as u64) * (self.inode_size as u64)).div_ceil(self.block_size as u64);
+        let raw = self.read_itable_block(blk, gd.inode_table + itable_blks)?;
         if off + 128 > raw.len() { return Err(EIO); }
         let d = &raw[off..off + 128];
 
