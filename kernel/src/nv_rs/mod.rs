@@ -136,6 +136,10 @@ pub fn init() {
             if pci.vendor != NV_VENDOR || (pci.class >> 16) & 0xff != 0x03 { continue }
             let Some(io) = Bar0Io::map(pci) else { continue };
             pci.enable();
+            if crate::pci::boot_vga().as_deref() == Some(pci.name().as_str()) {
+                crate::println!("nv_rs: {}: the firmware framebuffer goes away now; the rest of this log is in /proc/kmsg", pci.name());
+                crate::fb::detach();
+            }
             match gsp::Gsp::boot(io, &gsp::PciFacts::of(pci)) {
                 Ok(g) => dev::add_gpu(Some(alloc::boxed::Box::new(g))),
                 Err(e) => crate::println!("nv_rs: {}: GSP boot failed: {:?}", pci.name(), e),

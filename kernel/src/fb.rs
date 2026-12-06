@@ -129,7 +129,7 @@ impl Inode for FbState {
     fn seekable(&self) -> bool { true }
     fn mmio_page(&self, idx: u64) -> Option<(u64, bool)> {
         let off = idx.checked_mul(4096)?;
-        if (off as usize) < self.size {
+        if (off as usize) < self.size && !DETACHED.load(Ordering::Acquire) {
             // Graphical compositor mmap'ing /dev/fb0 -> pause text fbcon cleanly.
             FBCON_ACTIVE.store(false, Ordering::Release);
             Some((self.phys + off, true)) // PAT write-combining
@@ -138,6 +138,7 @@ impl Inode for FbState {
         }
     }
     fn read_at(&self, off: u64, buf: &mut IoBuf, _file: Option<&File>) -> KResult<usize> {
+        if DETACHED.load(Ordering::Acquire) { return Err(ENXIO) }
         let off = off as usize;
         if off >= self.size { return Ok(0) }
         let n = buf.len().min(self.size - off);
@@ -146,6 +147,7 @@ impl Inode for FbState {
         Ok(n)
     }
     fn write_at(&self, off: u64, src: &IoSrc, _file: Option<&File>) -> KResult<usize> {
+        if DETACHED.load(Ordering::Acquire) { return Err(ENXIO) }
         let off = off as usize;
         if off >= self.size { return Ok(0) }
         let n = src.len().min(self.size - off);
@@ -215,7 +217,19 @@ impl Inode for FbState {
 /// The firmware framebuffer for a DRM driver to present into:
 /// (kernel virtual address, width, height, stride in bytes), XRGB8888.
 pub fn scanout() -> Option<(u64, u32, u32, u32)> {
+    if DETACHED.load(Ordering::Acquire) { return None }
     FB.try_get().map(|f| (f.va, f.width, f.height, f.stride_bytes))
+}
+
+/// A GPU driver is about to take over the device under the firmware
+/// framebuffer (on NVIDIA, GSP-RM reprograms BAR1), so the memory stops being
+/// a screen and writes to it could land in the driver's memory: drop fbcon for
+/// good (console text, KD_TEXT and the panic banner all go through it), and
+/// refuse /dev/fb0 maps and DRM presents from here on.
+pub fn detach() {
+    DETACHED.store(true, Ordering::Release);
+    FBCON_ACTIVE.store(false, Ordering::Release);
+    *FBCON.lock() = None;
 }
 
 /// /sys/class/graphics/fb0/virtual_size ("W,H"), as on Linux.
@@ -262,6 +276,8 @@ impl Cell {
 }
 
 static FBCON_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Set once a GPU driver takes over the device the framebuffer lives on.
+static DETACHED: AtomicBool = AtomicBool::new(false);
 static FBCON: SpinLock<Option<Box<FbCon>>> = SpinLock::new(None);
 
 struct FbCon {

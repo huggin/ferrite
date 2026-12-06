@@ -34,6 +34,8 @@ fi
     ls -la /dev/input 2>/dev/null || true
   } > /var/log/ferrite-boot.log 2>&1
   sync
+  # a test boot entry (the RTX 5090 GSP boot test) only wants this log: power off
+  grep -qw ferrite.poweroff /proc/cmdline && busybox poweroff -f
 ) &
 chmod 0666 /dev/input/event* /dev/ttyS0 /dev/console 2>/dev/null || true
 [ -x /etc/rc.local ] && /etc/rc.local

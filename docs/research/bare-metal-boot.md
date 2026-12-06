@@ -128,6 +128,9 @@ Two systemd-boot entries share the loader:
 |---|---|---|
 | `ferrite` | `cmdline.txt`: `console=tty0 ip=dhcp nvme.rw=PARTUUID=<p5> root=/dev/nvme0n1p5` | p5, persistent |
 | `ferrite (initramfs)` | entry `options`: `console=tty0 ip=dhcp nvme.rw=PARTUUID=<p5>` | the in-memory initramfs, the fallback if the disk root fails to mount |
+| `ferrite: RTX 5090 GSP boot test` | entry `options`: the `cmdline.txt` line plus `nv_rs.boot ferrite.poweroff` | p5; boots the GPU, saves the log, powers off |
+
+**RTX 5090 GSP boot test.** The `/boot` kernel is built with `--features nvdriver`; without `nv_rs.boot` that only probes the GPU read-only. With it, `nv_rs::init` (after the root mounts, before `/init`) first calls `fb::detach()`, which ends every write to the firmware framebuffer (it lives in the 5090's BAR1, which GSP-RM takes over: fbcon, `/dev/fb0` and DRM presents stop), then runs the FSP/GSP-FMC/GSP-RM boot (`nv_rs/gsp.rs`) with the 580.178.04 firmware under p5's `/usr/lib/firmware/nvidia` (extracted from NVIDIA's driver package as in nvdriver-architecture.md, never committed). `/init` writes the kernel log to `/var/log/ferrite-boot.log` and, because of `ferrite.poweroff`, powers off. The screen goes dark at the GSP boot; read the log from Linux afterwards (`debugfs -R 'cat /var/log/ferrite-boot.log' <p5>`). Power the machine off fully before going back to Linux's driver: the 5090 does not recover reliably from a warm reset.
 
 Both were booted end to end in QEMU with OVMF, systemd-boot and the real drive attached with `snapshot=on`. Known issue: `tty` reports "not a tty" on the console because `/dev/ttyS0`'s device and inode numbers differ from the console's; job control and Ctrl-C work.
 
