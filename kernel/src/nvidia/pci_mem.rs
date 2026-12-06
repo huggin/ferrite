@@ -47,9 +47,9 @@ use super::{
 const NV_VENDOR: u16 = 0x10de;
 const NV_VERSION: &str = "620.73.04";
 
-// `nv_state_t::flags` bits (nv.h)
-pub const NV_FLAG_USES_MSI: i32 = 0x40;
-pub const NV_FLAG_USES_MSIX: i32 = 0x800;
+// `nv_state_t::flags` bits (verified directly from nv.h via layout.c)
+pub const NV_FLAG_USES_MSI: i32 = NV_FLAG_USES_MSI_VAL as i32;
+pub const NV_FLAG_USES_MSIX: i32 = NV_FLAG_USES_MSIX_VAL as i32;
 
 unsafe extern "C" {
     fn rm_wait_for_bar_firewall(sp: *mut c_void, domain: u32, bus: u8, device: u8, function: u8, dev_id: u16, subsys_id: u16) -> u8;
@@ -1443,7 +1443,13 @@ pub fn probe_gpus() {
             crate::println!("nvidia: {}: WARNING: no MSI-X/MSI vectors allocated", pci.name());
         }
 
-        crate::println!("nvidia: {}: calling rm_init_adapter (GSP-RM boot)...", pci.name());
+        let req_fw = unsafe { *(nv.add(NV_STATE_REQUEST_FIRMWARE) as *const u8) };
+        let flags_now = d.flags().load(Ordering::Acquire);
+        crate::println!(
+            "nvidia: {}: calling rm_init_adapter (GSP-RM boot, request_fw={}, flags={:#x})...",
+            pci.name(), req_fw, flags_now
+        );
+        dev::add_gpu_early(d);
         crate::persist_log(b"/var/log/ferrite-nvidia.log", "\n[checkpoint] pre-rm_init_adapter\n");
         // Detach UEFI GOP firmware framebuffer right before rm_init_adapter so
         // every pre-adapter log line is visible on fbcon while preventing any
@@ -1459,6 +1465,7 @@ pub fn probe_gpus() {
         );
         if ok == 0 {
             crate::println!("nvidia: {}: rm_init_adapter FAILED", pci.name());
+            dev::remove_gpu(d);
             unsafe {
                 rm_disable_adapter(core::ptr::null_mut(), nv as *mut c_void);
                 rm_shutdown_adapter(core::ptr::null_mut(), nv as *mut c_void);
@@ -1470,7 +1477,7 @@ pub fn probe_gpus() {
 
         let _ = unsafe { rm_get_gpu_uuid_raw(core::ptr::null_mut(), nv as *mut c_void) };
         d.flags().fetch_or(dev::NV_FLAG_INITIALIZED, Ordering::AcqRel);
-        dev::register_gpu(d);
+        dev::publish_gpu(d);
         unsafe { rm_notify_gpu_addition(core::ptr::null_mut(), nv as *mut c_void) };
         crate::println!(
             "nvidia: {}: /dev/nvidia{} READY (gpu_id={:#x})",

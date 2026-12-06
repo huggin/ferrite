@@ -234,7 +234,7 @@ impl Inode for NvModesetFile {
 #[unsafe(no_mangle)] pub extern "C" fn nvkms_debug_force_color_space() -> u32 { 0 }
 #[unsafe(no_mangle)] pub extern "C" fn nvkms_enable_overlay_layers() -> u8 { 1 }
 #[unsafe(no_mangle)] pub extern "C" fn nvkms_opportunistic_flip_sync() -> u8 { 1 }
-#[unsafe(no_mangle)] pub extern "C" fn nvkms_debug_logging() -> u8 { 0 }
+#[unsafe(no_mangle)] pub extern "C" fn nvkms_debug_logging() -> u8 { 1 }
 #[unsafe(no_mangle)] pub extern "C" fn nvkms_extcon_report_hdmi(_state: u8) {}
 #[unsafe(no_mangle)] pub extern "C" fn nvkms_extcon_report_hdmi_audio(_state: u8) {}
 

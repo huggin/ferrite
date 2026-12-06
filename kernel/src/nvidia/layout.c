@@ -44,6 +44,12 @@ int main(void)
     C("NV_STATE_UUID", offsetof(nv_state_t, nv_uuid_cache.uuid));
     C("NV_STATE_VBIOS_VERSION", offsetof(nv_state_t, cached_gpu_info.vbios_version));
 
+    /* nv_state_t::flags bits */
+    C("NV_FLAG_INITIALIZED_VAL", NV_FLAG_INITIALIZED);
+    C("NV_FLAG_CONTROL_VAL", NV_FLAG_CONTROL);
+    C("NV_FLAG_USES_MSI_VAL", NV_FLAG_USES_MSI);
+    C("NV_FLAG_USES_MSIX_VAL", NV_FLAG_USES_MSIX);
+
     /* nv_pci_info_t */
     C("NV_PCI_INFO_SIZE", sizeof(nv_pci_info_t));
     C("NV_PCI_INFO_DOMAIN", offsetof(nv_pci_info_t, domain));

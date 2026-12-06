@@ -27,8 +27,8 @@ pub const NV_MODESET_MINOR: u64 = 254;
 /// nvidia-uvm gets a dynamic major on Linux; 237 is what this host's Linux picked.
 pub const UVM_MAJOR: u64 = 237;
 
-pub const NV_FLAG_INITIALIZED: i32 = 0x1;
-pub const NV_FLAG_CONTROL: i32 = 0x4;
+pub const NV_FLAG_INITIALIZED: i32 = NV_FLAG_INITIALIZED_VAL as i32;
+pub const NV_FLAG_CONTROL: i32 = NV_FLAG_CONTROL_VAL as i32;
 
 const NV_IOCTL_BASE: u32 = 200;
 const NV_ESC_CARD_INFO: u32 = NV_IOCTL_BASE;
@@ -126,8 +126,17 @@ pub fn gpu_id(d: &NvDevice) -> u32 { unsafe { *(d.nv_ptr().add(NV_STATE_GPU_ID) 
 pub fn gpu_count() -> usize { GPUS.lock().len() }
 pub fn gpu_by_index(idx: usize) -> Option<&'static NvDevice> { GPUS.lock().get(idx).copied() }
 
-pub fn register_gpu(d: &'static NvDevice) {
+/// Add GPU to the kernel-side `GPUS` table before `rm_init_adapter` (matching Linux's
+/// `nv_linux_devices` list) so `nv_get_adapter_state` resolves it during RM init.
+pub fn add_gpu_early(d: &'static NvDevice) {
     GPUS.lock().push(d);
+}
+
+pub fn remove_gpu(d: &'static NvDevice) {
+    GPUS.lock().retain(|g| !core::ptr::eq(*g, d));
+}
+
+pub fn publish_gpu(d: &'static NvDevice) {
     let name = format!("nvidia{}", d.minor);
     let _ = crate::fs::dev::mknod(name.as_bytes(), S_IFCHR | 0o666, crate::fs::dev::mkdev(NV_MAJOR, d.minor as u64));
     super::register_gpu_proc(d);
@@ -546,9 +555,7 @@ impl Drop for NvFile {
     fn drop(&mut self) {
         if let Some(dev) = self.dev {
             if TRACE.load(Ordering::Relaxed) { crate::println!("nvidia: close minor {}", dev.minor); }
-            if dev.usage_count.fetch_sub(1, Ordering::AcqRel) == 1 && dev.is_ctl() {
-                dev.flags().fetch_and(!NV_FLAG_INITIALIZED, Ordering::AcqRel);
-            }
+            let _ = dev.usage_count.fetch_sub(1, Ordering::AcqRel);
             unsafe { rm_cleanup_file_private(core::ptr::null_mut(), dev.nv_ptr() as *mut c_void, self.nvfp_ptr()) };
         }
         let ids: Vec<u32> = core::mem::take(&mut *self.attached_gpus.lock());
@@ -617,6 +624,7 @@ fn open_uvm(rdev: u64) -> KResult<Arc<dyn Inode>> {
 
 pub fn init() {
     let d = NvDevice::new(NV_CTL_MINOR as u32, 0, 0, 0);
+    d.flags().fetch_or(NV_FLAG_INITIALIZED | NV_FLAG_CONTROL, Ordering::AcqRel);
     if unsafe { rm_init_event_locks(core::ptr::null_mut(), d.nv_ptr() as *mut c_void) } == 0 { panic!("nvidia: rm_init_event_locks failed") }
     CTL.store(d as *const NvDevice as *mut NvDevice, Ordering::Release);
     use crate::fs::dev::{mkdev, mknod, register_chrdev};
