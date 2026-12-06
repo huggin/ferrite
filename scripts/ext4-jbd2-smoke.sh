@@ -35,7 +35,7 @@ build_initrd() {
   rm -rf "$root"
   mkdir -p "$root"/bin "$root"/proc "$root"/dev "$root"/mnt "$root"/tmp
   cp /usr/bin/busybox "$root"/bin/busybox
-  for a in sh mount umount mkdir touch rm rmdir ln readlink cat echo dd sync poweroff ls cmp hexdump od head tr grep; do
+  for a in sh mount umount mkdir touch rm rmdir mv ln readlink cat echo dd sync poweroff ls cmp hexdump od head tr grep; do
     ln -sf /bin/busybox "$root/bin/$a"
   done
   printf '%s\n' "$script" > "$root"/init
@@ -75,6 +75,19 @@ ln -s /a/very/long/symlink/target/path/that/exceeds/sixty/bytes/for/slow/ext4/sy
 rm /mnt/sub/big
 echo "temp" > /mnt/tmpdel && rm /mnt/tmpdel
 mkdir /mnt/emptydir && rmdir /mnt/emptydir
+# Test rename (same-dir, atomic replace, cross-dir file & directory) and hardlink
+echo "v1" > /mnt/ren_a
+mv /mnt/ren_a /mnt/ren_b
+echo "v2" > /mnt/ren_tmp
+mv /mnt/ren_tmp /mnt/ren_b
+[ "$(cat /mnt/ren_b)" = "v2" ] && ok "rename-replace" || bad "rename-replace"
+ln /mnt/ren_b /mnt/ren_hard
+rm /mnt/ren_b
+[ "$(cat /mnt/ren_hard)" = "v2" ] && ok "hardlink" || bad "hardlink"
+mkdir /mnt/d1 /mnt/d2 /mnt/d1/child
+echo "inside" > /mnt/d1/child/f
+mv /mnt/d1/child /mnt/d2/moved
+[ "$(cat /mnt/d2/moved/f)" = "inside" ] && ok "rename-dir-xdir" || bad "rename-dir-xdir"
 [ "$(cat /mnt/sub/file1)" = "hello-jbd2" ] && ok "readback" || bad "readback"
 [ "$(readlink /mnt/fastlink)" = "sub/file1" ] && ok "fastlink" || bad "fastlink"
 sync

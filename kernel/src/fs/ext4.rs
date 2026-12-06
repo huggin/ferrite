@@ -44,7 +44,24 @@ const EXT4_BG_BLOCK_UNINIT: u16 = 0x0002;
 
 const EXT4_FT_REG_FILE: u8 = 1;
 const EXT4_FT_DIR: u8 = 2;
+const EXT4_FT_CHRDEV: u8 = 3;
+const EXT4_FT_BLKDEV: u8 = 4;
+const EXT4_FT_FIFO: u8 = 5;
+const EXT4_FT_SOCK: u8 = 6;
 const EXT4_FT_SYMLINK: u8 = 7;
+
+fn mode_to_ft(mode: u32) -> u8 {
+    match mode & S_IFMT {
+        S_IFREG => EXT4_FT_REG_FILE,
+        S_IFDIR => EXT4_FT_DIR,
+        S_IFLNK => EXT4_FT_SYMLINK,
+        crate::fs::S_IFCHR => EXT4_FT_CHRDEV,
+        crate::fs::S_IFBLK => EXT4_FT_BLKDEV,
+        crate::fs::S_IFIFO => EXT4_FT_FIFO,
+        crate::fs::S_IFSOCK => EXT4_FT_SOCK,
+        _ => 0,
+    }
+}
 
 const CACHE_MAX_BLOCKS: usize = 512; // 2 MiB at 4 KiB blocks
 const EXT4_MAX_INIT_EXTENT: u32 = 32768;
@@ -1185,17 +1202,14 @@ impl Ext4Inode {
         Ok(out)
     }
 
-    /// Find a directory entry by name (including `.` or `..`), returning
-    /// `(child_ino, pblk, entry_off, prev_off_in_block)`.
-    fn find_dir_entry(&self, target: &[u8]) -> KResult<Option<(u32, u64, usize, Option<usize>)>> {
-        let (size, flags, i_block) = {
-            let m = self.inner.lock();
-            (m.size, m.flags, m.i_block)
-        };
+    /// Find a directory entry by name using an explicit `InodeMeta` snapshot
+    /// (safe mid-transaction after `dir_add_entry_locked` has mutated `meta`),
+    /// returning `(child_ino, pblk, entry_off, prev_off_in_block)`.
+    fn find_dir_entry_from(&self, meta: &InodeMeta, target: &[u8]) -> KResult<Option<(u32, u64, usize, Option<usize>)>> {
         let bs = self.fs.block_size as u64;
-        let nblks = size.div_ceil(bs);
+        let nblks = meta.size.div_ceil(bs);
         for lblk in 0..nblks {
-            let Some(pblk) = self.resolve_block_from(flags, &i_block, lblk as u32)? else { continue };
+            let Some(pblk) = self.resolve_block_from(meta.flags, &meta.i_block, lblk as u32)? else { continue };
             let b = self.fs.read_block(pblk)?;
             let mut off = 0usize;
             let mut prev: Option<usize> = None;
@@ -1214,6 +1228,26 @@ impl Ext4Inode {
             }
         }
         Ok(None)
+    }
+
+    /// Find a directory entry by name (including `.` or `..`), returning
+    /// `(child_ino, pblk, entry_off, prev_off_in_block)`.
+    fn find_dir_entry(&self, target: &[u8]) -> KResult<Option<(u32, u64, usize, Option<usize>)>> {
+        let meta = self.meta_copy();
+        self.find_dir_entry_from(&meta, target)
+    }
+
+    /// Unlink a single directory entry at `(pblk, entry_off, prev_off)` on disk.
+    fn dir_remove_entry_at(&self, pblk: u64, entry_off: usize, prev_off: Option<usize>) -> KResult<()> {
+        let mut b = self.fs.read_block(pblk)?.to_vec();
+        let rec_len = u16_le(&b, entry_off + 4);
+        if let Some(poff) = prev_off {
+            let prev_len = u16_le(&b, poff + 4);
+            put_u16(&mut b, poff + 4, prev_len + rec_len);
+        } else {
+            put_u32(&mut b, entry_off, 0); // zero inode, keep rec_len tiling valid
+        }
+        self.fs.write_block(pblk, &b)
     }
 
     /// Insert `(child_ino, name, ftype)` into this directory (caller holds `fs.meta_lock`).
@@ -1746,15 +1780,7 @@ impl Inode for Ext4Inode {
             }
 
             // Remove directory entry from `pblk`
-            let mut b = self.fs.read_block(pblk)?.to_vec();
-            let rec_len = u16_le(&b, entry_off + 4);
-            if let Some(poff) = prev_off {
-                let prev_len = u16_le(&b, poff + 4);
-                put_u16(&mut b, poff + 4, prev_len + rec_len);
-            } else {
-                put_u32(&mut b, entry_off, 0); // zero inode, keep rec_len tiling valid
-            }
-            self.fs.write_block(pblk, &b)?;
+            self.dir_remove_entry_at(pblk, entry_off, prev_off)?;
 
             let now = now_sec();
             let mut parent_meta = self.meta_copy();
@@ -1786,6 +1812,192 @@ impl Inode for Ext4Inode {
         *child.inner.lock() = child_meta;
         if unlinked {
             child.clear_all_pages();
+        }
+        Ok(())
+    }
+
+    fn link(&self, name: &[u8], target: &Arc<dyn Inode>) -> KResult<()> {
+        if self.fs.read_only { return Err(EROFS); }
+        if !self.is_dir() { return Err(ENOTDIR); }
+        if name.is_empty() || name.len() > 255 || name.contains(&b'/') || name == b"." || name == b".." {
+            return Err(EINVAL);
+        }
+        let tgt = target.as_any().downcast_ref::<Ext4Inode>().ok_or(EXDEV)?;
+        if !Arc::ptr_eq(&self.fs, &tgt.fs) { return Err(EXDEV); }
+        if tgt.is_dir() { return Err(EPERM); }
+
+        let _mg = self.fs.meta_lock.lock();
+        let (parent_meta, tgt_meta) = self.fs.with_tx(|| {
+            if self.find_dir_entry(name)?.is_some() {
+                return Err(EEXIST);
+            }
+            let mut tgt_meta = tgt.meta_copy();
+            if tgt_meta.nlink == 0 { return Err(ENOENT); }
+            let ftype = mode_to_ft(tgt_meta.mode);
+            let now = now_sec();
+
+            let mut parent_meta = self.meta_copy();
+            self.dir_add_entry_locked(&mut parent_meta, tgt.ino, name, ftype)?;
+            parent_meta.mtime = now;
+            parent_meta.ctime = now;
+            self.fs.write_inode_disk(self.ino, &parent_meta)?;
+
+            tgt_meta.nlink = tgt_meta.nlink.saturating_add(1);
+            tgt_meta.ctime = now;
+            self.fs.write_inode_disk(tgt.ino, &tgt_meta)?;
+            Ok((parent_meta, tgt_meta))
+        })?;
+        *self.inner.lock() = parent_meta;
+        *tgt.inner.lock() = tgt_meta;
+        Ok(())
+    }
+
+    fn rename(&self, old: &[u8], newdir: &Arc<dyn Inode>, new: &[u8]) -> KResult<()> {
+        if self.fs.read_only { return Err(EROFS); }
+        if !self.is_dir() { return Err(ENOTDIR); }
+        if old.is_empty() || old.len() > 255 || old.contains(&b'/') || old == b"." || old == b".."
+            || new.is_empty() || new.len() > 255 || new.contains(&b'/') || new == b"." || new == b".."
+        {
+            return Err(EINVAL);
+        }
+        let nd = newdir.as_any().downcast_ref::<Ext4Inode>().ok_or(EXDEV)?;
+        if !Arc::ptr_eq(&self.fs, &nd.fs) { return Err(EXDEV); }
+        if !nd.is_dir() { return Err(ENOTDIR); }
+        let same_dir = self.ino == nd.ino;
+
+        let _mg = self.fs.meta_lock.lock();
+        let res = self.fs.with_tx(|| {
+            let Some((src_ino, _, _, _)) = self.find_dir_entry(old)? else {
+                return Err(ENOENT);
+            };
+            if same_dir && old == new {
+                return Ok(None);
+            }
+            let src = self.fs.load_inode(src_ino)?;
+            let mut src_meta = src.meta_copy();
+            let src_is_dir = (src_meta.mode & S_IFMT) == S_IFDIR;
+            let src_ftype = mode_to_ft(src_meta.mode);
+
+            // Prevent moving a directory into itself or a descendant
+            if src_is_dir && !same_dir {
+                let mut cur_ino = nd.ino;
+                for _ in 0..256 {
+                    if cur_ino == src_ino { return Err(EINVAL); }
+                    if cur_ino == 2 { break; }
+                    let cur = self.fs.load_inode(cur_ino)?;
+                    let Some((p_ino, _, _, _)) = cur.find_dir_entry(b"..")? else { break; };
+                    if p_ino == cur_ino { break; }
+                    cur_ino = p_ino;
+                }
+            }
+
+            let existing = nd.find_dir_entry(new)?;
+            let mut dst_info: Option<(Arc<Ext4Inode>, InodeMeta, bool, bool)> = None;
+            if let Some((dst_ino, _, _, _)) = existing {
+                if dst_ino == src_ino {
+                    return Ok(None); // POSIX: renaming two links to same inode is a no-op
+                }
+                let dst = self.fs.load_inode(dst_ino)?;
+                let dst_meta = dst.meta_copy();
+                let dst_is_dir = (dst_meta.mode & S_IFMT) == S_IFDIR;
+                if src_is_dir && !dst_is_dir { return Err(ENOTDIR); }
+                if !src_is_dir && dst_is_dir { return Err(EISDIR); }
+                if dst_is_dir && !dst.scan_dir()?.is_empty() { return Err(ENOTEMPTY); }
+                dst_info = Some((dst, dst_meta, dst_is_dir, false));
+            }
+
+            let now = now_sec();
+            let mut old_parent_meta = self.meta_copy();
+            let mut new_parent_meta = if same_dir { None } else { Some(nd.meta_copy()) };
+
+            // 1. Install `new` -> `src_ino` in `nd`
+            if let Some((_, dst_pblk, dst_off, _)) = existing {
+                // Overwrite existing target dirent in place (atomic, no block alloc needed)
+                let mut b = self.fs.read_block(dst_pblk)?.to_vec();
+                put_u32(&mut b, dst_off, src_ino);
+                b[dst_off + 7] = src_ftype;
+                self.fs.write_block(dst_pblk, &b)?;
+                if let Some(ref mut npm) = new_parent_meta {
+                    npm.flags &= !EXT4_INDEX_FL;
+                } else {
+                    old_parent_meta.flags &= !EXT4_INDEX_FL;
+                }
+            } else if let Some(ref mut npm) = new_parent_meta {
+                nd.dir_add_entry_locked(npm, src_ino, new, src_ftype)?;
+            } else {
+                self.dir_add_entry_locked(&mut old_parent_meta, src_ino, new, src_ftype)?;
+            }
+
+            // 2. Remove `old` from `self` using up-to-date metadata snapshot
+            let Some((_, rm_pblk, rm_off, rm_prev)) = self.find_dir_entry_from(&old_parent_meta, old)? else {
+                return Err(EIO);
+            };
+            self.dir_remove_entry_at(rm_pblk, rm_off, rm_prev)?;
+            old_parent_meta.flags &= !EXT4_INDEX_FL;
+
+            // 3. If moving a directory across parents, update its `..` entry
+            if src_is_dir && !same_dir {
+                if let Some((_, dd_pblk, dd_off, _)) = src.find_dir_entry_from(&src_meta, b"..")? {
+                    let mut b = self.fs.read_block(dd_pblk)?.to_vec();
+                    put_u32(&mut b, dd_off, nd.ino);
+                    self.fs.write_block(dd_pblk, &b)?;
+                }
+            }
+
+            // 4. Update parent nlinks and timestamps
+            if src_is_dir {
+                if let Some(ref mut npm) = new_parent_meta {
+                    old_parent_meta.nlink = old_parent_meta.nlink.saturating_sub(1);
+                    if existing.is_none() {
+                        npm.nlink = npm.nlink.saturating_add(1);
+                    }
+                } else if existing.is_some() {
+                    old_parent_meta.nlink = old_parent_meta.nlink.saturating_sub(1);
+                }
+            }
+            old_parent_meta.mtime = now;
+            old_parent_meta.ctime = now;
+            self.fs.write_inode_disk(self.ino, &old_parent_meta)?;
+            if let Some(ref mut npm) = new_parent_meta {
+                npm.mtime = now;
+                npm.ctime = now;
+                self.fs.write_inode_disk(nd.ino, npm)?;
+            }
+
+            src_meta.ctime = now;
+            self.fs.write_inode_disk(src_ino, &src_meta)?;
+
+            // 5. Decrement / reclaim replaced destination inode if any
+            if let Some((ref dst, ref mut dst_meta, dst_is_dir, ref mut unlinked)) = dst_info {
+                dst_meta.nlink = if dst_is_dir { 0 } else { dst_meta.nlink.saturating_sub(1) };
+                *unlinked = dst_meta.nlink == 0;
+                if *unlinked {
+                    if dst_meta.blocks > 0 {
+                        dst.free_all_extents_locked(dst_meta)?;
+                    }
+                    dst_meta.size = 0;
+                    self.fs.free_inode(dst.ino, dst_is_dir)?;
+                } else {
+                    dst_meta.ctime = now;
+                    self.fs.write_inode_disk(dst.ino, dst_meta)?;
+                }
+            }
+
+            Ok(Some((old_parent_meta, new_parent_meta, src, src_meta, dst_info)))
+        })?;
+
+        if let Some((old_parent_meta, new_parent_meta, src, src_meta, dst_info)) = res {
+            *self.inner.lock() = old_parent_meta;
+            if let Some(npm) = new_parent_meta {
+                *nd.inner.lock() = npm;
+            }
+            *src.inner.lock() = src_meta;
+            if let Some((dst, dst_meta, _, unlinked)) = dst_info {
+                *dst.inner.lock() = dst_meta;
+                if unlinked {
+                    dst.clear_all_pages();
+                }
+            }
         }
         Ok(())
     }
