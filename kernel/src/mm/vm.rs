@@ -567,6 +567,19 @@ impl Mm {
     /// On SMP, allocates & zeroes 2 MiB THP / 4 KiB anon pages and copies COW
     /// pages OUTSIDE `Mm::inner` so multiple threads in the same address space
     /// zero/copy memory in parallel instead of serializing behind `Mm::inner`.
+    /// Atomically install `new_pte` into an empty leaf PTE slot while holding only
+    /// shared `self.inner.read()`. Safe because all page-table teardown/splitting
+    /// paths (`munmap`, `mprotect`, `fork`, `dontneed`, `Mm::drop`) take `inner.write()`.
+    #[inline]
+    fn try_install_pte_shared(&self, page: u64, new_pte: u64) -> bool {
+        let Some(pde) = paging::pde(self.pml4, page, false) else { return false };
+        let d = *pde;
+        if (d & P) == 0 || (d & PS) != 0 { return false }
+        let pt = table(d & ADDR_MASK);
+        let slot = unsafe { &*(&pt[((page >> 12) & 511) as usize] as *const u64 as *const AtomicU64) };
+        slot.compare_exchange(0, new_pte, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+    }
+
     pub fn fault(&self, addr: u64, write: bool, exec: bool) -> KResult<()> {
         let _ps = crate::prof::span(crate::prof::P::PageFault);
         if let Some(res) = self.fault_prepare(addr, write, exec) {
@@ -663,6 +676,33 @@ impl Mm {
                 } else {
                     (fp, false)
                 };
+                // Fast SMP path: install leaf PTE atomically under shared `inner.read()` when
+                // the L1 page table already exists (zero write-lock contention across threads).
+                {
+                    let r = self.inner.read();
+                    if let Some(vma) = find_vma(&r.vmas, addr) {
+                        let same_file = vma.file.as_ref().map(|vf| Arc::ptr_eq(vf, &file)).unwrap_or(false);
+                        let same_idx = same_file && (vma.pgoff + (page - vma.start) / 4096) == idx;
+                        let same_priv = write && !vma.shared();
+                        if same_idx && same_priv == prepared.1 && vma.prot != 0
+                            && (!write || vma.prot & PROT_WRITE != 0)
+                            && (!exec || vma.prot & PROT_EXEC != 0)
+                        {
+                            let new = if vma.shared() {
+                                let mut fl = pte_flags(vma.prot, true) & !D;
+                                if write { fl |= D; }
+                                ((prepared.0 as u64) << 12) | fl
+                            } else if prepared.1 {
+                                ((prepared.0 as u64) << 12) | pte_flags(vma.prot, true)
+                            } else {
+                                ((prepared.0 as u64) << 12) | pte_flags(vma.prot, false)
+                            };
+                            if self.try_install_pte_shared(page, new) {
+                                return Some(Ok(()));
+                            }
+                        }
+                    }
+                }
                 let w = self.inner.write();
                 if let Some(vma) = find_vma(&w.vmas, addr) {
                     let same_file = vma.file.as_ref().map(|vf| Arc::ptr_eq(vf, &file)).unwrap_or(false);
@@ -714,6 +754,20 @@ impl Mm {
             }
             Prep::Anon4k => {
                 let np = frame::alloc_zeroed()?;
+                // Fast SMP path: install leaf PTE atomically under shared `inner.read()`.
+                {
+                    let r = self.inner.read();
+                    if let Some(vma) = find_vma(&r.vmas, addr) {
+                        if vma.file.is_none() && (write || vma.shared())
+                            && (!write || vma.prot & PROT_WRITE != 0) && vma.prot != 0
+                        {
+                            let new = ((np as u64) << 12) | pte_flags(vma.prot, true);
+                            if self.try_install_pte_shared(page, new) {
+                                return Some(Ok(()));
+                            }
+                        }
+                    }
+                }
                 let w = self.inner.write();
                 if let Some(vma) = find_vma(&w.vmas, addr) {
                     if vma.file.is_none() && (write || vma.shared())
