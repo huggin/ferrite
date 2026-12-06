@@ -171,19 +171,33 @@ impl SyncObj {
         })
     }
 
-    pub fn add_point(&self, point: u64, fence: Arc<DrmFence>) {
+    pub fn add_point(self: &Arc<Self>, point: u64, fence: Arc<DrmFence>) {
+        let already = fence.is_signaled();
         let mut s = self.st.lock();
         if point == 0 {
             s.binary = Some(fence.clone());
         } else {
-            if fence.is_signaled() && point > s.signaled_point {
+            if already && point > s.signaled_point {
                 s.signaled_point = point;
             }
             s.timeline.insert(point, fence.clone());
         }
         drop(s);
-        // Note: when fence signals, wake SyncObj waiters too!
-        self.wq.wake_all();
+        if already {
+            self.wq.wake_all();
+        } else {
+            let weak = Arc::downgrade(self);
+            fence.add_callback(move || {
+                if let Some(so) = weak.upgrade() {
+                    if point != 0 {
+                        let mut s = so.st.lock();
+                        if point > s.signaled_point { s.signaled_point = point; }
+                    }
+                    so.wq.wake_all();
+                }
+            });
+            self.wq.wake_all();
+        }
     }
 
     pub fn signal_point(&self, point: u64) {

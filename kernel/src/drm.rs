@@ -75,6 +75,7 @@ pub trait DmaBufOps: Send + Sync + Any {
     fn mmio_page(&self, _idx: u64) -> Option<(u64, bool)> { None }
     fn page_cache(&self, _idx: u64) -> u64 { 0 }
     fn as_any(&self) -> &dyn Any;
+    fn as_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync>;
 }
 
 /// Shared Linux `dma-buf` inode (`anon_inode:dmabuf`) supporting `mmap` and `DMA_BUF_IOCTL_SYNC`.

@@ -340,6 +340,29 @@ pub fn sysfs(root: &Arc<dyn crate::fs::Inode>) {
             s.into_bytes()
         }));
         file("config", alloc::boxed::Box::new(|d| d.config()));
+        let is_boot_vga = Some(d.name()) == boot_vga();
+        file("boot_vga", alloc::boxed::Box::new(move |_| if is_boot_vga { b"1\n".to_vec() } else { b"0\n".to_vec() }));
+        let is_nv_gpu = d.vendor == 0x10de && ((d.class >> 16) & 0xff) == 0x03;
+        file("uevent", alloc::boxed::Box::new(move |d| {
+            let mut s = alloc::string::String::new();
+            if is_nv_gpu { s += "DRIVER=nvidia\n"; }
+            s += &format!("PCI_CLASS={:X}\n", d.class);
+            s += &format!("PCI_ID={:04X}:{:04X}\n", d.vendor, d.device);
+            s += &format!("PCI_SUBSYS_ID={:04X}:{:04X}\n", d.sub_vendor, d.sub_device);
+            s += &format!("PCI_SLOT_NAME={}\n", d.name());
+            s.into_bytes()
+        }));
+        if let Some(t) = dir.as_any().downcast_ref::<crate::fs::tmpfs::TmpDir>() {
+            t.insert(b"subsystem", Symlink::new(b"../../../bus/pci"));
+            if is_nv_gpu {
+                let drv = mk(&mk(&mk(root, "bus"), "pci"), "drivers");
+                let nv_drv = mk(&drv, "nvidia");
+                if let Some(dt) = nv_drv.as_any().downcast_ref::<crate::fs::tmpfs::TmpDir>() {
+                    dt.insert(n.as_bytes(), Symlink::new(format!("../../../../devices/pci0000:00/{n}").as_bytes()));
+                }
+                t.insert(b"driver", Symlink::new(b"../../../bus/pci/drivers/nvidia"));
+            }
+        }
         if let Some(t) = bus.as_any().downcast_ref::<crate::fs::tmpfs::TmpDir>() {
             t.insert(n.as_bytes(), Symlink::new(format!("../../../devices/pci0000:00/{n}").as_bytes()));
         }

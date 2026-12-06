@@ -219,6 +219,9 @@ int main(void)
     C("NVKMS_DPY_MODE_VSYNC_S", offsetof(struct NvKmsKapiDisplayMode, timings.vSyncStart));
     C("NVKMS_DPY_MODE_VSYNC_E", offsetof(struct NvKmsKapiDisplayMode, timings.vSyncEnd));
     C("NVKMS_DPY_MODE_VTOTAL", offsetof(struct NvKmsKapiDisplayMode, timings.vTotal));
+    C("NVKMS_DPY_MODE_FLAGS", offsetof(struct NvKmsKapiDisplayMode, timings.flags));
+    C("NVKMS_DPY_MODE_WIDTH_MM", offsetof(struct NvKmsKapiDisplayMode, timings.widthMM));
+    C("NVKMS_DPY_MODE_HEIGHT_MM", offsetof(struct NvKmsKapiDisplayMode, timings.heightMM));
     C("NVKMS_DPY_MODE_NAME", offsetof(struct NvKmsKapiDisplayMode, name));
 
     C("NVKMS_ALLOC_MEM_SIZE", sizeof(struct NvKmsKapiAllocateMemoryParams));
@@ -252,6 +255,7 @@ int main(void)
     C("NVKMS_HEAD_CFG_LAYERS", offsetof(struct NvKmsKapiHeadRequestedConfig, layerRequestedConfig));
     C("NVKMS_LAYER_CFG_SIZE", sizeof(struct NvKmsKapiLayerRequestedConfig));
     C("NVKMS_LAYER_CFG_SURFACE", offsetof(struct NvKmsKapiLayerRequestedConfig, config.surface));
+    C("NVKMS_LAYER_CFG_MIN_PRESENT", offsetof(struct NvKmsKapiLayerRequestedConfig, config.minPresentInterval));
     C("NVKMS_LAYER_CFG_SRCX", offsetof(struct NvKmsKapiLayerRequestedConfig, config.srcX));
     C("NVKMS_LAYER_CFG_SRCY", offsetof(struct NvKmsKapiLayerRequestedConfig, config.srcY));
     C("NVKMS_LAYER_CFG_SRCW", offsetof(struct NvKmsKapiLayerRequestedConfig, config.srcWidth));
