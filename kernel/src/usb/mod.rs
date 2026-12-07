@@ -396,6 +396,23 @@ struct UsbHostState {
 }
 
 static USB_HOST: SpinLock<Option<UsbHostState>> = SpinLock::new(None);
+static USB_WORKER_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static USB_PORT_Q: SpinLock<alloc::collections::VecDeque<u8>> = SpinLock::new(alloc::collections::VecDeque::new());
+static USB_PORT_WQ: crate::task::wait::WaitQueue = crate::task::wait::WaitQueue::new();
+
+pub fn worker_ready() -> bool {
+    USB_WORKER_READY.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// Queue a hotplug port-change event onto USB's own dedicated `usb_worker` thread
+/// (IRQ-safe; never touches the shared `kworker` used by NVIDIA RM/NVKMS timers).
+pub fn enqueue_port_change(port: u8) {
+    {
+        let mut q = USB_PORT_Q.lock();
+        if !q.contains(&port) { q.push_back(port); }
+    }
+    USB_PORT_WQ.wake_all();
+}
 
 /// Deferred hotplug handler invoked on `kworker` from xHCI Port Status Change Event TRBs.
 pub fn handle_port_change(port: u8) {
@@ -498,29 +515,30 @@ pub fn init() {
     });
 }
 
-/// Spawn a parallel kernel thread to enumerate all USB root ports + hubs after
-/// the USB 2.0 post-HCRST connect-debounce window (250 ms), running concurrently
-/// with NVIDIA RM/NVKMS bring-up so keyboard/mouse light up with zero added boot delay.
+/// Spawn USB's own dedicated `usb_worker` kernel thread to enumerate all root ports +
+/// hubs after the 250 ms USB 2.0 connect-debounce window, then service hotplug events.
+/// Completely isolated from `kworker` so USB never blocks NVIDIA RM/NVKMS timers!
 pub fn start_async_probe() {
     let has_ctrl = USB_HOST.lock().is_some();
     if !has_ctrl { return }
-    // Run on kworker so initial port scan is 100% parallel with `nvidia_init`
-    // yet strictly serialized with `handle_port_change()` hotplug callbacks!
-    crate::task::kthread::enqueue(|| {
+    USB_WORKER_READY.store(true, core::sync::atomic::Ordering::Release);
+    crate::task::kthread::spawn("usb_worker", || {
         let (ctrl, sysfs_pair) = {
             let g = USB_HOST.lock();
             let Some(st) = g.as_ref() else { return };
             (st.ctrl.clone(), st.sysfs_dirs.clone())
         };
         // Wait out remaining USB 2.0 connect-debounce window (250 ms from xHCI RUN=1)
-        let target = ctrl.started_ns.saturating_add(250_000_000);
+        let started = ctrl.started_ns.load(core::sync::atomic::Ordering::Acquire);
+        let target = started.saturating_add(250_000_000);
         let now = crate::time::now();
         if now < target {
             let wq = crate::task::wait::WaitQueue::new();
             let _ = crate::task::wait::wait_until(&[&wq], Some(target), || -> Option<()> { None });
         }
-        // Drain any Port Status Change events buffered before kthread was ready
+        // Drain any Port Status Change events buffered before usb_worker started
         let _ = ctrl.take_pending_ports();
+        USB_PORT_Q.lock().clear();
         let sys_res = sysfs_pair.ok_or(ENOENT);
         for port in 1..=ctrl.max_ports {
             let already = USB_HOST.lock().as_ref().map(|st| st.root_slots.contains_key(&port)).unwrap_or(false);
@@ -539,6 +557,15 @@ pub fn start_async_probe() {
                     st.next_devnum = st.next_devnum.max(devnum);
                     st.root_slots.insert(port, (slot, sys_name));
                 }
+            }
+        }
+        // Service ongoing USB hotplug events on this dedicated thread
+        loop {
+            let port = crate::task::wait::wait_until(&[&USB_PORT_WQ], None, || {
+                USB_PORT_Q.lock().pop_front()
+            });
+            if let Ok(p) = port {
+                handle_port_change(p);
             }
         }
     });

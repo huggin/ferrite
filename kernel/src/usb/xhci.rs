@@ -172,12 +172,45 @@ struct XhciInner {
 }
 unsafe impl Send for XhciInner {}
 
+/// Sleeping mutex for serializing USB commands/control transfers WITHOUT
+/// disabling CPU interrupts during 50-500 ms USB hardware waits.
+struct UsbMutex {
+    held: SpinLock<bool>,
+    wq: WaitQueue,
+}
+struct UsbMutexGuard<'a>(&'a UsbMutex);
+impl UsbMutex {
+    const fn new() -> Self { Self { held: SpinLock::new(false), wq: WaitQueue::new() } }
+    fn lock(&self) -> UsbMutexGuard<'_> {
+        loop {
+            {
+                let mut h = self.held.lock();
+                if !*h { *h = true; return UsbMutexGuard(self); }
+            }
+            if cpu::irqs_enabled() && crate::task::kthread::ready() && crate::task::current().tid != 0 {
+                let _ = crate::task::wait::wait_until(&[&self.wq], None, || {
+                    let mut h = self.held.lock();
+                    if !*h { *h = true; Some(()) } else { None }
+                });
+                return UsbMutexGuard(self);
+            }
+            core::hint::spin_loop();
+        }
+    }
+}
+impl Drop for UsbMutexGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.held.lock() = false;
+        self.0.wq.wake_one();
+    }
+}
+
 pub struct Xhci {
     pub pci: Arc<Dev>,
     pub max_ports: u8,
-    pub started_ns: u64,
+    pub started_ns: AtomicU64,
     inner: SpinLock<XhciInner>,
-    cmd_lock: SpinLock<()>,
+    cmd_lock: UsbMutex,
     pending_ports: SpinLock<Vec<u8>>,
     wq: WaitQueue,
     irq_count: AtomicU64,
@@ -304,9 +337,10 @@ impl Xhci {
         for (cb, slot, dci, data) in cbs.0 { cb(slot, dci, &data); }
         for (cb, slot, dci, cc, res) in cbs.1 { cb(slot, dci, cc, res); }
         if !cbs.2.is_empty() {
-            if crate::task::kthread::ready() {
+            // Route to USB's own dedicated usb_worker (never shared kworker!).
+            if crate::usb::worker_ready() {
                 for port in cbs.2 {
-                    crate::task::kthread::enqueue(move || crate::usb::handle_port_change(port));
+                    crate::usb::enqueue_port_change(port);
                 }
             } else {
                 let mut pp = self.pending_ports.lock();
@@ -959,16 +993,12 @@ pub fn init() -> Option<Arc<Xhci>> {
         }
     }
 
-    // Start controller: RUN (bit 0) | INTE (bit 2)
-    w32(op, (1 << 0) | (1 << 2));
-    let dl = time::now() + 100_000_000;
-    while r32(op + 0x04) & 1 != 0 && time::now() < dl { delay_us(100); }
-    let started_ns = time::now();
-
+    // Register global XHCI handle BEFORE starting RUN|INTE so the very first MSI
+    // interrupt is always serviced and clears IMAN.IP / USBSTS.EINT!
     let ctrl = Arc::new(Xhci {
         pci: pci.clone(),
         max_ports,
-        started_ns,
+        started_ns: AtomicU64::new(0),
         inner: SpinLock::new(XhciInner {
             cap, op, rt, db, max_slots, max_ports, ctx_size,
             cmd_ring, ev_pa, ev_va, ev_deq: 0, ev_cycle: 1,
@@ -980,13 +1010,19 @@ pub fn init() -> Option<Arc<Xhci>> {
             intr_eps: Vec::new(),
             async_eps: Vec::new(),
         }),
-        cmd_lock: SpinLock::new(()),
+        cmd_lock: UsbMutex::new(),
         pending_ports: SpinLock::new(Vec::new()),
         wq: WaitQueue::new(),
         irq_count: AtomicU64::new(0),
         use_irqs: AtomicBool::new(false),
     });
     XHCI.set(ctrl.clone());
+
+    // Start controller: RUN (bit 0) | INTE (bit 2)
+    w32(op, (1 << 0) | (1 << 2));
+    let dl = time::now() + 100_000_000;
+    while r32(op + 0x04) & 1 != 0 && time::now() < dl { delay_us(100); }
+    ctrl.started_ns.store(time::now(), Ordering::Release);
 
     crate::println!(
         "xhci: {} {:04x}:{:04x} v{}.{:02x} ({} ports, {} slots, csz={}, {} vec {})",

@@ -1,11 +1,11 @@
 #!/bin/sh
 # desktop: Launch Sway on Ferrite OS.
 # When the RTX 5090 nvidia-drm driver is active (/dev/nvidia0 + /dev/dri/renderD128),
-# runs Sway with full GPU hardware acceleration (GBM + EGL/GLES2 or Vulkan) at the
-# monitor's native hardware EDID mode (e.g. 7680x2160@120Hz via HDMI 2.1 FRL/DSC).
-# When running without a hardware GPU (QEMU / simpledrm), falls back to pixman.
+# runs Sway with full GPU hardware acceleration (GBM + EGL/GLES2) at the monitor's
+# native hardware EDID mode, automatically falling back to pixman over nvidia-drm
+# if GLES2 fails to initialize so the user ALWAYS gets a usable desktop.
 # Overrides: WLR_RENDERER=gles2|vulkan|pixman  FERRITE_MODE=WxH@Hz  FERRITE_SCALE=1.333333
-set -e
+set -u
 export XDG_RUNTIME_DIR=/run/user/$(id -u)
 export XDG_SESSION_TYPE=wayland
 export XDG_CURRENT_DESKTOP=sway
@@ -19,7 +19,6 @@ if [ -w /var/log/ferrite-sway.log ]; then
 fi
 
 if [ -e /dev/nvidia0 ] && [ -e /dev/dri/renderD128 ] && [ "${WLR_RENDERER:-}" != "pixman" ]; then
-  # Full RTX 5090 hardware rendering acceleration!
   export WLR_BACKENDS=drm
   export WLR_DRM_DEVICES=/dev/dri/card0
   export WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128
@@ -33,10 +32,22 @@ if [ -e /dev/nvidia0 ] && [ -e /dev/dri/renderD128 ] && [ "${WLR_RENDERER:-}" !=
   if [ -n "${FERRITE_MODE:-}" ]; then
     printf 'output * mode %s scale %s\n' "$FERRITE_MODE" "$SCALE" > "$XDG_RUNTIME_DIR/sway-output.conf"
   else
-    # Let NVKMS / Sway pick the monitor's EDID preferred mode (e.g. 7680x2160@120Hz)
     printf 'output * scale %s\n' "$SCALE" > "$XDG_RUNTIME_DIR/sway-output.conf"
   fi
-  exec sway --unsupported-gpu "$@" 2>"$SWAY_LOG"
+  sway --unsupported-gpu "$@" 2>"$SWAY_LOG"
+  RC=$?
+  sync
+  if [ "$RC" -eq 0 ]; then
+    exit 0
+  fi
+  # Auto-fallback: if EGL/GLES2 failed to init, immediately launch pixman over nvidia-drm
+  # so the monitor still lights up at native resolution and you can inspect /var/log/ferrite-sway.log!
+  {
+    echo "=== gles2 exited with rc=$RC; falling back to pixman on nvidia-drm ==="
+  } >> "$SWAY_LOG"
+  unset WLR_RENDER_DRM_DEVICE GBM_BACKEND __GLX_VENDOR_LIBRARY_NAME __EGL_VENDOR_LIBRARY_FILENAMES
+  export WLR_RENDERER=pixman
+  exec sway --unsupported-gpu "$@" 2>>"$SWAY_LOG"
 else
   # Firmware framebuffer / simpledrm software fallback (QEMU or nvidia.noprobe)
   SIZE=$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null || echo 1280,800)

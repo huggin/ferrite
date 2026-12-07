@@ -1118,6 +1118,12 @@ impl NvDrmFile {
         let apply: FnApplyCfg = d.kapi.fn_ptr(NVKMS_KAPI_FN_APPLY_MODESET);
         let ok = apply(d.p_dev, req.as_ptr(), reply.as_mut_ptr(), (!test_only) as u8);
         if ok == 0 {
+            if !test_only {
+                crate::println!(
+                    "nvidia-drm: apply_modeset FAILED head={} active={} dpys={:?} mode={:?} fb={} flags={:#x}",
+                    head, active, displays, mode.map(|m| (m.w, m.h, m.hz)), fb.is_some(), mode_flags
+                );
+            }
             if use_hw_event {
                 let mut k = d.kms.lock();
                 if let Some(c) = k.crtcs.iter_mut().find(|c| c.head == head) {

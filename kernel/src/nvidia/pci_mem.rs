@@ -1457,8 +1457,11 @@ pub fn probe_gpus() {
             crate::fb::detach();
         }
         let ok = unsafe { rm_init_adapter(core::ptr::null_mut(), nv as *mut c_void) };
+        crate::persist_log(
+            b"/var/log/ferrite-nvidia.log",
+            if ok != 0 { "\n[checkpoint] rm_init_adapter OK\n" } else { "\n[checkpoint] rm_init_adapter FAILED\n" },
+        );
         if ok == 0 {
-            crate::persist_log(b"/var/log/ferrite-nvidia.log", "\n[checkpoint] rm_init_adapter FAILED\n");
             crate::println!("nvidia: {}: rm_init_adapter FAILED", pci.name());
             dev::remove_gpu(d);
             unsafe {
