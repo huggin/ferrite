@@ -1260,21 +1260,24 @@ pub unsafe extern "C" fn nv_pci_read_gpu_pdi_from_dvsec(nv: *mut c_void, pdi: *m
 // ============================================================================
 
 /// Top-half MSI-X/MSI interrupt handler for one NVIDIA GPU.
+/// Serialized by `d.msix_isr_lock` across CPU cores (matching Linux `nvidia_isr_msix` in `nv.c:3059`).
 fn gpu_irq_handler(_vec: u8, ctx: usize) {
     let nv_ptr = ctx as *mut c_void;
     let d = unsafe { NvDevice::from_nv(nv_ptr) };
-    let mut fault_cnt: u32 = 0;
-    let _ = unsafe { rm_gpu_handle_mmu_faults(core::ptr::null_mut(), nv_ptr, &mut fault_cnt) };
-    let mut need_bh: u32 = 0;
-    let _handled = unsafe { rm_isr(core::ptr::null_mut(), nv_ptr, &mut need_bh) };
+    let (need_bh, fault_cnt) = {
+        let _guard = d.msix_isr_lock.lock();
+        let mut fault_cnt: u32 = 0;
+        let _ = unsafe { rm_gpu_handle_mmu_faults(core::ptr::null_mut(), nv_ptr, &mut fault_cnt) };
+        let mut need_bh: u32 = 0;
+        let _handled = unsafe { rm_isr(core::ptr::null_mut(), nv_ptr, &mut need_bh) };
+        (need_bh, fault_cnt)
+    };
     if need_bh != 0 {
-        if !d.bh_pending.swap(true, Ordering::AcqRel) {
-            d.bh_wq.wake_one();
-        }
+        d.bh_pending.store(true, Ordering::Release);
+        d.bh_wq.wake_one();
     } else if fault_cnt != 0 {
-        if !d.bh_unlocked_pending.swap(true, Ordering::AcqRel) {
-            d.bh_wq.wake_one();
-        }
+        d.bh_unlocked_pending.store(true, Ordering::Release);
+        d.bh_wq.wake_one();
     }
 }
 

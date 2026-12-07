@@ -1190,6 +1190,15 @@ impl NvDrmFile {
             // NV_KMS_FLIP_RESULT_IN_PROGRESS = 2 -> EBUSY so wlroots retries cleanly
             return Err(if flip_res == 2 { EBUSY } else { EINVAL });
         }
+        if !test_only {
+            static FIRST_MODESET_LOGGED: AtomicBool = AtomicBool::new(false);
+            if active && fb.is_some() && !FIRST_MODESET_LOGGED.swap(true, Ordering::AcqRel) {
+                crate::println!(
+                    "nvidia-drm: first modeset OK head={} dpys={:?} mode={:?} flags={:#x}",
+                    head, displays, mode.map(|m| (m.w, m.h, m.hz)), mode_flags
+                );
+            }
+        }
         if !test_only && !use_hw_event {
             if let Some(ud) = want_event {
                 push_flip_event(&self.ev, crtc_id, ud);

@@ -37,13 +37,20 @@ fi
   } > /var/log/ferrite-boot.log 2>&1
   sync
   if [ -e /dev/nvidia0 ]; then
-    {
-      echo "=== nvidia-smi ==="
-      timeout 8 nvidia-smi 2>&1 || true
-      echo "=== vulkaninfo ==="
-      VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json timeout 8 vulkaninfo --summary 2>&1 || true
-    } >> /var/log/ferrite-boot.log 2>&1
-    sync
+    if ! grep -qw ferrite.desktop /proc/cmdline || grep -qw ferrite.poweroff /proc/cmdline; then
+      {
+        echo "=== nvidia-smi ==="
+        timeout 8 nvidia-smi 2>&1 || true
+        echo "=== vulkaninfo ==="
+        VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json timeout 8 vulkaninfo --summary 2>&1 || true
+      } >> /var/log/ferrite-boot.log 2>&1
+      sync
+    else
+      # Capture post-boot kernel messages (e.g. nvidia-drm first modeset / RM errors) without competing with Sway
+      sleep 5
+      cat /proc/kmsg > /var/log/ferrite-kmsg-post.log 2>&1 || true
+      sync
+    fi
   fi
   # a test boot entry (the RTX 5090 GSP boot test) only wants this log: power off
   grep -qw ferrite.poweroff /proc/cmdline && busybox poweroff -f

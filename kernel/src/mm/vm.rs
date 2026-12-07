@@ -18,6 +18,7 @@ pub const MAP_SHARED: u32 = 0x01;
 pub const MAP_PRIVATE: u32 = 0x02;
 pub const MAP_FIXED: u32 = 0x10;
 pub const MAP_ANONYMOUS: u32 = 0x20;
+pub const MAP_32BIT: u32 = 0x40;
 pub const MAP_GROWSDOWN: u32 = 0x100;
 pub const MAP_NORESERVE: u32 = 0x4000;
 pub const MAP_POPULATE: u32 = 0x8000;
@@ -341,6 +342,28 @@ impl Mm {
         Err(ENOMEM)
     }
 
+    /// Linux x86-64 `MAP_32BIT` allocator (used by `libnvidia-glcore` JIT stubs):
+    /// allocates strictly below 2 GiB (`0x8000_0000`), preferring `[0x4000_0000, 0x8000_0000)`.
+    fn get_unmapped_32bit(inner: &MmInner, len: u64, hint: u64) -> KResult<u64> {
+        const LIMIT_32: u64 = 0x8000_0000;
+        if len >= LIMIT_32 { return Err(ENOMEM) }
+        if hint >= 0x10000 && hint.checked_add(len).is_some_and(|e| e <= LIMIT_32)
+            && is_free(&inner.vmas, hint, hint + len)
+        {
+            return Ok(hint);
+        }
+        let mut top = LIMIT_32.min(inner.mmap_base);
+        for (_, v) in inner.vmas.range(..top).rev() {
+            if v.end <= top && top - v.end >= len {
+                let cand = top - len;
+                if cand >= 0x10000 { return Ok(cand) }
+            }
+            top = top.min(v.start);
+        }
+        if top >= len + 0x10000 { return Ok(top - len) }
+        Err(ENOMEM)
+    }
+
     fn collect_dirty_in_range(pml4: u64, inner: &MmInner, start: u64, end: u64) -> Vec<(Arc<dyn Inode>, Vec<(u64, usize)>)> {
         let mut out = Vec::new();
         // Scan VMAs overlapping [start, end)
@@ -426,6 +449,8 @@ impl Mm {
                 dirty = Self::collect_dirty_in_range(self.pml4, &inner, addr, addr + len);
                 self.unmap_locked(&mut inner, addr, len);
                 addr
+            } else if flags & MAP_32BIT != 0 {
+                Self::get_unmapped_32bit(&inner, len, addr & !4095)?
             } else {
                 let s = Self::get_unmapped(&inner, len, addr & !4095)?;
                 if s < inner.mmap_base { inner.free_hint = s; }

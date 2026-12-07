@@ -68,6 +68,8 @@ pub struct NvDevice {
     pub bh_pending: AtomicBool,
     pub bh_unlocked_pending: AtomicBool,
     pub bh_wq: WaitQueue,
+    /// Serializes concurrent MSI-X top-half ISRs across CPU cores (matching Linux `nvl->msix_isr_lock`).
+    pub msix_isr_lock: SpinLock<()>,
     pub rc_timer_running: AtomicBool,
     pub rc_timer_key: SpinLock<Option<TimerKey>>,
     pub safe_to_mmap: AtomicBool,
@@ -94,6 +96,7 @@ impl NvDevice {
             bh_pending: AtomicBool::new(false),
             bh_unlocked_pending: AtomicBool::new(false),
             bh_wq: WaitQueue::new(),
+            msix_isr_lock: SpinLock::new(()),
             rc_timer_running: AtomicBool::new(false),
             rc_timer_key: SpinLock::new(None),
             safe_to_mmap: AtomicBool::new(true),

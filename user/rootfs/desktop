@@ -34,20 +34,52 @@ if [ -e /dev/nvidia0 ] && [ -e /dev/dri/renderD128 ] && [ "${WLR_RENDERER:-}" !=
   else
     printf 'output * scale %s\n' "$SCALE" > "$XDG_RUNTIME_DIR/sway-output.conf"
   fi
-  sway --unsupported-gpu "$@" 2>"$SWAY_LOG"
-  RC=$?
-  sync
-  if [ "$RC" -eq 0 ]; then
-    exit 0
+  rm -f "$XDG_RUNTIME_DIR/wayland-"* 2>/dev/null || true
+  sway -d --unsupported-gpu "$@" 2>"$SWAY_LOG" &
+  SWAY_PID=$!
+  # Watchdog: wait up to 8s for Sway to finish EGL/GBM/DRM init and bind wayland-1.
+  # If GLES2 succeeds, wait normally on SWAY_PID; if it hangs or exits non-zero,
+  # preserve the full debug log and immediately fall back to pixman over nvidia-drm.
+  READY=0
+  TICKS=0
+  while [ "$TICKS" -lt 32 ]; do
+    if [ -S "$XDG_RUNTIME_DIR/wayland-1" ] || [ -S "$XDG_RUNTIME_DIR/wayland-0" ]; then
+      READY=1
+      break
+    fi
+    if ! kill -0 "$SWAY_PID" 2>/dev/null; then
+      break
+    fi
+    sleep 0.25
+    TICKS=$((TICKS + 1))
+  done
+  if [ "$READY" -eq 1 ]; then
+    sync
+    wait "$SWAY_PID"
+    RC=$?
+    sync
+    if [ "$RC" -eq 0 ]; then
+      exit 0
+    fi
+  else
+    if kill -0 "$SWAY_PID" 2>/dev/null; then
+      echo "=== gles2 timed out after 8s waiting for wayland socket; killing pid=$SWAY_PID ===" >> "$SWAY_LOG"
+      sync
+      kill -9 "$SWAY_PID" 2>/dev/null || true
+    fi
+    wait "$SWAY_PID" 2>/dev/null
+    RC=$?
+    sync
   fi
-  # Auto-fallback: if EGL/GLES2 failed to init, immediately launch pixman over nvidia-drm
-  # so the monitor still lights up at native resolution and you can inspect /var/log/ferrite-sway.log!
+  # Auto-fallback: if EGL/GLES2 failed or hung during init, immediately launch pixman
+  # over nvidia-drm so the monitor lights up at native resolution with full logs saved.
   {
-    echo "=== gles2 exited with rc=$RC; falling back to pixman on nvidia-drm ==="
+    echo "=== gles2 exited with rc=$RC (ready=$READY); falling back to pixman on nvidia-drm ==="
   } >> "$SWAY_LOG"
+  sync
   unset WLR_RENDER_DRM_DEVICE GBM_BACKEND __GLX_VENDOR_LIBRARY_NAME __EGL_VENDOR_LIBRARY_FILENAMES
   export WLR_RENDERER=pixman
-  exec sway --unsupported-gpu "$@" 2>>"$SWAY_LOG"
+  exec sway -d --unsupported-gpu "$@" 2>>"$SWAY_LOG"
 else
   # Firmware framebuffer / simpledrm software fallback (QEMU or nvidia.noprobe)
   SIZE=$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null || echo 1280,800)
