@@ -258,7 +258,7 @@ impl SyncObj {
         if point == 0 {
             s.binary.is_some() || !s.timeline.is_empty()
         } else {
-            s.signaled_point >= point || s.timeline.contains_key(&point)
+            s.signaled_point >= point || s.timeline.range(point..).next().is_some()
         }
     }
 
@@ -269,7 +269,7 @@ impl SyncObj {
                 || s.timeline.values().next_back().map(|f| f.is_signaled()).unwrap_or(false)
         } else {
             s.signaled_point >= point
-                || s.timeline.get(&point).map(|f| f.is_signaled()).unwrap_or(false)
+                || s.timeline.range(point..).next().map(|(_, f)| f.is_signaled()).unwrap_or(false)
         }
     }
 }
@@ -324,7 +324,7 @@ impl SyncObjTable {
                 let point = if (flags & 2) != 0 && b.len() >= 24 { g64(16) } else { 0 };
                 let fd = if (flags & 1) != 0 {
                     // DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE
-                    let fence = obj.find_fence(point).unwrap_or_else(|| DrmFence::new(true));
+                    let fence = obj.find_fence(point).ok_or(EINVAL)?;
                     SyncFile::create_fd(fence, true)?
                 } else {
                     let f = File::new(Arc::new(SyncObjFile { obj, ino: alloc_ino() }), O_RDWR, b"anon_inode:syncobj".to_vec())?;
@@ -422,7 +422,7 @@ impl SyncObjTable {
                 let dst = self.get(g32(4))?;
                 let src_pt = g64(8);
                 let dst_pt = g64(16);
-                let fence = src.find_fence(src_pt).unwrap_or_else(|| DrmFence::new(true));
+                let fence = src.find_fence(src_pt).ok_or(EINVAL)?;
                 dst.add_point(dst_pt, fence);
             }
             0xCD => { // DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL { u64 handles; u64 points; u32 count_handles; u32 flags; }

@@ -13,7 +13,7 @@ use core::ffi::c_void;
 #[unsafe(no_mangle)] pub static mut os_cc_tdx_enabled: u8 = 0;
 #[unsafe(no_mangle)] pub static mut os_cc_sme_enabled: u8 = 0;
 #[unsafe(no_mangle)] pub static mut os_tdisp_enabled: u8 = 0;
-#[unsafe(no_mangle)] pub static mut os_dma_buf_enabled: u8 = 1;
+#[unsafe(no_mangle)] pub static mut os_dma_buf_enabled: u8 = 0;
 #[unsafe(no_mangle)] pub static mut os_imex_channel_is_supported: u8 = 0;
 #[unsafe(no_mangle)] pub static mut nvidia_caps_root: *mut c_void = core::ptr::null_mut();
 

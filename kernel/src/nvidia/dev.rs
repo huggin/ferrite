@@ -346,7 +346,7 @@ impl NvFile {
                         let gid = gpu_id(g);
                         slot[CARD_INFO_GPU_ID..CARD_INFO_GPU_ID + 4].copy_from_slice(&gid.to_ne_bytes());
                         let irq = *(nv.add(NV_STATE_INTERRUPT_LINE) as *const u32);
-                        slot[CARD_INFO_INTERRUPT_LINE..CARD_INFO_INTERRUPT_LINE + 4].copy_from_slice(&irq.to_ne_bytes());
+                        slot[CARD_INFO_INTERRUPT_LINE..CARD_INFO_INTERRUPT_LINE + 2].copy_from_slice(&(irq as u16).to_ne_bytes());
                         let regs_ap = nv.add(NV_STATE_BARS + NV_GPU_BAR_INDEX_REGS * NV_APERTURE_SIZE);
                         let fb_ap = nv.add(NV_STATE_BARS + NV_GPU_BAR_INDEX_FB * NV_APERTURE_SIZE);
                         let reg_a = *(regs_ap.add(NV_APERTURE_CPU_ADDRESS) as *const u64);
@@ -517,7 +517,7 @@ impl Inode for NvFile {
             unsafe {
                 let alloc = *((n as *const u8).add(MAPPING_NODE_ALLOC) as *const *mut NvAlloc);
                 let page_index = *((n as *const u8).add(MAPPING_NODE_PAGE_INDEX) as *const u64) as usize;
-                let caching = *((n as *const u8).add(MAPPING_NODE_CACHING) as *const u32);
+                let mut caching = *((n as *const u8).add(MAPPING_NODE_CACHING) as *const u32);
                 let mut ranges = Vec::new();
                 if alloc.is_null() {
                     let num_ranges = *((n as *const u8).add(MAPPING_NODE_NUM_RANGES) as *const u64) as usize;
@@ -532,6 +532,10 @@ impl Inode for NvFile {
                         if !d.is_ctl() { d.all_mappings_revoked.store(false, Ordering::Release); }
                     }
                 } else {
+                    // Per Linux nv-mmap.c:617-618: osMapSystemMemory leaves context.caching == 0,
+                    // so sysmem mappings MUST inherit NvAlloc::cache_type (WC/UC/WB) to avoid
+                    // x86 PAT aliasing on GPU pushbuffers, notifiers, and command rings.
+                    caching = (*alloc).cache_type;
                     super::pci_mem::nv_inc_alloc_refcount(alloc as *mut c_void);
                 }
                 Ok(Arc::new(NvMmapObj {

@@ -184,6 +184,7 @@ type FnImportSemSurf = extern "C" fn(*mut c_void, u64, u64, *mut *mut c_void, *m
 type FnFreeSemSurf = extern "C" fn(*mut c_void, *mut c_void);
 type SemCbProc = extern "C" fn(*mut c_void);
 type FnRegSemCb = extern "C" fn(*mut c_void, *mut c_void, Option<SemCbProc>, *mut c_void, u64, u64, u64, *mut *mut c_void) -> u32;
+type FnUnregSemCb = extern "C" fn(*mut c_void, *mut c_void, u64, u64, *mut c_void) -> u8;
 type FnTryInitDispSem = extern "C" fn(*mut c_void, u32) -> u8;
 type FnSigDispSem = extern "C" fn(*mut c_void, u32);
 type FnCancelDispSem = extern "C" fn(*mut c_void, u32);
@@ -201,6 +202,11 @@ enum GemKind {
     SemSurfFenceCtx = 3,
 }
 
+struct SemCbToken {
+    fence: Arc<DrmFence>,
+    fired: AtomicBool,
+}
+
 struct NvGem {
     id: u64,
     kind: GemKind,
@@ -215,9 +221,10 @@ struct NvGem {
     owns_user_pins: bool,
     /// Implicit sync fence attached via `SEMSURF_FENCE_ATTACH`.
     resv_fence: SpinLock<Option<Arc<DrmFence>>>,
-    /// For `SemSurfFenceCtx`: `(NvKmsKapiSemaphoreSurface*, sem_map, index)`.
+    /// For `SemSurfFenceCtx`: `(NvKmsKapiSemaphoreSurface*, index, pending callbacks)`.
     semsurf: *mut c_void,
     semsurf_index: u64,
+    semsurf_cbs: SpinLock<Vec<(u64, *mut c_void, Arc<SemCbToken>)>>,
 }
 unsafe impl Send for NvGem {}
 unsafe impl Sync for NvGem {}
@@ -233,14 +240,24 @@ impl NvGem {
         if self.kapi_mem.is_null() || !self.is_vidmem { return None }
         let mut pa_ptr: *mut c_void = core::ptr::null_mut();
         let gc6_inc: FnGc6 = dev.kapi.fn_ptr(NVKMS_KAPI_FN_GC6_INC);
+        let gc6_dec: FnGc6 = dev.kapi.fn_ptr(NVKMS_KAPI_FN_GC6_DEC);
         let map_mem: FnMapMem = dev.kapi.fn_ptr(NVKMS_KAPI_FN_MAP_MEM);
+        let unmap: FnUnmapMem = dev.kapi.fn_ptr(NVKMS_KAPI_FN_UNMAP_MEM);
         let _ = gc6_inc(dev.p_dev);
         // NVKMS_KAPI_MAPPING_TYPE_USER = 1
         if map_mem(dev.p_dev, self.kapi_mem, 1, &mut pa_ptr) != 0 && !pa_ptr.is_null() {
             let pa = pa_ptr as u64;
-            self.vidmem_pa.store(pa, Ordering::Release);
-            Some(pa)
+            match self.vidmem_pa.compare_exchange(0, pa, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => Some(pa),
+                Err(existing) => {
+                    // Lost race against concurrent mapper: release duplicate BAR1 + GC6 ref.
+                    unmap(dev.p_dev, self.kapi_mem, 1, pa_ptr as *const c_void);
+                    let _ = gc6_dec(dev.p_dev);
+                    Some(existing)
+                }
+            }
         } else {
+            let _ = gc6_dec(dev.p_dev);
             None
         }
     }
@@ -273,8 +290,24 @@ impl Drop for NvGem {
     fn drop(&mut self) {
         let Some(dev) = NV_DRM_DEV.try_get() else { return };
         if self.kind == GemKind::SemSurfFenceCtx && !self.semsurf.is_null() {
+            // Unregister any pending RM semaphore callbacks BEFORE freeing the
+            // semaphore surface, and force-signal pending fences so waiters never hang.
+            let pending = core::mem::take(&mut *self.semsurf_cbs.lock());
+            let unreg: FnUnregSemCb = dev.kapi.fn_ptr(NVKMS_KAPI_FN_UNREG_SEM_CB);
+            for (wait_val, cb_handle, tok) in &pending {
+                if !tok.fired.load(Ordering::Acquire) && !cb_handle.is_null() {
+                    if unreg(dev.p_dev, self.semsurf, self.semsurf_index, *wait_val, *cb_handle) != 0 {
+                        // Callback canceled before firing: reclaim the raw Arc ref we gave RM.
+                        tok.fired.store(true, Ordering::Release);
+                        drop(unsafe { Arc::from_raw(Arc::as_ptr(tok)) });
+                    }
+                }
+            }
             let free_ss: FnFreeSemSurf = dev.kapi.fn_ptr(NVKMS_KAPI_FN_FREE_SEMSURF);
             free_ss(dev.p_dev, self.semsurf);
+            for (_, _, tok) in pending {
+                tok.fence.signal();
+            }
             return;
         }
         if self.owns_user_pins {
@@ -300,16 +333,16 @@ impl DmaBufOps for NvGem {
     fn size(&self) -> usize { self.size }
     fn mmio_page(&self, idx: u64) -> Option<(u64, bool)> {
         if !self.is_vidmem { return None }
-        let dev = NV_DRM_DEV.try_get()?;
-        let pa = self.ensure_vidmem_pa(dev)?;
+        // Pre-mapped in mmap_object / PRIME_HANDLE_TO_FD (never invoke NVKMS KAPI in #PF).
+        let pa = self.vidmem_pa.load(Ordering::Acquire);
+        if pa == 0 { return None }
         let off = idx * 4096;
         if off >= self.size as u64 { return None }
         Some((pa + off, true)) // BAR1 Write-Combining!
     }
     fn get_page(&self, idx: u64) -> KResult<usize> {
         if self.is_vidmem { return Err(ENODEV) }
-        let dev = NV_DRM_DEV.try_get().ok_or(ENODEV)?;
-        self.ensure_sys_pages(dev);
+        // Pre-populated in mmap_object / PRIME_HANDLE_TO_FD (never invoke NVKMS KAPI in #PF).
         let pages = self.sys_pages.lock();
         let &pa = pages.get(idx as usize).ok_or(EFAULT)?;
         let pfn = (pa >> 12) as usize;
@@ -642,8 +675,9 @@ extern "C" fn nvkms_event_callback(event: *const u8) {
 /// Callback invoked by RM when a semaphore surface reaches `wait_value`.
 extern "C" fn semsurf_fence_signal_cb(data: *mut c_void) {
     if !data.is_null() {
-        let fence = unsafe { Arc::from_raw(data as *const DrmFence) };
-        fence.signal();
+        let tok = unsafe { Arc::from_raw(data as *const SemCbToken) };
+        tok.fired.store(true, Ordering::Release);
+        tok.fence.signal();
     }
 }
 
@@ -697,7 +731,8 @@ impl NvDrmFile {
         }
         let d = Self::dev();
         let fence = DrmFence::new(false);
-        let raw_fence = Arc::into_raw(fence.clone()) as *mut c_void;
+        let tok = Arc::new(SemCbToken { fence: fence.clone(), fired: AtomicBool::new(false) });
+        let raw_tok = Arc::into_raw(tok.clone()) as *mut c_void;
         let mut cb_handle: *mut c_void = core::ptr::null_mut();
         let reg: FnRegSemCb = d.kapi.fn_ptr(NVKMS_KAPI_FN_REG_SEM_CB);
         // 0=FAILED, 1=SUCCESS, 2=ALREADY_SIGNALLED
@@ -705,22 +740,29 @@ impl NvDrmFile {
             d.p_dev,
             ctx_gem.semsurf,
             Some(semsurf_fence_signal_cb),
-            raw_fence,
+            raw_tok,
             ctx_gem.semsurf_index,
             wait_value,
             0,
             &mut cb_handle,
         );
         match res {
-            1 => Ok(fence),
+            1 => {
+                let mut cbs = ctx_gem.semsurf_cbs.lock();
+                cbs.retain(|(_, _, t)| !t.fired.load(Ordering::Acquire));
+                if !tok.fired.load(Ordering::Acquire) {
+                    cbs.push((wait_value, cb_handle, tok));
+                }
+                Ok(fence)
+            }
             2 => {
                 // Already signaled; reclaim the Arc ref we passed to callback
-                drop(unsafe { Arc::from_raw(raw_fence as *const DrmFence) });
+                drop(unsafe { Arc::from_raw(raw_tok as *const SemCbToken) });
                 fence.signal();
                 Ok(fence)
             }
             _ => {
-                drop(unsafe { Arc::from_raw(raw_fence as *const DrmFence) });
+                drop(unsafe { Arc::from_raw(raw_tok as *const SemCbToken) });
                 Err(EINVAL)
             }
         }
@@ -750,6 +792,7 @@ impl NvDrmFile {
                     resv_fence: SpinLock::new(None),
                     semsurf: core::ptr::null_mut(),
                     semsurf_index: 0,
+                    semsurf_cbs: SpinLock::new(Vec::new()),
                 });
                 p32(b, 24, self.add_gem(g));
             }
@@ -772,6 +815,7 @@ impl NvDrmFile {
                     resv_fence: SpinLock::new(None),
                     semsurf: core::ptr::null_mut(),
                     semsurf_index: 0,
+                    semsurf_cbs: SpinLock::new(Vec::new()),
                 });
                 p32(b, 16, self.add_gem(g));
             }
@@ -846,6 +890,7 @@ impl NvDrmFile {
                     resv_fence: SpinLock::new(None),
                     semsurf: core::ptr::null_mut(),
                     semsurf_index: 0,
+                    semsurf_cbs: SpinLock::new(Vec::new()),
                 });
                 p32(b, 0, self.add_gem(g));
                 b[5] = compressible;
@@ -915,6 +960,7 @@ impl NvDrmFile {
                     resv_fence: SpinLock::new(None),
                     semsurf: ss,
                     semsurf_index: index,
+                    semsurf_cbs: SpinLock::new(Vec::new()),
                 });
                 p32(b, 24, self.add_gem(g));
             }
@@ -996,10 +1042,17 @@ impl NvDrmFile {
             p32(&mut sp, NVKMS_CREATE_SURF_H, h);
             p32(&mut sp, NVKMS_CREATE_SURF_FMT, nvkms_fmt);
             if has_mod {
+                // Reject DRM_FORMAT_MOD_INVALID (0x00ff_ffff_ffff_ffff)
+                if modifier == 0x00ff_ffff_ffff_ffff { return Err(EINVAL) }
                 sp[NVKMS_CREATE_SURF_EXPLICIT] = 1;
                 if modifier == 0 {
                     p32(&mut sp, NVKMS_CREATE_SURF_LAYOUT, 1); // Pitch
                 } else {
+                    // Require NVIDIA vendor (0x03<<56), 2D block-linear (0x10),
+                    // and uncompressed (compression bits [25:23] == 0).
+                    if (modifier >> 56) != 0x03 || (modifier & 0x10) == 0 || ((modifier >> 23) & 0x7) != 0 {
+                        return Err(EINVAL);
+                    }
                     p32(&mut sp, NVKMS_CREATE_SURF_LAYOUT, 0); // BlockLinear
                     sp[NVKMS_CREATE_SURF_LOG2Y] = (modifier & 0xf) as u8;
                 }
@@ -1089,6 +1142,9 @@ impl NvDrmFile {
             p16(&mut req, l_off + NVKMS_LAYER_CFG_DSTH, if dh == 0 { mode.map(|m| m.h as u16).unwrap_or(fb.h as u16) } else { dh });
             // surfaceChanged | srcXYChanged | srcWHChanged | dstXYChanged | dstWHChanged = 0x1f
             req[l_off + NVKMS_LAYER_CFG_FLAGS] = 0x1f;
+        } else if active {
+            // Blanking an active CRTC (FB_ID=0 with mode_flags==0): mark surfaceChanged with surface=NULL
+            req[l_off + NVKMS_LAYER_CFG_FLAGS] = 0x01;
         }
 
         // Wait for any explicit/implicit GPU rendering fence before scanout flip
@@ -1118,10 +1174,11 @@ impl NvDrmFile {
         let apply: FnApplyCfg = d.kapi.fn_ptr(NVKMS_KAPI_FN_APPLY_MODESET);
         let ok = apply(d.p_dev, req.as_ptr(), reply.as_mut_ptr(), (!test_only) as u8);
         if ok == 0 {
+            let flip_res = g32(&reply, 0);
             if !test_only {
                 crate::println!(
-                    "nvidia-drm: apply_modeset FAILED head={} active={} dpys={:?} mode={:?} fb={} flags={:#x}",
-                    head, active, displays, mode.map(|m| (m.w, m.h, m.hz)), fb.is_some(), mode_flags
+                    "nvidia-drm: apply_modeset FAILED head={} active={} dpys={:?} mode={:?} fb={} flags={:#x} flipResult={}",
+                    head, active, displays, mode.map(|m| (m.w, m.h, m.hz)), fb.is_some(), mode_flags, flip_res
                 );
             }
             if use_hw_event {
@@ -1130,7 +1187,8 @@ impl NvDrmFile {
                     let _ = c.pending_flips.pop_back();
                 }
             }
-            return Err(EINVAL);
+            // NV_KMS_FLIP_RESULT_IN_PROGRESS = 2 -> EBUSY so wlroots retries cleanly
+            return Err(if flip_res == 2 { EBUSY } else { EINVAL });
         }
         if !test_only && !use_hw_event {
             if let Some(ud) = want_event {
@@ -1243,7 +1301,7 @@ impl NvDrmFile {
                 };
                 self.apply_head_commit(cid, head, mode_valid, &dpys, mode.as_ref(), fb.as_ref(), None, None, 0x07, false, None, false)?;
             }
-            0xA3 | 0xBB => {} // CURSOR / CURSOR2
+            0xA3 | 0xBB => return Err(ENXIO), // CURSOR / CURSOR2
             0xA6 => { // GETENCODER
                 let eid = g32(b, 0);
                 let k = d.kms.lock();
@@ -1350,6 +1408,7 @@ impl NvDrmFile {
                     let fb = k.fbs.get(&fb_id).cloned().ok_or(ENOENT)?;
                     let dpys: Vec<u32> = k.connectors.iter().filter(|c| c.connected).map(|c| c.dpy_handle).collect();
                     let cr = k.crtcs.iter_mut().find(|c| c.id == cid).ok_or(ENOENT)?;
+                    if !cr.pending_flips.is_empty() { return Err(EBUSY) }
                     let hw_ev = cr.active && cr.fb_id != 0;
                     cr.fb_id = fb_id;
                     (cr.head, dpys, cr.cur_mode.clone(), fb, hw_ev)
@@ -1389,6 +1448,7 @@ impl NvDrmFile {
                     resv_fence: SpinLock::new(None),
                     semsurf: core::ptr::null_mut(),
                     semsurf_index: 0,
+                    semsurf_cbs: SpinLock::new(Vec::new()),
                 });
                 p32(b, 16, self.add_gem(g));
                 p32(b, 20, pitch);
@@ -1444,6 +1504,7 @@ impl NvDrmFile {
                 let vals_ptr = g64(b, 32);
                 let user_data = g64(b, 48);
                 let test_only = (flags & 0x100) != 0;
+                let nonblock = (flags & 0x200) != 0;
                 let allow_modeset = (flags & 0x400) != 0;
                 let want_ev = if (flags & 1) != 0 { Some(user_data) } else { None };
                 if count_objs > 64 { return Err(EINVAL) }
@@ -1567,17 +1628,41 @@ impl NvDrmFile {
                     cursor += n;
                 }
                 if touched_heads.is_empty() { touched_heads.push(0); }
+                // Reject any attempt to attach an FB to a non-primary plane until overlay layers are wired.
+                if prop_planes.iter().any(|p| p.plane_type != 1 && p.fb_id != 0) {
+                    return Err(EINVAL);
+                }
+                if !test_only && nonblock {
+                    let k = d.kms.lock();
+                    for &head in &touched_heads {
+                        if let Some(cr) = k.crtcs.iter().find(|c| c.head == head) {
+                            if !cr.pending_flips.is_empty() { return Err(EBUSY) }
+                        }
+                    }
+                }
                 for &head in &touched_heads {
                     let cr = prop_crtcs.iter().find(|c| c.head == head).ok_or(ENOENT)?;
                     let old_cr = orig_crtcs.iter().find(|c| c.head == head).ok_or(ENOENT)?;
-                    let old_dpys: Vec<u32> = orig_conns.iter()
+                    let mut old_dpys: Vec<u32> = orig_conns.iter()
                         .filter(|c| c.connected && c.crtc_id == old_cr.id)
                         .map(|c| c.dpy_handle)
                         .collect();
-                    let dpys: Vec<u32> = prop_conns.iter()
-                        .filter(|c| c.connected && (c.crtc_id == cr.id || (c.crtc_id == 0 && head == 0 && cr.active)))
+                    if old_dpys.is_empty() && head == 0 && old_cr.active {
+                        old_dpys = orig_conns.iter()
+                            .filter(|c| c.connected && c.crtc_id == 0)
+                            .map(|c| c.dpy_handle)
+                            .collect();
+                    }
+                    let mut dpys: Vec<u32> = prop_conns.iter()
+                        .filter(|c| c.connected && c.crtc_id == cr.id)
                         .map(|c| c.dpy_handle)
                         .collect();
+                    if dpys.is_empty() && head == 0 && cr.active {
+                        dpys = prop_conns.iter()
+                            .filter(|c| c.connected && c.crtc_id == 0)
+                            .map(|c| c.dpy_handle)
+                            .collect();
+                    }
                     // Skip untouched inactive heads (e.g. heads 1..3 initialized to inactive by wlroots)
                     if !old_cr.active && !cr.active {
                         continue;
@@ -1652,22 +1737,24 @@ impl NvDrmFile {
 impl Drop for NvDrmFile {
     fn drop(&mut self) {
         let d = Self::dev();
-        // Extract owned FBs and release ownership OUTSIDE d.kms SpinLock!
+        // Always clean up this file's owned FBs and auth magics even if DROP_MASTER
+        // already cleared `d.master`. Drop Arc<NvFb> and release NVKMS ownership
+        // OUTSIDE `d.kms` SpinLock!
         let mut removed_fbs: Vec<Arc<NvFb>> = Vec::new();
-        let mut release_own = false;
-        if !self.is_render && d.master.compare_exchange(self.ino, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        {
             let mut k = d.kms.lock();
             let rm_ids: Vec<u32> = k.fbs.iter().filter(|(_, f)| f.owner == self.ino).map(|(&id, _)| id).collect();
             for id in rm_ids {
                 if let Some(fb) = k.fbs.remove(&id) { removed_fbs.push(fb); }
             }
             k.magics.retain(|_, &mut i| i != self.ino);
-            release_own = d.has_ownership.swap(false, Ordering::AcqRel);
         }
         drop(removed_fbs);
-        if release_own {
-            let rel: FnRelOwn = d.kapi.fn_ptr(NVKMS_KAPI_FN_RELEASE_OWNERSHIP);
-            rel(d.p_dev);
+        if !self.is_render && d.master.compare_exchange(self.ino, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            if d.has_ownership.swap(false, Ordering::AcqRel) {
+                let rel: FnRelOwn = d.kapi.fn_ptr(NVKMS_KAPI_FN_RELEASE_OWNERSHIP);
+                rel(d.p_dev);
+            }
         }
     }
 }
@@ -1790,11 +1877,23 @@ impl Inode for NvDrmFile {
             }
             0x1f => { // DROP_MASTER
                 if self.is_render { return Err(EACCES) }
-                d.master.compare_exchange(self.ino, 0, Ordering::AcqRel, Ordering::Acquire).map(|_| 0).map_err(|_| EINVAL)
+                d.master.compare_exchange(self.ino, 0, Ordering::AcqRel, Ordering::Acquire).map_err(|_| EINVAL)?;
+                if d.has_ownership.swap(false, Ordering::AcqRel) {
+                    let rel: FnRelOwn = d.kapi.fn_ptr(NVKMS_KAPI_FN_RELEASE_OWNERSHIP);
+                    rel(d.p_dev);
+                }
+                Ok(0)
             }
             0x2d => { // PRIME_HANDLE_TO_FD
                 let gem = self.gem(g32(b, 0))?;
                 let flags = g32(b, 4);
+                // Pre-map vidmem BAR1 / sysmem pages in syscall context so mmap(dmabuf_fd)
+                // never invokes NVKMS KAPI inside a page fault handler under mm.inner.
+                if gem.is_vidmem {
+                    let _ = gem.ensure_vidmem_pa(d);
+                } else {
+                    let _ = gem.ensure_sys_pages(d);
+                }
                 let fd = SharedDmaBuf::create_fd(gem, (flags & fs::O_CLOEXEC) != 0)?;
                 p32(b, 8, fd as u32);
                 Ok(0)
@@ -1898,26 +1997,23 @@ pub fn init() {
     let in_formats_blob_id = next_id;
     blobs.insert(in_formats_blob_id, build_in_formats_blob(generic_page_kind));
 
-    // Create CRTCs and Primary/Overlay planes per head
+    // Create CRTCs and Primary planes per head (expose only primary layer 0
+    // until overlay layers are wired in apply_head_commit, so wlroots/libliftoff
+    // never schedules surfaces onto an unprogrammed overlay layer).
     let mut crtcs = Vec::new();
     let mut planes = Vec::new();
     for h in 0..num_heads {
-        let nlayers = g32(&res, NVKMS_DEV_RES_NUM_LAYERS + (h as usize) * 4).clamp(1, 4);
         next_id += 1;
         let crtc_id = next_id;
-        let mut primary_plane_id = 0;
-        for l in 0..nlayers {
-            next_id += 1;
-            let pid = next_id;
-            if l == 0 { primary_plane_id = pid; }
-            planes.push(NvPlane {
-                id: pid, head: h, layer: l,
-                plane_type: if l == 0 { 1 } else { 0 },
-                crtc_id: 0, fb_id: 0,
-                src_x: 0, src_y: 0, src_w: 0, src_h: 0,
-                crtc_x: 0, crtc_y: 0, crtc_w: 0, crtc_h: 0,
-            });
-        }
+        next_id += 1;
+        let primary_plane_id = next_id;
+        planes.push(NvPlane {
+            id: primary_plane_id, head: h, layer: 0,
+            plane_type: 1,
+            crtc_id: 0, fb_id: 0,
+            src_x: 0, src_y: 0, src_w: 0, src_h: 0,
+            crtc_x: 0, crtc_y: 0, crtc_w: 0, crtc_h: 0,
+        });
         crtcs.push(NvCrtc {
             id: crtc_id, head: h, primary_plane_id,
             active: false, mode_blob_id: 0, cur_mode: None, fb_id: 0,

@@ -157,8 +157,11 @@ pub unsafe extern "C" fn nv_alloc_pages(
     let mut phys = Vec::with_capacity(n);
     let contig_order;
     if contiguous != 0 {
-        let order = order_for_pages(n);
-        let Some(pfn0) = frame::alloc_pages(order) else { return NV_ERR_NO_MEMORY };
+        // Use `alloc_contig_individual` so every page in `0..n` gets its own
+        // `refcount == 1` (preventing order-0 tail-page UAF/double-free when
+        // userspace maps & unmaps pages `i >= 1`), and unused buddy tail pages
+        // are immediately returned to the buddy allocator.
+        let Some(pfn0) = frame::alloc_contig_individual(n) else { return NV_ERR_NO_MEMORY };
         let base_pa = (pfn0 as u64) << 12;
         if zeroed != 0 {
             unsafe { core::ptr::write_bytes(p2v(base_pa) as *mut u8, 0, n * PAGE_SIZE) };
@@ -167,7 +170,7 @@ pub unsafe extern "C" fn nv_alloc_pages(
             phys.push(base_pa + (i as u64) * PAGE_SIZE as u64);
         }
         unsafe { *pte_array = base_pa };
-        contig_order = Some(order);
+        contig_order = None;
     } else {
         // Support compound chunking when page_size > 4096 (e.g. 64 KiB / 2 MiB)
         let chunk_pages = ((page_size as usize).max(PAGE_SIZE) / PAGE_SIZE).max(1);
@@ -337,7 +340,7 @@ pub unsafe extern "C" fn nv_alloc_user_mapping(
     _size: u64,
     _protect: u32,
     p_user_address: *mut u64,
-    pp_private: *mut *mut c_void,
+    _pp_private: *mut *mut c_void,
 ) -> NvStatus {
     if p_alloc.is_null() || p_user_address.is_null() { return NV_ERR_INVALID_ARGUMENT }
     let at = unsafe { &*(p_alloc as *const NvAlloc) };
@@ -345,7 +348,6 @@ pub unsafe extern "C" fn nv_alloc_user_mapping(
     if idx >= at.phys.len() { return NV_ERR_INVALID_ARGUMENT }
     unsafe {
         *p_user_address = at.phys[idx] + page_offset as u64;
-        if !pp_private.is_null() { *pp_private = core::ptr::null_mut(); }
     }
     NV_OK
 }
@@ -532,8 +534,7 @@ pub unsafe extern "C" fn os_lookup_user_io_memory(
 pub unsafe extern "C" fn os_alloc_pages_node(_nid: i32, size: u32, _flags: u32, p_address: *mut u64) -> NvStatus {
     if p_address.is_null() || size == 0 { return NV_ERR_INVALID_ARGUMENT }
     let npages = (size as usize).div_ceil(PAGE_SIZE);
-    let order = order_for_pages(npages);
-    let Some(pfn) = frame::alloc_pages(order) else { return NV_ERR_NO_MEMORY };
+    let Some(pfn) = frame::alloc_contig_individual(npages) else { return NV_ERR_NO_MEMORY };
     unsafe { *p_address = (pfn as u64) << 12 };
     NV_OK
 }
