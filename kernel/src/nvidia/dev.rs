@@ -197,6 +197,8 @@ pub fn close_gpu_by_id(id: u32) {
 /// Per-VMA mmap backing object created from RM's `nv_alloc_mapping_list_node_t`.
 struct NvMmapObj {
     ino: u64,
+    /// Base page offset (`off >> 12`) passed to `mmap()`, subtracted from VMA fault `idx`.
+    base_pgoff: u64,
     /// Backing RAM allocation (refcounted `NvAlloc`), if sysmem.
     alloc: *mut NvAlloc,
     page_index: usize,
@@ -224,7 +226,8 @@ impl Inode for NvMmapObj {
     fn seekable(&self) -> bool { false }
     fn mmio_page(&self, idx: u64) -> Option<(u64, bool)> {
         if !self.alloc.is_null() { return None }
-        let mut byte_off = idx * 4096;
+        let rel = idx.checked_sub(self.base_pgoff)?;
+        let mut byte_off = rel * 4096;
         for &(start, len) in &self.ranges {
             if byte_off < len {
                 let wc = self.caching == NV_MEMORY_WRITECOMBINED;
@@ -236,8 +239,9 @@ impl Inode for NvMmapObj {
     }
     fn get_page(&self, idx: u64) -> KResult<usize> {
         if self.alloc.is_null() { return Err(EFAULT) }
+        let rel = idx.checked_sub(self.base_pgoff).ok_or(EFAULT)?;
         let at = unsafe { &*self.alloc };
-        let pi = self.page_index.saturating_add(idx as usize);
+        let pi = self.page_index.saturating_add(rel as usize);
         let Some(&pa) = at.phys.get(pi) else { return Err(EFAULT) };
         let pfn = (pa >> 12) as usize;
         frame::get(pfn);
@@ -532,6 +536,7 @@ impl Inode for NvFile {
                 }
                 Ok(Arc::new(NvMmapObj {
                     ino: alloc_ino(),
+                    base_pgoff: off >> 12,
                     alloc,
                     page_index,
                     ranges,

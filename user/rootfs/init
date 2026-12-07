@@ -13,7 +13,7 @@ if [ -e /proc/net/pnp ]; then
   rm -f /etc/resolv.conf
   ln -s /proc/net/pnp /etc/resolv.conf
 fi
-# Persist full boot telemetry in background so interactive shell starts immediately
+# Persist full boot telemetry in background so interactive shell/Sway starts immediately
 (
   mkdir -p /var/log
   [ -f /var/log/ferrite-boot.log ] && cp /var/log/ferrite-boot.log /var/log/ferrite-boot.prev.log 2>/dev/null
@@ -34,14 +34,17 @@ fi
     ls -la /dev/input 2>/dev/null || true
     echo "=== nvidia/drm ==="
     ls -la /dev/nvidia* /dev/dri/* 2>/dev/null || true
-    if [ -e /dev/nvidia0 ]; then
+  } > /var/log/ferrite-boot.log 2>&1
+  sync
+  if [ -e /dev/nvidia0 ]; then
+    {
       echo "=== nvidia-smi ==="
       timeout 8 nvidia-smi 2>&1 || true
       echo "=== vulkaninfo ==="
       VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json timeout 8 vulkaninfo --summary 2>&1 || true
-    fi
-  } > /var/log/ferrite-boot.log 2>&1
-  sync
+    } >> /var/log/ferrite-boot.log 2>&1
+    sync
+  fi
   # a test boot entry (the RTX 5090 GSP boot test) only wants this log: power off
   grep -qw ferrite.poweroff /proc/cmdline && busybox poweroff -f
 ) &
@@ -71,12 +74,13 @@ if [ -n "$DEF_LINE" ] && command -v chroot >/dev/null 2>&1; then
   DEF_HOME=${DEF_LINE#*:}
   mkdir -p -m 700 /run/user/1000
   chown 1000:1000 /run/user/1000
+  touch /var/log/ferrite-sway.log /var/log/ferrite-desktop.log
+  chmod 0666 /var/log/ferrite-sway.log /var/log/ferrite-desktop.log
   if grep -qw ferrite.desktop /proc/cmdline && ! grep -qw ferrite.poweroff /proc/cmdline; then
     setsid -c chroot --userspec="$DEF_USER:$DEF_USER" / \
       env HOME="$DEF_HOME" USER="$DEF_USER" LOGNAME="$DEF_USER" TERM=linux LANG=en_US.UTF-8 \
       PATH="$DEF_HOME/.local/bin:$DEF_HOME/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/bin" \
       /usr/local/bin/desktop </dev/ttyS0 >/var/log/ferrite-desktop.log 2>&1 || true
-    cp /run/user/1000/sway.log /var/log/ferrite-sway.log 2>/dev/null || true
     sync
   fi
   while :; do

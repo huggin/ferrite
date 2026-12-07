@@ -211,15 +211,23 @@ fn enumerate_device(
         return None;
     }
 
-    // Read first 8 bytes of device descriptor to check bMaxPacketSize0 (for FS devices with mps=64)
+    // Read first 8 bytes of device descriptor to check bMaxPacketSize0 (for FS devices with mps < 64)
     let mut dev_desc = [0u8; 18];
     let get_dev8 = [0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 8, 0];
-    if ctrl.control_xfer(slot, get_dev8, true, &mut dev_desc[..8]).is_err() { ctrl.disable_slot(slot); return None }
-    if speed == 1 && dev_desc[7] > 8 {
+    if let Err(cc) = ctrl.control_xfer(slot, get_dev8, true, &mut dev_desc[..8]) {
+        crate::println!("usb {}: GET_DEV_DESC(8) failed (slot={}, speed={}, cc={})", sys_name, slot, speed, cc);
+        ctrl.disable_slot(slot);
+        return None;
+    }
+    if speed == 1 && dev_desc[7] > 0 && dev_desc[7] != 64 {
         let _ = ctrl.update_ep0_mps(slot, dev_desc[7] as u16);
     }
     let get_dev18 = [0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 18, 0];
-    if ctrl.control_xfer(slot, get_dev18, true, &mut dev_desc).is_err() { ctrl.disable_slot(slot); return None }
+    if let Err(cc) = ctrl.control_xfer(slot, get_dev18, true, &mut dev_desc) {
+        crate::println!("usb {}: GET_DEV_DESC(18) failed (slot={}, speed={}, cc={})", sys_name, slot, speed, cc);
+        ctrl.disable_slot(slot);
+        return None;
+    }
 
     let vid = u16::from_le_bytes([dev_desc[8], dev_desc[9]]);
     let pid = u16::from_le_bytes([dev_desc[10], dev_desc[11]]);
@@ -469,11 +477,17 @@ pub fn init() {
 
     let mut next_devnum: u8 = 2;
     let mut root_slots = alloc::collections::BTreeMap::new();
-    for port in 1..=ctrl.max_ports {
-        let Some(speed) = ctrl.probe_and_reset_port(port) else { continue };
-        let sys_name = format!("1-{}", port);
-        if let Some(slot) = enumerate_device(&ctrl, &sysfs_dirs, port, 0, 0, speed, 0, 0, sys_name.clone(), &mut next_devnum) {
-            root_slots.insert(port, (slot, sys_name));
+    // Only scan synchronously during early boot if rootfs is on USB mass storage (`root=/dev/sd*`);
+    // otherwise defer port enumeration + USB 2.0 debounce to a parallel kthread (`start_async_probe`)
+    // that runs concurrently with NVIDIA GSP-RM boot (cuts ~400 ms off boot and captures late USB2 ports).
+    let need_sync_scan = crate::cmdline().split(' ').any(|a| a.starts_with("root=/dev/sd"));
+    if need_sync_scan {
+        for port in 1..=ctrl.max_ports {
+            let Some(speed) = ctrl.probe_and_reset_port(port) else { continue };
+            let sys_name = format!("1-{}", port);
+            if let Some(slot) = enumerate_device(&ctrl, &sysfs_dirs, port, 0, 0, speed, 0, 0, sys_name.clone(), &mut next_devnum) {
+                root_slots.insert(port, (slot, sys_name));
+            }
         }
     }
     *USB_HOST.lock() = Some(UsbHostState {
@@ -481,5 +495,51 @@ pub fn init() {
         sysfs_dirs: sysfs_dirs.ok(),
         next_devnum,
         root_slots,
+    });
+}
+
+/// Spawn a parallel kernel thread to enumerate all USB root ports + hubs after
+/// the USB 2.0 post-HCRST connect-debounce window (250 ms), running concurrently
+/// with NVIDIA RM/NVKMS bring-up so keyboard/mouse light up with zero added boot delay.
+pub fn start_async_probe() {
+    let has_ctrl = USB_HOST.lock().is_some();
+    if !has_ctrl { return }
+    // Run on kworker so initial port scan is 100% parallel with `nvidia_init`
+    // yet strictly serialized with `handle_port_change()` hotplug callbacks!
+    crate::task::kthread::enqueue(|| {
+        let (ctrl, sysfs_pair) = {
+            let g = USB_HOST.lock();
+            let Some(st) = g.as_ref() else { return };
+            (st.ctrl.clone(), st.sysfs_dirs.clone())
+        };
+        // Wait out remaining USB 2.0 connect-debounce window (250 ms from xHCI RUN=1)
+        let target = ctrl.started_ns.saturating_add(250_000_000);
+        let now = crate::time::now();
+        if now < target {
+            let wq = crate::task::wait::WaitQueue::new();
+            let _ = crate::task::wait::wait_until(&[&wq], Some(target), || -> Option<()> { None });
+        }
+        // Drain any Port Status Change events buffered before kthread was ready
+        let _ = ctrl.take_pending_ports();
+        let sys_res = sysfs_pair.ok_or(ENOENT);
+        for port in 1..=ctrl.max_ports {
+            let already = USB_HOST.lock().as_ref().map(|st| st.root_slots.contains_key(&port)).unwrap_or(false);
+            if already { continue }
+            let Some(speed) = ctrl.probe_and_reset_port(port) else { continue };
+            let sys_name = format!("1-{}", port);
+            let mut devnum = {
+                let mut g = USB_HOST.lock();
+                let Some(st) = g.as_mut() else { return };
+                let n = st.next_devnum;
+                st.next_devnum = st.next_devnum.saturating_add(1);
+                n
+            };
+            if let Some(slot) = enumerate_device(&ctrl, &sys_res, port, 0, 0, speed, 0, 0, sys_name.clone(), &mut devnum) {
+                if let Some(st) = USB_HOST.lock().as_mut() {
+                    st.next_devnum = st.next_devnum.max(devnum);
+                    st.root_slots.insert(port, (slot, sys_name));
+                }
+            }
+        }
     });
 }

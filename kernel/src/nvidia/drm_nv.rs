@@ -245,18 +245,23 @@ impl NvGem {
         }
     }
     fn ensure_sys_pages(&self, dev: &NvDrmDev) -> bool {
-        let mut pages = self.sys_pages.lock();
-        if !pages.is_empty() { return true }
+        if !self.sys_pages.lock().is_empty() { return true }
         if self.kapi_mem.is_null() || self.is_vidmem { return false }
+        // Call NVKMS KAPI outside `self.sys_pages` SpinLock (IRQs must stay enabled).
         let get_pages: FnGetMemPages = dev.kapi.fn_ptr(NVKMS_KAPI_FN_GET_MEM_PAGES);
         let free_pages: FnFreeMemPages = dev.kapi.fn_ptr(NVKMS_KAPI_FN_FREE_MEM_PAGES);
         let mut ptr: *mut u64 = core::ptr::null_mut();
         let mut count: u32 = 0;
         if get_pages(dev.p_dev, self.kapi_mem, &mut ptr, &mut count) != 0 && !ptr.is_null() && count > 0 {
+            let mut local = Vec::with_capacity(count as usize);
             for i in 0..(count as usize) {
-                pages.push(unsafe { *ptr.add(i) });
+                local.push(unsafe { *ptr.add(i) });
             }
             free_pages(ptr);
+            let mut pages = self.sys_pages.lock();
+            if pages.is_empty() {
+                *pages = local;
+            }
             true
         } else {
             false
@@ -349,6 +354,7 @@ struct NvMode {
     w: u32,
     h: u32,
     hz: u32,
+    preferred: bool,
     width_mm: u32,
     height_mm: u32,
 }
@@ -358,6 +364,7 @@ struct NvConnector {
     encoder_id: u32,
     dpy_handle: u32,
     conn_type: u32,
+    conn_type_id: u32,
     head_mask: u32,
     connected: bool,
     edid_blob_id: u32,
@@ -426,7 +433,6 @@ struct NvKmsState {
     next_id: u32,
     in_formats_blob_id: u32,
     magics: BTreeMap<u32, u64>,
-    has_ownership: bool,
     next_disp_sem: u32,
 }
 
@@ -444,6 +450,7 @@ struct NvDrmDev {
     generic_page_kind: u8,
     semsurf_stride: u64,
     master: AtomicU64,
+    has_ownership: AtomicBool,
     kms: SpinLock<NvKmsState>,
 }
 unsafe impl Send for NvDrmDev {}
@@ -453,11 +460,12 @@ static NV_DRM_DEV: Once<NvDrmDev> = Once::new();
 
 fn kapi_mode_to_drm(raw: &[u8; NVKMS_DPY_MODE_SIZE], preferred: bool) -> NvMode {
     let pclk_hz = g32(raw, NVKMS_DPY_MODE_PCLK);
-    let clock_khz = pclk_hz / 1000;
+    let clock_khz = pclk_hz.saturating_add(500) / 1000;
     let hvis = g32(raw, NVKMS_DPY_MODE_HVIS) as u16;
     let hss = g32(raw, NVKMS_DPY_MODE_HSYNC_S) as u16;
     let hse = g32(raw, NVKMS_DPY_MODE_HSYNC_E) as u16;
     let htot = g32(raw, NVKMS_DPY_MODE_HTOTAL) as u16;
+    let hskew = g32(raw, NVKMS_DPY_MODE_HSKEW) as u16;
     let vvis = g32(raw, NVKMS_DPY_MODE_VVIS) as u16;
     let vss = g32(raw, NVKMS_DPY_MODE_VSYNC_S) as u16;
     let vse = g32(raw, NVKMS_DPY_MODE_VSYNC_E) as u16;
@@ -478,7 +486,7 @@ fn kapi_mode_to_drm(raw: &[u8; NVKMS_DPY_MODE_SIZE], preferred: bool) -> NvMode 
     let height_mm = g32(raw, NVKMS_DPY_MODE_HEIGHT_MM);
     let mut out = [0u8; 68];
     p32(&mut out, 0, clock_khz);
-    for (i, v) in [hvis, hss, hse, htot, 0u16, vvis, vss, vse, vtot, 0u16].iter().enumerate() {
+    for (i, v) in [hvis, hss, hse, htot, hskew, vvis, vss, vse, vtot, 0u16].iter().enumerate() {
         out[4 + i * 2..6 + i * 2].copy_from_slice(&v.to_ne_bytes());
     }
     p32(&mut out, 24, hz);
@@ -487,7 +495,92 @@ fn kapi_mode_to_drm(raw: &[u8; NVKMS_DPY_MODE_SIZE], preferred: bool) -> NvMode 
     p32(&mut out, 32, ty);
     let name = format!("{}x{}", hvis, vvis);
     out[36..36 + name.len().min(31)].copy_from_slice(&name.as_bytes()[..name.len().min(31)]);
-    NvMode { raw_kapi: *raw, drm_mode: out, w: hvis as u32, h: vvis as u32, hz, width_mm, height_mm }
+    NvMode { raw_kapi: *raw, drm_mode: out, w: hvis as u32, h: vvis as u32, hz, preferred, width_mm, height_mm }
+}
+
+/// Convert a raw 68-byte `struct drm_mode_modeinfo` into `NvMode` when a user-supplied
+/// mode blob isn't an exact entry in the cached connector modelist (mirrors `nvidia-drm-utils.c`).
+fn drm_mode_to_kapi(b: &[u8]) -> NvMode {
+    let clock_khz = g32(b, 0);
+    let u16_at = |o: usize| u16::from_ne_bytes([b[o], b[o + 1]]) as u32;
+    let hvis = u16_at(4);
+    let hss = u16_at(6);
+    let hse = u16_at(8);
+    let htot = u16_at(10);
+    let hskew = u16_at(12);
+    let vvis = u16_at(14);
+    let vss = u16_at(16);
+    let vse = u16_at(18);
+    let vtot = u16_at(20);
+    let vrefresh = g32(b, 24);
+    let dflags = g32(b, 28);
+    let mut kflags = 0u32;
+    if (dflags & (1 << 4)) != 0 { kflags |= 1 << 0; }
+    if (dflags & (1 << 5)) != 0 { kflags |= 1 << 1; }
+    if (dflags & (1 << 0)) != 0 { kflags |= 1 << 2; }
+    if (dflags & (1 << 1)) != 0 { kflags |= 1 << 3; }
+    if (dflags & (1 << 2)) != 0 { kflags |= 1 << 4; }
+    if (dflags & (1 << 3)) != 0 { kflags |= 1 << 5; }
+    let mut raw = [0u8; NVKMS_DPY_MODE_SIZE];
+    let hz = if vrefresh > 0 {
+        vrefresh
+    } else if htot > 0 && vtot > 0 {
+        ((clock_khz as u64 * 1000) / (htot as u64 * vtot as u64)).max(1) as u32
+    } else {
+        60
+    };
+    p32(&mut raw, NVKMS_DPY_MODE_REFRESH, hz * 1000);
+    p32(&mut raw, NVKMS_DPY_MODE_PCLK, clock_khz.saturating_mul(1000));
+    p32(&mut raw, NVKMS_DPY_MODE_HVIS, hvis);
+    p32(&mut raw, NVKMS_DPY_MODE_HSYNC_S, hss);
+    p32(&mut raw, NVKMS_DPY_MODE_HSYNC_E, hse);
+    p32(&mut raw, NVKMS_DPY_MODE_HTOTAL, htot);
+    p32(&mut raw, NVKMS_DPY_MODE_HSKEW, hskew);
+    p32(&mut raw, NVKMS_DPY_MODE_VVIS, vvis);
+    p32(&mut raw, NVKMS_DPY_MODE_VSYNC_S, vss);
+    p32(&mut raw, NVKMS_DPY_MODE_VSYNC_E, vse);
+    p32(&mut raw, NVKMS_DPY_MODE_VTOTAL, vtot);
+    p32(&mut raw, NVKMS_DPY_MODE_FLAGS, kflags);
+    let mut drm_mode = [0u8; 68];
+    drm_mode.copy_from_slice(&b[..68]);
+    NvMode { raw_kapi: raw, drm_mode, w: hvis, h: vvis, hz, preferred: false, width_mm: 0, height_mm: 0 }
+}
+
+fn match_drm_mode(all_modes: &[NvMode], b: &[u8]) -> Option<NvMode> {
+    if b.len() < 68 { return None }
+    // Exact 68-byte drm_mode_modeinfo match first (clock + timings + flags)
+    if let Some(m) = all_modes.iter().find(|m| m.drm_mode[..32] == b[..32]) {
+        return Some(m.clone());
+    }
+    let mw = u16::from_ne_bytes([b[4], b[5]]) as u32;
+    let mh = u16::from_ne_bytes([b[14], b[15]]) as u32;
+    let clk = g32(b, 0);
+    let hz = g32(b, 24);
+    if let Some(m) = all_modes.iter().find(|m| m.w == mw && m.h == mh && g32(&m.drm_mode, 0) == clk) {
+        return Some(m.clone());
+    }
+    if let Some(m) = all_modes.iter().find(|m| m.w == mw && m.h == mh && (hz == 0 || m.hz == hz)) {
+        return Some(m.clone());
+    }
+    if mw > 0 && mh > 0 && clk > 0 {
+        Some(drm_mode_to_kapi(b))
+    } else {
+        all_modes.iter().find(|m| m.w == mw && m.h == mh).cloned()
+    }
+}
+
+fn push_flip_event(q: &EventQ, crtc_id: u32, user_data: u64) {
+    let now = crate::time::now();
+    let mut e = [0u8; 32];
+    p32(&mut e, 0, 2); // DRM_EVENT_FLIP_COMPLETE
+    p32(&mut e, 4, 32);
+    p64(&mut e, 8, user_data);
+    p32(&mut e, 16, (now / 1_000_000_000) as u32);
+    p32(&mut e, 20, ((now % 1_000_000_000) / 1000) as u32);
+    p32(&mut e, 24, (now / 8_333_333) as u32);
+    p32(&mut e, 28, crtc_id);
+    q.q.lock().push_back(e);
+    q.wq.wake_all();
 }
 
 fn build_in_formats_blob(generic_page_kind: u8) -> Vec<u8> {
@@ -540,17 +633,7 @@ extern "C" fn nvkms_event_callback(event: *const u8) {
         };
         if let Some((crtc_id, (q_weak, user_data))) = completed {
             if let Some(q) = q_weak.upgrade() {
-                let now = crate::time::now();
-                let mut e = [0u8; 32];
-                p32(&mut e, 0, 2); // DRM_EVENT_FLIP_COMPLETE
-                p32(&mut e, 4, 32);
-                p64(&mut e, 8, user_data);
-                p32(&mut e, 16, (now / 1_000_000_000) as u32);
-                p32(&mut e, 20, ((now % 1_000_000_000) / 1000) as u32);
-                p32(&mut e, 24, (now / 8_333_333) as u32);
-                p32(&mut e, 28, crtc_id);
-                q.q.lock().push_back(e);
-                q.wq.wake_all();
+                push_flip_event(&q, crtc_id, user_data);
             }
         }
     }
@@ -596,13 +679,14 @@ impl NvDrmFile {
 
     fn ensure_ownership(&self) {
         let d = Self::dev();
-        let mut k = d.kms.lock();
-        if !k.has_ownership {
+        if !d.has_ownership.load(Ordering::Acquire) {
+            // Never call NVKMS KAPI while holding an IRQ-disabling SpinLock!
             let grab: FnGrabOwn = d.kapi.fn_ptr(NVKMS_KAPI_FN_GRAB_OWNERSHIP);
             let fb_dis: FnFbDisabled = d.kapi.fn_ptr(NVKMS_KAPI_FN_FB_DISABLED);
             if grab(d.p_dev) != 0 {
-                k.has_ownership = true;
-                fb_dis(d.p_dev);
+                if !d.has_ownership.swap(true, Ordering::AcqRel) {
+                    fb_dis(d.p_dev);
+                }
             }
         }
     }
@@ -848,14 +932,21 @@ impl NvDrmFile {
                 let post = g64(b, 16);
                 if pre >= post || ctx.semsurf.is_null() { return Err(EINVAL) }
                 let fence = SyncFile::from_fd(fd)?;
-                let ss_addr = ctx.semsurf as usize;
+                // Hold Arc<NvGem> to prevent UAF and defer NVKMS KAPI registration onto
+                // kworker so it never runs re-entrantly inside an RM callback lockchain.
+                let ctx_keep = ctx.clone();
                 let idx = ctx.semsurf_index;
                 fence.add_callback(move || {
-                    if let Some(d) = NV_DRM_DEV.try_get() {
-                        let reg: FnRegSemCb = d.kapi.fn_ptr(NVKMS_KAPI_FN_REG_SEM_CB);
-                        let mut h: *mut c_void = core::ptr::null_mut();
-                        let _ = reg(d.p_dev, ss_addr as *mut c_void, None, core::ptr::null_mut(), idx, pre, post, &mut h);
-                    }
+                    let c = ctx_keep.clone();
+                    crate::task::kthread::enqueue(move || {
+                        if let Some(d) = NV_DRM_DEV.try_get() {
+                            if !c.semsurf.is_null() {
+                                let reg: FnRegSemCb = d.kapi.fn_ptr(NVKMS_KAPI_FN_REG_SEM_CB);
+                                let mut h: *mut c_void = core::ptr::null_mut();
+                                let _ = reg(d.p_dev, c.semsurf, None, core::ptr::null_mut(), idx, pre, post, &mut h);
+                            }
+                        }
+                    });
                 });
             }
             0x57 => { // SEMSURF_FENCE_ATTACH (24B)
@@ -926,6 +1017,7 @@ impl NvDrmFile {
 
     fn apply_head_commit(
         &self,
+        crtc_id: u32,
         head: u32,
         active: bool,
         displays: &[u32],
@@ -933,7 +1025,8 @@ impl NvDrmFile {
         fb: Option<&Arc<NvFb>>,
         rect: Option<(u16, u16, u16, u16, i16, i16, u16, u16)>,
         in_fence: Option<Arc<DrmFence>>,
-        mode_changed: bool,
+        mode_flags: u8,
+        hw_flip_event: bool,
         want_event: Option<u64>,
         test_only: bool,
     ) -> KResult<()> {
@@ -945,6 +1038,11 @@ impl NvDrmFile {
 
         let h_off = NVKMS_REQ_CFG_HEADS + (head as usize) * NVKMS_HEAD_CFG_SIZE;
         let mc_off = h_off + NVKMS_HEAD_CFG_MODECFG;
+        // Per nvidia-drm-crtc.c / nvidia-drm-connector.c / nvkms-kapi.c:
+        // - olutFpNormScale MUST default to NVKMS_OLUT_FP_NORM_SCALE_DEFAULT (0xFFFF_FFFF)
+        // - colorFormat MUST default to NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN (3)
+        p32(&mut req, mc_off + NVKMS_HEAD_MODECFG_OLUT_SCALE, 0xFFFF_FFFF);
+        p32(&mut req, mc_off + NVKMS_HEAD_MODECFG_COLOR_FMT, 3);
         req[mc_off + NVKMS_HEAD_MODECFG_ACTIVE] = active as u8;
         if active {
             let ndpy = displays.len().min(16);
@@ -957,14 +1055,17 @@ impl NvDrmFile {
                     .copy_from_slice(&m.raw_kapi);
             }
         }
-        if mode_changed {
-            // activeChanged | displaysChanged | modeChanged = bits 0,1,2
-            req[h_off + NVKMS_HEAD_CFG_FLAGS] = 0x07;
-        }
+        req[h_off + NVKMS_HEAD_CFG_FLAGS] = mode_flags;
 
-        // Primary layer (layer 0): NvKmsKapiLayerConfig uses u16/i16 for src/dst geometry!
+        // Primary layer (layer 0): NvKmsKapiLayerConfig uses u16/i16 for src/dst geometry,
+        // and MUST carry NVKMS_IDENTITY_CSC_MATRIX (0x10000 on 3x4 diagonal) or KmsSetMode
+        // programs an all-zero CSC matrix resulting in a 100% black screen!
+        let l_off = h_off + NVKMS_HEAD_CFG_LAYERS;
+        let csc_off = l_off + NVKMS_LAYER_CFG_CSC;
+        p32(&mut req, csc_off + 0, 0x0001_0000);  // m[0][0] = 1.0 (S15.16)
+        p32(&mut req, csc_off + 20, 0x0001_0000); // m[1][1] = 1.0 (S15.16)
+        p32(&mut req, csc_off + 40, 0x0001_0000); // m[2][2] = 1.0 (S15.16)
         if let Some(fb) = fb {
-            let l_off = h_off + NVKMS_HEAD_CFG_LAYERS;
             let (sx, sy, sw, sh, dx, dy, dw, dh) = rect.unwrap_or((
                 0,
                 0,
@@ -1001,7 +1102,11 @@ impl NvDrmFile {
             unsafe { core::arch::asm!("sfence") };
         }
 
-        if !test_only {
+        // Per nvidia-drm-modeset.c:133 & 891-905: hardware only emits
+        // NVKMS_EVENT_TYPE_FLIP_OCCURRED when `old_active && old_fb != NULL && new_active`.
+        // On initial modeset or CRTC disable, synthesize DRM_EVENT_FLIP_COMPLETE immediately.
+        let use_hw_event = !test_only && want_event.is_some() && hw_flip_event;
+        if use_hw_event {
             if let Some(ud) = want_event {
                 let mut k = d.kms.lock();
                 if let Some(c) = k.crtcs.iter_mut().find(|c| c.head == head) {
@@ -1013,7 +1118,7 @@ impl NvDrmFile {
         let apply: FnApplyCfg = d.kapi.fn_ptr(NVKMS_KAPI_FN_APPLY_MODESET);
         let ok = apply(d.p_dev, req.as_ptr(), reply.as_mut_ptr(), (!test_only) as u8);
         if ok == 0 {
-            if !test_only && want_event.is_some() {
+            if use_hw_event {
                 let mut k = d.kms.lock();
                 if let Some(c) = k.crtcs.iter_mut().find(|c| c.head == head) {
                     let _ = c.pending_flips.pop_back();
@@ -1021,11 +1126,15 @@ impl NvDrmFile {
             }
             return Err(EINVAL);
         }
+        if !test_only && !use_hw_event {
+            if let Some(ud) = want_event {
+                push_flip_event(&self.ev, crtc_id, ud);
+            }
+        }
         Ok(())
     }
 
-    fn obj_props(&self, obj_id: u32) -> KResult<Vec<(u32, u64)>> {
-        let k = Self::dev().kms.lock();
+    fn obj_props_locked(k: &NvKmsState, obj_id: u32) -> KResult<Vec<(u32, u64)>> {
         if let Some(c) = k.connectors.iter().find(|c| c.id == obj_id) {
             return Ok(vec![
                 (P_DPMS, c.dpms),
@@ -1060,6 +1169,11 @@ impl NvDrmFile {
             ]);
         }
         Err(ENOENT)
+    }
+
+    fn obj_props(&self, obj_id: u32) -> KResult<Vec<(u32, u64)>> {
+        let k = Self::dev().kms.lock();
+        Self::obj_props_locked(&k, obj_id)
     }
 
     fn mode_ioctl(&self, nr: u32, b: &mut [u8]) -> KResult<i64> {
@@ -1110,13 +1224,9 @@ impl NvDrmFile {
                         }
                     } else { None };
                     let req_mode = if mode_valid {
-                        let mw = u16::from_ne_bytes([b[40], b[41]]) as u32;
-                        let mh = u16::from_ne_bytes([b[50], b[51]]) as u32;
-                        let hz = g32(b, 60);
-                        k.connectors.iter().flat_map(|c| c.modes.iter())
-                            .find(|m| m.w == mw && m.h == mh && (hz == 0 || m.hz == hz))
-                            .or_else(|| k.connectors.iter().flat_map(|c| c.modes.iter()).next())
-                            .cloned()
+                        let all_modes: Vec<NvMode> = k.connectors.iter().flat_map(|c| c.modes.iter().cloned()).collect();
+                        match_drm_mode(&all_modes, &b[36..104])
+                            .or_else(|| all_modes.into_iter().next())
                     } else { None };
                     let dpys: Vec<u32> = k.connectors.iter().filter(|c| c.connected).map(|c| c.dpy_handle).collect();
                     let cr = k.crtcs.iter_mut().find(|c| c.id == cid).ok_or(ENOENT)?;
@@ -1125,7 +1235,7 @@ impl NvDrmFile {
                     cr.fb_id = fb.as_ref().map(|f| f.id).unwrap_or(0);
                     (cr.head, dpys, req_mode, fb)
                 };
-                self.apply_head_commit(head, mode_valid, &dpys, mode.as_ref(), fb.as_ref(), None, None, true, None, false)?;
+                self.apply_head_commit(cid, head, mode_valid, &dpys, mode.as_ref(), fb.as_ref(), None, None, 0x07, false, None, false)?;
             }
             0xA3 | 0xBB => {} // CURSOR / CURSOR2
             0xA6 => { // GETENCODER
@@ -1139,10 +1249,11 @@ impl NvDrmFile {
             }
             0xA7 => { // GETCONNECTOR
                 let cid = g32(b, 48);
-                let (enc, modes, props, conn_type, connected) = {
+                let (enc, active_enc, modes, props, conn_type, conn_type_id, connected) = {
                     let k = d.kms.lock();
                     let c = k.connectors.iter().find(|c| c.id == cid).ok_or(ENOENT)?;
-                    (c.encoder_id, c.modes.clone(), self.obj_props(cid)?, c.conn_type, c.connected)
+                    let active_enc = if c.crtc_id != 0 { c.encoder_id } else { 0 };
+                    (c.encoder_id, active_enc, c.modes.clone(), Self::obj_props_locked(&k, cid)?, c.conn_type, c.conn_type_id, c.connected)
                 };
                 put_ids(b, 0, 40, &[enc])?;
                 if g32(b, 32) as usize >= modes.len() && !modes.is_empty() {
@@ -1158,9 +1269,9 @@ impl NvDrmFile {
                     uaccess::copy_to_user(g64(b, 24), &vals)?;
                 }
                 p32(b, 36, props.len() as u32);
-                p32(b, 44, enc);
+                p32(b, 44, active_enc);
                 p32(b, 52, conn_type);
-                p32(b, 56, 1);
+                p32(b, 56, conn_type_id);
                 p32(b, 60, if connected { 1 } else { 2 });
                 let (mm_w, mm_h) = modes.first().map(|m| (m.width_mm, m.height_mm)).unwrap_or((0, 0));
                 p32(b, 64, mm_w); p32(b, 68, mm_h);
@@ -1221,22 +1332,24 @@ impl NvDrmFile {
             }
             0xAF | 0xD0 => { // RMFB / CLOSEFB
                 let id = g32(b, 0);
-                let mut k = d.kms.lock();
-                k.fbs.remove(&id).ok_or(ENOENT)?;
+                // Drop Arc<NvFb> (which calls destroySurface KAPI) OUTSIDE d.kms SpinLock!
+                let removed = d.kms.lock().fbs.remove(&id).ok_or(ENOENT)?;
+                drop(removed);
             }
             0xB0 => { // PAGE_FLIP
                 if !self.is_master() { return Err(EACCES) }
                 let (cid, fb_id, flags, ud) = (g32(b, 0), g32(b, 4), g32(b, 8), g64(b, 16));
-                let (head, dpys, mode, fb) = {
+                let (head, dpys, mode, fb, hw_ev) = {
                     let mut k = d.kms.lock();
                     let fb = k.fbs.get(&fb_id).cloned().ok_or(ENOENT)?;
                     let dpys: Vec<u32> = k.connectors.iter().filter(|c| c.connected).map(|c| c.dpy_handle).collect();
                     let cr = k.crtcs.iter_mut().find(|c| c.id == cid).ok_or(ENOENT)?;
+                    let hw_ev = cr.active && cr.fb_id != 0;
                     cr.fb_id = fb_id;
-                    (cr.head, dpys, cr.cur_mode.clone(), fb)
+                    (cr.head, dpys, cr.cur_mode.clone(), fb, hw_ev)
                 };
                 let ev = if (flags & 1) != 0 { Some(ud) } else { None };
-                self.apply_head_commit(head, true, &dpys, mode.as_ref(), Some(&fb), None, None, false, ev, false)?;
+                self.apply_head_commit(cid, head, true, &dpys, mode.as_ref(), Some(&fb), None, None, 0, hw_ev, ev, false)?;
             }
             0xB1 => {} // DIRTYFB (no-op for hardware scanout)
             0xB2 => { // CREATE_DUMB
@@ -1245,11 +1358,15 @@ impl NvDrmFile {
                 let pitch = (w * bpp.div_ceil(8)).next_multiple_of(d.pitch_align.max(64));
                 let size = (pitch as u64 * h as u64).next_multiple_of(4096);
                 let mut params = [0u8; NVKMS_ALLOC_MEM_SIZE];
+                let mut compressible: u8 = 0;
                 p32(&mut params, NVKMS_ALLOC_MEM_LAYOUT, 1); // Pitch
                 p32(&mut params, NVKMS_ALLOC_MEM_TYPE, 0);   // SCANOUT
                 p64(&mut params, NVKMS_ALLOC_MEM_BYTES, size);
                 params[NVKMS_ALLOC_MEM_NO_CACHE] = 1;
                 params[NVKMS_ALLOC_MEM_VIDMEM] = d.has_vidmem as u8;
+                unsafe {
+                    *(params.as_mut_ptr().add(NVKMS_ALLOC_MEM_COMPR) as *mut *mut u8) = &mut compressible;
+                }
                 let alloc_mem: FnAllocMem = d.kapi.fn_ptr(NVKMS_KAPI_FN_ALLOC_MEM);
                 let is_vm: FnIsBoolMem = d.kapi.fn_ptr(NVKMS_KAPI_FN_IS_VIDMEM);
                 let mem = alloc_mem(d.p_dev, params.as_mut_ptr());
@@ -1272,7 +1389,11 @@ impl NvDrmFile {
                 p64(b, 24, size);
             }
             0xB3 => { p64(b, 8, self.gem(g32(b, 0))?.id << 32); } // MAP_DUMB
-            0xB4 | 0x09 => { self.handles.lock().remove(&g32(b, 0)).ok_or(EINVAL)?; }
+            0xB4 | 0x09 => {
+                // Drop Arc<NvGem> (unmapMemory/freeMemory KAPI) OUTSIDE self.handles SpinLock!
+                let removed = self.handles.lock().remove(&g32(b, 0)).ok_or(EINVAL)?;
+                drop(removed);
+            }
             0xB5 => { // GETPLANERESOURCES
                 let ids: Vec<u32> = d.kms.lock().planes.iter().map(|p| p.id).collect();
                 put_ids(b, 0, 8, &ids)?;
@@ -1353,7 +1474,7 @@ impl NvDrmFile {
                 #[derive(Clone)]
                 struct PropConn { id: u32, dpy_handle: u32, connected: bool, crtc_id: u32 }
 
-                let (mut prop_crtcs, mut prop_planes, mut prop_conns, fbs_snap, blobs_snap, all_modes) = {
+                let (orig_crtcs, orig_conns, mut prop_crtcs, mut prop_planes, mut prop_conns, fbs_snap, blobs_snap, all_modes) = {
                     let k = d.kms.lock();
                     let crtcs: Vec<PropCrtc> = k.crtcs.iter().map(|c| PropCrtc {
                         id: c.id, head: c.head, active: c.active, mode_blob_id: c.mode_blob_id,
@@ -1368,7 +1489,7 @@ impl NvDrmFile {
                         id: c.id, dpy_handle: c.dpy_handle, connected: c.connected, crtc_id: c.crtc_id,
                     }).collect();
                     let modes: Vec<NvMode> = k.connectors.iter().flat_map(|c| c.modes.iter().cloned()).collect();
-                    (crtcs, planes, conns, k.fbs.clone(), k.blobs.clone(), modes)
+                    (crtcs.clone(), conns.clone(), crtcs, planes, conns, k.fbs.clone(), k.blobs.clone(), modes)
                 };
 
                 let mut cursor = 0usize;
@@ -1388,15 +1509,8 @@ impl NvDrmFile {
                                     if val == 0 {
                                         cr.cur_mode = None;
                                     } else if let Some(blob) = blobs_snap.get(&(val as u32)) {
-                                        if blob.len() >= 68 {
-                                            let mw = u16::from_ne_bytes([blob[4], blob[5]]) as u32;
-                                            let mh = u16::from_ne_bytes([blob[14], blob[15]]) as u32;
-                                            let hz = g32(blob, 24);
-                                            let matched = all_modes.iter()
-                                                .find(|m| m.w == mw && m.h == mh && (hz == 0 || m.hz == hz))
-                                                .or_else(|| all_modes.iter().find(|m| m.w == mw && m.h == mh))
-                                                .cloned();
-                                            if let Some(m) = matched { cr.cur_mode = Some(m); }
+                                        if let Some(m) = match_drm_mode(&all_modes, blob) {
+                                            cr.cur_mode = Some(m);
                                         }
                                     }
                                 }
@@ -1449,11 +1563,25 @@ impl NvDrmFile {
                 if touched_heads.is_empty() { touched_heads.push(0); }
                 for &head in &touched_heads {
                     let cr = prop_crtcs.iter().find(|c| c.head == head).ok_or(ENOENT)?;
+                    let old_cr = orig_crtcs.iter().find(|c| c.head == head).ok_or(ENOENT)?;
+                    let old_dpys: Vec<u32> = orig_conns.iter()
+                        .filter(|c| c.connected && c.crtc_id == old_cr.id)
+                        .map(|c| c.dpy_handle)
+                        .collect();
                     let dpys: Vec<u32> = prop_conns.iter()
                         .filter(|c| c.connected && (c.crtc_id == cr.id || (c.crtc_id == 0 && head == 0 && cr.active)))
                         .map(|c| c.dpy_handle)
                         .collect();
-                    let fb = fbs_snap.get(&cr.fb_id).cloned();
+                    // Skip untouched inactive heads (e.g. heads 1..3 initialized to inactive by wlroots)
+                    if !old_cr.active && !cr.active {
+                        continue;
+                    }
+                    let mut mode_flags = 0u8;
+                    if cr.active != old_cr.active { mode_flags |= 1 << 0; }
+                    if dpys != old_dpys || (allow_modeset && cr.active != old_cr.active) { mode_flags |= 1 << 1; }
+                    if cr.mode_blob_id != old_cr.mode_blob_id || (allow_modeset && cr.active && !old_cr.active) { mode_flags |= 1 << 2; }
+                    let hw_ev = old_cr.active && old_cr.fb_id != 0 && cr.active;
+                    let fb = if cr.active { fbs_snap.get(&cr.fb_id).cloned() } else { None };
                     let rect = prop_planes.iter()
                         .find(|p| p.head == head && p.plane_type == 1)
                         .map(|p| (
@@ -1466,7 +1594,7 @@ impl NvDrmFile {
                             p.crtc_w as u16,
                             p.crtc_h as u16,
                         ));
-                    self.apply_head_commit(head, cr.active, &dpys, cr.cur_mode.as_ref(), fb.as_ref(), rect, in_fence.clone(), allow_modeset, want_ev, test_only)?;
+                    self.apply_head_commit(cr.id, head, cr.active, &dpys, cr.cur_mode.as_ref(), fb.as_ref(), rect, in_fence.clone(), mode_flags, hw_ev, want_ev, test_only)?;
                 }
                 if !test_only {
                     let mut k = d.kms.lock();
@@ -1518,15 +1646,22 @@ impl NvDrmFile {
 impl Drop for NvDrmFile {
     fn drop(&mut self) {
         let d = Self::dev();
+        // Extract owned FBs and release ownership OUTSIDE d.kms SpinLock!
+        let mut removed_fbs: Vec<Arc<NvFb>> = Vec::new();
+        let mut release_own = false;
         if !self.is_render && d.master.compare_exchange(self.ino, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
             let mut k = d.kms.lock();
-            k.fbs.retain(|_, f| f.owner != self.ino);
-            k.magics.retain(|_, &mut i| i != self.ino);
-            if k.has_ownership {
-                let rel: FnRelOwn = d.kapi.fn_ptr(NVKMS_KAPI_FN_RELEASE_OWNERSHIP);
-                rel(d.p_dev);
-                k.has_ownership = false;
+            let rm_ids: Vec<u32> = k.fbs.iter().filter(|(_, f)| f.owner == self.ino).map(|(&id, _)| id).collect();
+            for id in rm_ids {
+                if let Some(fb) = k.fbs.remove(&id) { removed_fbs.push(fb); }
             }
+            k.magics.retain(|_, &mut i| i != self.ino);
+            release_own = d.has_ownership.swap(false, Ordering::AcqRel);
+        }
+        drop(removed_fbs);
+        if release_own {
+            let rel: FnRelOwn = d.kapi.fn_ptr(NVKMS_KAPI_FN_RELEASE_OWNERSHIP);
+            rel(d.p_dev);
         }
     }
 }
@@ -1553,6 +1688,14 @@ impl Inode for NvDrmFile {
         let gem = self.handles.lock().values().find(|g| g.id == (off >> 32)).cloned();
         Some(match gem {
             Some(g) if (off & 0xffff_ffff) + len <= g.size as u64 => {
+                // Pre-map vidmem BAR1 / sysmem pages here (in syscall context with IRQs enabled)
+                // instead of inside page fault handlers.
+                let dev = Self::dev();
+                if g.is_vidmem {
+                    let _ = g.ensure_vidmem_pa(dev);
+                } else {
+                    let _ = g.ensure_sys_pages(dev);
+                }
                 Ok(Arc::new(NvGemMap { base_pgoff: g.id << 20, gem: g, ino: self.ino }) as Arc<dyn Inode>)
             }
             _ => Err(EINVAL),
@@ -1789,6 +1932,7 @@ pub fn init() {
     let ndpys = (dpy_count as usize).min(16);
 
     let mut connectors = Vec::new();
+    let mut type_counts: BTreeMap<u32, u32> = BTreeMap::new();
     for i in 0..ndpys {
         let dpy = dpy_handles[i];
         let mut sinfo = vec![0u8; NVKMS_STATIC_DPY_SIZE];
@@ -1810,6 +1954,11 @@ pub fn init() {
                 _ => 11,
             };
         }
+        let type_id = {
+            let cnt = type_counts.entry(drm_conn_type).or_insert(0);
+            *cnt += 1;
+            *cnt
+        };
 
         let mut dyn_p = vec![0u8; NVKMS_DYN_DPY_SIZE];
         p32(&mut dyn_p, NVKMS_DYN_DPY_HANDLE, dpy);
@@ -1823,7 +1972,9 @@ pub fn init() {
                 edid_blob_id = next_id;
                 blobs.insert(edid_blob_id, dyn_p[NVKMS_DYN_DPY_EDID_BUF..NVKMS_DYN_DPY_EDID_BUF + edid_len].to_vec());
             }
-            for midx in 0..128u32 {
+            // Enumerate all candidate modes without an arbitrary 128-entry cap (mirrors nvidia-drm-connector.c)
+            let mut midx = 0u32;
+            loop {
                 let mut raw_m = [0u8; NVKMS_DPY_MODE_SIZE];
                 let mut valid = 0u8;
                 let mut pref = 0u8;
@@ -1832,9 +1983,17 @@ pub fn init() {
                 if valid != 0 {
                     modes.push(kapi_mode_to_drm(&raw_m, pref != 0));
                 }
+                midx += 1;
+                if midx >= 4096 { break }
             }
+            // Sort like Linux drm_mode_sort: PREFERRED first, then largest pixel area, then highest refresh rate
+            modes.sort_by(|a, b| {
+                b.preferred.cmp(&a.preferred)
+                    .then_with(|| ((b.w as u64) * (b.h as u64)).cmp(&((a.w as u64) * (a.h as u64))))
+                    .then_with(|| b.hz.cmp(&a.hz))
+            });
             if let Some(m0) = modes.first() {
-                crate::println!("nvidia-drm: {}: dpy {:#x} CONNECTED ({} modes, top {}x{}@{}Hz)", bdf, dpy, modes.len(), m0.w, m0.h, m0.hz);
+                crate::println!("nvidia-drm: {}: dpy {:#x} CONNECTED ({} modes, top {}x{}@{}Hz pref={})", bdf, dpy, modes.len(), m0.w, m0.h, m0.hz, m0.preferred);
             }
         }
         next_id += 1;
@@ -1846,6 +2005,7 @@ pub fn init() {
             encoder_id: enc_id,
             dpy_handle: dpy,
             conn_type: drm_conn_type,
+            conn_type_id: type_id,
             head_mask,
             connected,
             edid_blob_id,
@@ -1868,12 +2028,12 @@ pub fn init() {
         generic_page_kind,
         semsurf_stride,
         master: AtomicU64::new(0),
+        has_ownership: AtomicBool::new(false),
         kms: SpinLock::new(NvKmsState {
             crtcs, planes, connectors,
             fbs: BTreeMap::new(), blobs,
             next_id, in_formats_blob_id,
             magics: BTreeMap::new(),
-            has_ownership: false,
             next_disp_sem: 0,
         }),
     });

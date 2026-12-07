@@ -227,9 +227,20 @@ pub fn scanout() -> Option<(u64, u32, u32, u32)> {
 /// good (console text, KD_TEXT and the panic banner all go through it), and
 /// refuse /dev/fb0 maps and DRM presents from here on.
 pub fn detach() {
-    DETACHED.store(true, Ordering::Release);
     FBCON_ACTIVE.store(false, Ordering::Release);
     *FBCON.lock() = None;
+    // Clear UEFI GOP framebuffer to clean dark background before handing BAR1
+    // back to GSP-RM so stale boot text doesn't linger during modeset transition.
+    if !DETACHED.swap(true, Ordering::AcqRel) {
+        if let Some(f) = FB.try_get() {
+            let base = f.va as *mut u32;
+            let stride_px = (f.stride_bytes as usize) / 4;
+            for y in 0..f.height as usize {
+                let row = unsafe { core::slice::from_raw_parts_mut(base.add(y * stride_px), f.width as usize) };
+                row.fill(FBC_BG);
+            }
+        }
+    }
 }
 
 /// /sys/class/graphics/fb0/virtual_size ("W,H"), as on Linux.

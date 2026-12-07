@@ -253,6 +253,15 @@ impl SyncObj {
         best
     }
 
+    pub fn is_point_available(&self, point: u64) -> bool {
+        let s = self.st.lock();
+        if point == 0 {
+            s.binary.is_some() || !s.timeline.is_empty()
+        } else {
+            s.signaled_point >= point || s.timeline.contains_key(&point)
+        }
+    }
+
     pub fn is_point_signaled(&self, point: u64) -> bool {
         let s = self.st.lock();
         if point == 0 {
@@ -437,23 +446,27 @@ impl SyncObjTable {
 
 fn wait_syncobjs(objs: &[Arc<SyncObj>], points: Option<&[u64]>, timeout_abs_ns: i64, flags: u32) -> KResult<u32> {
     let wait_all = (flags & 1) != 0;
+    let wait_avail = (flags & 4) != 0; // DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE
     let deadline = if timeout_abs_ns <= 0 {
         Some(0u64)
     } else {
         Some(timeout_abs_ns as u64)
+    };
+    let ready = |o: &Arc<SyncObj>, pt: u64| -> bool {
+        if wait_avail { o.is_point_available(pt) } else { o.is_point_signaled(pt) }
     };
     let check = || -> Option<u32> {
         if wait_all {
             let mut all = true;
             for (i, o) in objs.iter().enumerate() {
                 let pt = points.map(|p| p[i]).unwrap_or(0);
-                if !o.is_point_signaled(pt) { all = false; break }
+                if !ready(o, pt) { all = false; break }
             }
             if all { Some(0) } else { None }
         } else {
             for (i, o) in objs.iter().enumerate() {
                 let pt = points.map(|p| p[i]).unwrap_or(0);
-                if o.is_point_signaled(pt) { return Some(i as u32) }
+                if ready(o, pt) { return Some(i as u32) }
             }
             None
         }

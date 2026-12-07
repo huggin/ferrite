@@ -61,11 +61,18 @@ pub fn register_minor(minor: u8, open_fn: OpenMinorFn, pci_bdf: Option<&str>) {
     let uev = format!("MAJOR={MAJOR}\nMINOR={minor}\nDEVNAME=dri/{devname}\nDEVTYPE=drm_minor\n");
     crate::sysfs::put_file(&node_dir, b"dev", dev_str.as_bytes());
     crate::sysfs::put_file(&node_dir, b"uevent", uev.as_bytes());
+    let _ = node_dir.unlink(b"subsystem", false);
     let _ = node_dir.symlink(b"subsystem", b"../../../../../class/drm");
     let pname = parent.rsplit('/').next().unwrap_or("");
+    let _ = node_dir.unlink(b"device", false);
     let _ = node_dir.symlink(b"device", format!("../../../{pname}").as_bytes());
-    let _ = crate::sysfs::mkdirs("class/drm").symlink(devname.as_bytes(), format!("../../{parent}/drm/{devname}").as_bytes());
-    let _ = crate::sysfs::mkdirs("dev/char").symlink(format!("{MAJOR}:{minor}").as_bytes(), format!("../../{parent}/drm/{devname}").as_bytes());
+    let class_drm = crate::sysfs::mkdirs("class/drm");
+    let _ = class_drm.unlink(devname.as_bytes(), false);
+    let _ = class_drm.symlink(devname.as_bytes(), format!("../../{parent}/drm/{devname}").as_bytes());
+    let dev_char = crate::sysfs::mkdirs("dev/char");
+    let dev_key = format!("{MAJOR}:{minor}");
+    let _ = dev_char.unlink(dev_key.as_bytes(), false);
+    let _ = dev_char.symlink(dev_key.as_bytes(), format!("../../{parent}/drm/{devname}").as_bytes());
 }
 
 /// Shared PRIME DMA-BUF backing interface usable by both `simpledrm` and `nvidia-drm`.

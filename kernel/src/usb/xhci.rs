@@ -175,8 +175,10 @@ unsafe impl Send for XhciInner {}
 pub struct Xhci {
     pub pci: Arc<Dev>,
     pub max_ports: u8,
+    pub started_ns: u64,
     inner: SpinLock<XhciInner>,
     cmd_lock: SpinLock<()>,
+    pending_ports: SpinLock<Vec<u8>>,
     wq: WaitQueue,
     irq_count: AtomicU64,
     use_irqs: AtomicBool,
@@ -298,14 +300,25 @@ impl XhciInner {
 }
 
 impl Xhci {
-    fn dispatch_cbs(cbs: (Vec<(IntrCallback, u8, u8, Vec<u8>)>, Vec<(XferCallback, u8, u8, u8, u32)>, Vec<u8>)) {
+    fn dispatch_cbs(&self, cbs: (Vec<(IntrCallback, u8, u8, Vec<u8>)>, Vec<(XferCallback, u8, u8, u8, u32)>, Vec<u8>)) {
         for (cb, slot, dci, data) in cbs.0 { cb(slot, dci, &data); }
         for (cb, slot, dci, cc, res) in cbs.1 { cb(slot, dci, cc, res); }
-        if !cbs.2.is_empty() && crate::task::kthread::ready() {
-            for port in cbs.2 {
-                crate::task::kthread::enqueue(move || crate::usb::handle_port_change(port));
+        if !cbs.2.is_empty() {
+            if crate::task::kthread::ready() {
+                for port in cbs.2 {
+                    crate::task::kthread::enqueue(move || crate::usb::handle_port_change(port));
+                }
+            } else {
+                let mut pp = self.pending_ports.lock();
+                for port in cbs.2 {
+                    if !pp.contains(&port) { pp.push(port); }
+                }
             }
         }
+    }
+
+    pub fn take_pending_ports(&self) -> Vec<u8> {
+        core::mem::take(&mut *self.pending_ports.lock())
     }
 
     fn drain_events(&self) {
@@ -313,7 +326,7 @@ impl Xhci {
             let mut g = self.inner.lock();
             g.poll_events_locked()
         };
-        Self::dispatch_cbs(cbs);
+        self.dispatch_cbs(cbs);
         self.wq.wake_all();
     }
 
@@ -329,12 +342,12 @@ impl Xhci {
                     let r = (g.cmd_res.cc, g.cmd_res.slot);
                     g.cmd_res.done = false;
                     drop(g);
-                    Self::dispatch_cbs(cbs);
+                    self.dispatch_cbs(cbs);
                     return Some(r);
                 }
                 cbs
             };
-            Self::dispatch_cbs(cbs);
+            self.dispatch_cbs(cbs);
             if time::now() >= deadline { return None }
             core::hint::spin_loop();
         }
@@ -352,12 +365,12 @@ impl Xhci {
                     g.sync_res.done = false;
                     g.sync_wait = None;
                     drop(g);
-                    Self::dispatch_cbs(cbs);
+                    self.dispatch_cbs(cbs);
                     return Some(r);
                 }
                 cbs
             };
-            Self::dispatch_cbs(cbs);
+            self.dispatch_cbs(cbs);
             let now = time::now();
             if now >= deadline {
                 let mut g = self.inner.lock();
@@ -480,9 +493,12 @@ impl Xhci {
         let out_va = p2v(out_pa) as *mut u8;
         let in_va = p2v(in_pa) as *mut u8;
         let ep0_pa = ep0_ring.pa;
+        // xHCI 1.2 §4.3.2 Table 4-1: initial EP0 Max Packet Size is 8 (LS), 64 (FS/HS), 512 (SS).
+        // Using 64 for Full-Speed avoids Babble errors on devices with bMaxPacketSize0=64 (e.g. Keychron K3);
+        // enumerate_device shrinks via EVAL_CTX if bMaxPacketSize0 < 64.
         let mps: u32 = match speed {
             2 => 8,    // Low-Speed
-            1 => 8,    // Full-Speed (updated via EVAL_CTX if bMaxPacketSize0 != 8)
+            1 => 64,   // Full-Speed (shrunk via EVAL_CTX if bMaxPacketSize0 < 64)
             3 => 64,   // High-Speed
             _ => 512,  // SuperSpeed / SuperSpeed+
         };
@@ -943,9 +959,16 @@ pub fn init() -> Option<Arc<Xhci>> {
         }
     }
 
+    // Start controller: RUN (bit 0) | INTE (bit 2)
+    w32(op, (1 << 0) | (1 << 2));
+    let dl = time::now() + 100_000_000;
+    while r32(op + 0x04) & 1 != 0 && time::now() < dl { delay_us(100); }
+    let started_ns = time::now();
+
     let ctrl = Arc::new(Xhci {
         pci: pci.clone(),
         max_ports,
+        started_ns,
         inner: SpinLock::new(XhciInner {
             cap, op, rt, db, max_slots, max_ports, ctx_size,
             cmd_ring, ev_pa, ev_va, ev_deq: 0, ev_cycle: 1,
@@ -958,16 +981,12 @@ pub fn init() -> Option<Arc<Xhci>> {
             async_eps: Vec::new(),
         }),
         cmd_lock: SpinLock::new(()),
+        pending_ports: SpinLock::new(Vec::new()),
         wq: WaitQueue::new(),
         irq_count: AtomicU64::new(0),
         use_irqs: AtomicBool::new(false),
     });
     XHCI.set(ctrl.clone());
-
-    // Start controller: RUN (bit 0) | INTE (bit 2)
-    w32(op, (1 << 0) | (1 << 2));
-    let dl = time::now() + 100_000_000;
-    while r32(op + 0x04) & 1 != 0 && time::now() < dl { delay_us(100); }
 
     crate::println!(
         "xhci: {} {:04x}:{:04x} v{}.{:02x} ({} ports, {} slots, csz={}, {} vec {})",

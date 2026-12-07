@@ -78,7 +78,48 @@ impl NvkmsLock {
     }
 }
 
-static NVKMS_PM_LOCK: NvkmsLock = NvkmsLock::new();
+/// Reader-writer sleeping lock matching Linux `struct rw_semaphore` for `nvkms_pm_lock`.
+/// All normal open/close/ioctl/KAPI callers take a shared read lock so nested
+/// `nvkms_lock_pm_from_kapi()` -> `nvkms_ioctl_from_kapi_try_pmlock()` never deadlocks.
+struct NvkmsRwLock {
+    /// >= 0: active reader count; -1: writer active.
+    state: SpinLock<i32>,
+    wq: WaitQueue,
+}
+impl NvkmsRwLock {
+    const fn new() -> Self { Self { state: SpinLock::new(0), wq: WaitQueue::new() } }
+    fn read_lock(&self) {
+        loop {
+            {
+                let mut s = self.state.lock();
+                if *s >= 0 { *s += 1; return }
+            }
+            if may_sleep() {
+                let _ = wait_until(&[&self.wq], None, || {
+                    let mut s = self.state.lock();
+                    if *s >= 0 { *s += 1; Some(()) } else { None }
+                });
+                return;
+            } else {
+                cpu::pause();
+            }
+        }
+    }
+    fn try_read_lock(&self) -> bool {
+        let mut s = self.state.lock();
+        if *s >= 0 { *s += 1; true } else { false }
+    }
+    fn read_unlock(&self) {
+        let wake = {
+            let mut s = self.state.lock();
+            *s -= 1;
+            *s == 0
+        };
+        if wake { self.wq.wake_all(); }
+    }
+}
+
+static NVKMS_PM_LOCK: NvkmsRwLock = NvkmsRwLock::new();
 static NVKMS_LOCK: NvkmsLock = NvkmsLock::new();
 static NVKMS_READY: AtomicBool = AtomicBool::new(false);
 
@@ -105,11 +146,11 @@ pub fn kapi() -> Option<&'static KapiTable> {
 
 /// Initialize `nv-modeset-kernel.o` (`nvKmsModuleLoad`) and retrieve `NvKmsKapiFunctionsTable`.
 pub fn init() {
-    NVKMS_PM_LOCK.lock();
+    NVKMS_PM_LOCK.read_lock();
     NVKMS_LOCK.lock();
     let ok = unsafe { nvKmsModuleLoad() };
     NVKMS_LOCK.unlock();
-    NVKMS_PM_LOCK.unlock();
+    NVKMS_PM_LOCK.read_unlock();
     crate::println!("nvidia-modeset: nvKmsModuleLoad -> {}", ok != 0);
     if ok == 0 { return }
 
@@ -162,11 +203,11 @@ pub fn open_modeset(rdev: u64) -> KResult<Arc<dyn Inode>> {
     });
     let raw_popen = (&mut *popen) as *mut PerOpen as *mut c_void;
     let pid = crate::task::current().pid() as u32;
-    NVKMS_PM_LOCK.lock();
+    NVKMS_PM_LOCK.read_lock();
     NVKMS_LOCK.lock();
     let data = unsafe { nvKmsOpen(pid, NVKMS_CLIENT_USER_SPACE, raw_popen) };
     NVKMS_LOCK.unlock();
-    NVKMS_PM_LOCK.unlock();
+    NVKMS_PM_LOCK.read_unlock();
     if data.is_null() { return Err(EIO) }
     popen.data.store(data, Ordering::Release);
     Ok(Arc::new(NvModesetFile { ino: alloc_ino(), rdev, popen }))
@@ -176,11 +217,11 @@ impl Drop for NvModesetFile {
     fn drop(&mut self) {
         let data = self.popen.data.swap(core::ptr::null_mut(), Ordering::AcqRel);
         if !data.is_null() {
-            NVKMS_PM_LOCK.lock();
+            NVKMS_PM_LOCK.read_lock();
             NVKMS_LOCK.lock();
             unsafe { nvKmsClose(data) };
             NVKMS_LOCK.unlock();
-            NVKMS_PM_LOCK.unlock();
+            NVKMS_PM_LOCK.read_unlock();
         }
     }
 }
@@ -201,11 +242,11 @@ impl Inode for NvModesetFile {
         let nvkms_addr = u64::from_ne_bytes(hdr[8..16].try_into().unwrap());
         let data = self.popen.data.load(Ordering::Acquire);
         if data.is_null() { return Err(EIO) }
-        NVKMS_PM_LOCK.lock();
+        NVKMS_PM_LOCK.read_lock();
         NVKMS_LOCK.lock();
         let ok = unsafe { nvKmsIoctl(data, nvkms_cmd, nvkms_addr, nvkms_size) };
         NVKMS_LOCK.unlock();
-        NVKMS_PM_LOCK.unlock();
+        NVKMS_PM_LOCK.read_unlock();
         if ok != 0 { Ok(0) } else { Err(EINVAL) }
     }
     fn poll(&self, _f: &File) -> u32 {
@@ -390,13 +431,13 @@ pub extern "C" fn nvkms_alloc_timer(proc: NvkmsTimerProc, data_ptr: *mut c_void,
     let k = time::add_timer(deadline, Box::new(move || {
         if tc.canceled.load(Ordering::Acquire) { return }
         kthread::enqueue(move || {
-            NVKMS_PM_LOCK.lock();
+            NVKMS_PM_LOCK.read_lock();
             NVKMS_LOCK.lock();
             if !tc.canceled.load(Ordering::Acquire) {
                 proc(d_addr as *mut c_void, data_u32);
             }
             NVKMS_LOCK.unlock();
-            NVKMS_PM_LOCK.unlock();
+            NVKMS_PM_LOCK.read_unlock();
         });
     }));
     *t.key.lock() = Some(k);
@@ -415,14 +456,14 @@ pub unsafe extern "C" fn nvkms_alloc_timer_with_ref_ptr(
     let deadline = time::now().saturating_add(usec.saturating_mul(1000));
     let _ = time::add_timer(deadline, Box::new(move || {
         kthread::enqueue(move || {
-            NVKMS_PM_LOCK.lock();
+            NVKMS_PM_LOCK.read_lock();
             NVKMS_LOCK.lock();
             let ptr = unsafe { nvkms_dec_ref(rp_addr as *mut c_void) };
             if !ptr.is_null() {
                 proc(ptr, data_u32);
             }
             NVKMS_LOCK.unlock();
-            NVKMS_PM_LOCK.unlock();
+            NVKMS_PM_LOCK.read_unlock();
         });
     }));
     1
@@ -503,11 +544,11 @@ pub extern "C" fn nvkms_open_from_kapi(device: *mut c_void) -> *mut c_void {
         events_available: AtomicBool::new(false),
         wq: WaitQueue::new(),
     }));
-    NVKMS_PM_LOCK.lock();
+    NVKMS_PM_LOCK.read_lock();
     NVKMS_LOCK.lock();
     let data = unsafe { nvKmsOpen(0, NVKMS_CLIENT_KERNEL_SPACE, popen as *mut c_void) };
     NVKMS_LOCK.unlock();
-    NVKMS_PM_LOCK.unlock();
+    NVKMS_PM_LOCK.read_unlock();
     if data.is_null() {
         drop(unsafe { Box::from_raw(popen) });
         return core::ptr::null_mut();
@@ -521,11 +562,11 @@ pub unsafe extern "C" fn nvkms_close_from_kapi(p: *mut c_void) {
     let popen = unsafe { Box::from_raw(p as *mut PerOpen) };
     let data = popen.data.swap(core::ptr::null_mut(), Ordering::AcqRel);
     if !data.is_null() {
-        NVKMS_PM_LOCK.lock();
+        NVKMS_PM_LOCK.read_lock();
         NVKMS_LOCK.lock();
         unsafe { nvKmsClose(data) };
         NVKMS_LOCK.unlock();
-        NVKMS_PM_LOCK.unlock();
+        NVKMS_PM_LOCK.read_unlock();
     }
 }
 #[unsafe(no_mangle)]
@@ -534,16 +575,25 @@ pub unsafe extern "C" fn nvkms_ioctl_from_kapi(p: *mut c_void, cmd: u32, params:
     let popen = unsafe { &*(p as *const PerOpen) };
     let data = popen.data.load(Ordering::Acquire);
     if data.is_null() { return 0 }
-    NVKMS_PM_LOCK.lock();
+    NVKMS_PM_LOCK.read_lock();
     NVKMS_LOCK.lock();
     let ok = unsafe { nvKmsIoctl(data, cmd, params as u64, size) };
     NVKMS_LOCK.unlock();
-    NVKMS_PM_LOCK.unlock();
+    NVKMS_PM_LOCK.read_unlock();
     ok
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nvkms_ioctl_from_kapi_try_pmlock(p: *mut c_void, cmd: u32, params: *mut c_void, size: usize) -> u8 {
-    unsafe { nvkms_ioctl_from_kapi(p, cmd, params, size) }
+    if p.is_null() { return 0 }
+    let popen = unsafe { &*(p as *const PerOpen) };
+    let data = popen.data.load(Ordering::Acquire);
+    if data.is_null() { return 0 }
+    if !NVKMS_PM_LOCK.try_read_lock() { return 0 }
+    NVKMS_LOCK.lock();
+    let ok = unsafe { nvKmsIoctl(data, cmd, params as u64, size) };
+    NVKMS_LOCK.unlock();
+    NVKMS_PM_LOCK.read_unlock();
+    ok
 }
-#[unsafe(no_mangle)] pub extern "C" fn nvkms_lock_pm_from_kapi() { NVKMS_PM_LOCK.lock(); }
-#[unsafe(no_mangle)] pub extern "C" fn nvkms_unlock_pm_from_kapi() { NVKMS_PM_LOCK.unlock(); }
+#[unsafe(no_mangle)] pub extern "C" fn nvkms_lock_pm_from_kapi() { NVKMS_PM_LOCK.read_lock(); }
+#[unsafe(no_mangle)] pub extern "C" fn nvkms_unlock_pm_from_kapi() { NVKMS_PM_LOCK.read_unlock(); }

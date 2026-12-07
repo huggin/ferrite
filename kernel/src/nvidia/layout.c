@@ -215,6 +215,7 @@ int main(void)
     C("NVKMS_DPY_MODE_HSYNC_S", offsetof(struct NvKmsKapiDisplayMode, timings.hSyncStart));
     C("NVKMS_DPY_MODE_HSYNC_E", offsetof(struct NvKmsKapiDisplayMode, timings.hSyncEnd));
     C("NVKMS_DPY_MODE_HTOTAL", offsetof(struct NvKmsKapiDisplayMode, timings.hTotal));
+    C("NVKMS_DPY_MODE_HSKEW", offsetof(struct NvKmsKapiDisplayMode, timings.hSkew));
     C("NVKMS_DPY_MODE_VVIS", offsetof(struct NvKmsKapiDisplayMode, timings.vVisible));
     C("NVKMS_DPY_MODE_VSYNC_S", offsetof(struct NvKmsKapiDisplayMode, timings.vSyncStart));
     C("NVKMS_DPY_MODE_VSYNC_E", offsetof(struct NvKmsKapiDisplayMode, timings.vSyncEnd));
@@ -252,6 +253,8 @@ int main(void)
     C("NVKMS_HEAD_MODECFG_DPYS", offsetof(struct NvKmsKapiHeadModeSetConfig, displays));
     C("NVKMS_HEAD_MODECFG_MODE", offsetof(struct NvKmsKapiHeadModeSetConfig, mode));
     C("NVKMS_HEAD_MODECFG_ACTIVE", offsetof(struct NvKmsKapiHeadModeSetConfig, bActive));
+    C("NVKMS_HEAD_MODECFG_OLUT_SCALE", offsetof(struct NvKmsKapiHeadModeSetConfig, olutFpNormScale));
+    C("NVKMS_HEAD_MODECFG_COLOR_FMT", offsetof(struct NvKmsKapiHeadModeSetConfig, colorFormat));
     C("NVKMS_HEAD_CFG_LAYERS", offsetof(struct NvKmsKapiHeadRequestedConfig, layerRequestedConfig));
     C("NVKMS_LAYER_CFG_SIZE", sizeof(struct NvKmsKapiLayerRequestedConfig));
     C("NVKMS_LAYER_CFG_SURFACE", offsetof(struct NvKmsKapiLayerRequestedConfig, config.surface));
@@ -265,6 +268,7 @@ int main(void)
     C("NVKMS_LAYER_CFG_DSTW", offsetof(struct NvKmsKapiLayerRequestedConfig, config.dstWidth));
     C("NVKMS_LAYER_CFG_DSTH", offsetof(struct NvKmsKapiLayerRequestedConfig, config.dstHeight));
     C("NVKMS_LAYER_CFG_TEARING", offsetof(struct NvKmsKapiLayerRequestedConfig, config.tearing));
+    C("NVKMS_LAYER_CFG_CSC", offsetof(struct NvKmsKapiLayerRequestedConfig, config.csc));
     C("NVKMS_LAYER_CFG_FLAGS", offsetof(struct NvKmsKapiLayerRequestedConfig, flags));
     C("NVKMS_REPLY_CFG_SIZE", sizeof(struct NvKmsKapiModeSetReplyConfig));
     C("NVKMS_EVENT_TYPE", offsetof(struct NvKmsKapiEvent, type));

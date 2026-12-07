@@ -1450,20 +1450,15 @@ pub fn probe_gpus() {
             pci.name(), req_fw, flags_now
         );
         dev::add_gpu_early(d);
-        crate::persist_log(b"/var/log/ferrite-nvidia.log", "\n[checkpoint] pre-rm_init_adapter\n");
-        // Detach UEFI GOP firmware framebuffer right before rm_init_adapter so
-        // every pre-adapter log line is visible on fbcon while preventing any
-        // BAR1 write once GSP-RM reclaims VRAM.
+        // Clear & detach UEFI GOP firmware framebuffer right before rm_init_adapter so
+        // BAR1 isn't touched once GSP-RM reclaims VRAM.
         if is_boot_vga {
             crate::println!("nvidia: {}: detaching firmware framebuffer before rm_init_adapter", pci.name());
             crate::fb::detach();
         }
         let ok = unsafe { rm_init_adapter(core::ptr::null_mut(), nv as *mut c_void) };
-        crate::persist_log(
-            b"/var/log/ferrite-nvidia.log",
-            if ok != 0 { "\n[checkpoint] rm_init_adapter OK\n" } else { "\n[checkpoint] rm_init_adapter FAILED\n" },
-        );
         if ok == 0 {
+            crate::persist_log(b"/var/log/ferrite-nvidia.log", "\n[checkpoint] rm_init_adapter FAILED\n");
             crate::println!("nvidia: {}: rm_init_adapter FAILED", pci.name());
             dev::remove_gpu(d);
             unsafe {

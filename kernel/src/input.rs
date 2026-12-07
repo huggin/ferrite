@@ -129,7 +129,7 @@ impl Inode for EvdevOpen {
         Stat {
             dev: 5,
             ino: self.ino,
-            mode: S_IFCHR | 0o660,
+            mode: S_IFCHR | 0o666,
             nlink: 1,
             rdev: mkdev(13, 64 + self.dev.idx as u64),
             blksize: 4096,
@@ -280,7 +280,7 @@ pub fn register(mut dev: InputDevice) -> Arc<InputDevice> {
     devs.push(arc.clone());
     drop(devs);
     let path = format!("input/event{}", idx);
-    let _ = fs::dev::mknod(path.as_bytes(), S_IFCHR | 0o660, mkdev(13, 64 + idx as u64));
+    let _ = fs::dev::mknod(path.as_bytes(), S_IFCHR | 0o666, mkdev(13, 64 + idx as u64));
     crate::println!("input: /dev/{} -> \"{}\" ({:04x}:{:04x})", path, arc.name, arc.id.vendor, arc.id.product);
     arc
 }

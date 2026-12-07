@@ -1,24 +1,57 @@
 #!/bin/sh
-# desktop: Sway on ferrite's display. Sway's DRM backend drives /dev/dri/card0
-# (the kernel's KMS driver on the firmware framebuffer) with its CPU renderer
-# (pixman); inputbridge (started from the Sway config) feeds it the USB keyboard
-# and mouse. Super+Shift+E exits back to the text console.
-# Overrides: FERRITE_MODE=WxH@120Hz  FERRITE_HZ=120  FERRITE_SCALE=1.333333
+# desktop: Launch Sway on Ferrite OS.
+# When the RTX 5090 nvidia-drm driver is active (/dev/nvidia0 + /dev/dri/renderD128),
+# runs Sway with full GPU hardware acceleration (GBM + EGL/GLES2 or Vulkan) at the
+# monitor's native hardware EDID mode (e.g. 7680x2160@120Hz via HDMI 2.1 FRL/DSC).
+# When running without a hardware GPU (QEMU / simpledrm), falls back to pixman.
+# Overrides: WLR_RENDERER=gles2|vulkan|pixman  FERRITE_MODE=WxH@Hz  FERRITE_SCALE=1.333333
 set -e
-SIZE=$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null || echo 1280,800)
-W=${SIZE%,*}
-H=${SIZE#*,}
-export XDG_RUNTIME_DIR=/run/user/$(id -u) XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=sway
+export XDG_RUNTIME_DIR=/run/user/$(id -u)
+export XDG_SESSION_TYPE=wayland
+export XDG_CURRENT_DESKTOP=sway
+export LIBSEAT_BACKEND=noop
+export FREETYPE_PROPERTIES="truetype:interpreter-version=40"
 mkdir -p -m 700 "$XDG_RUNTIME_DIR"
-if [ -n "${FERRITE_SCALE:-}" ]; then
-  SCALE="$FERRITE_SCALE"
-elif [ "$W" -ge 3200 ]; then
-  SCALE=1.333333
-else
-  SCALE=1
+
+SWAY_LOG="$XDG_RUNTIME_DIR/sway.log"
+if [ -w /var/log/ferrite-sway.log ]; then
+  SWAY_LOG="/var/log/ferrite-sway.log"
 fi
-HZ=${FERRITE_HZ:-120}
-MODE=${FERRITE_MODE:-${W}x${H}@${HZ}Hz}
-printf 'output * mode %s scale %s\n' "$MODE" "$SCALE" > "$XDG_RUNTIME_DIR/sway-output.conf"
-export WLR_BACKENDS=drm WLR_DRM_DEVICES=/dev/dri/card0 WLR_RENDERER=pixman LIBSEAT_BACKEND=noop
-exec sway "$@" 2>"$XDG_RUNTIME_DIR/sway.log"
+
+if [ -e /dev/nvidia0 ] && [ -e /dev/dri/renderD128 ] && [ "${WLR_RENDERER:-}" != "pixman" ]; then
+  # Full RTX 5090 hardware rendering acceleration!
+  export WLR_BACKENDS=drm
+  export WLR_DRM_DEVICES=/dev/dri/card0
+  export WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128
+  export WLR_RENDERER="${WLR_RENDERER:-gles2}"
+  export WLR_NO_HARDWARE_CURSORS="${WLR_NO_HARDWARE_CURSORS:-1}"
+  export GBM_BACKEND=nvidia-drm
+  export __GLX_VENDOR_LIBRARY_NAME=nvidia
+  export __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/10_nvidia.json
+  export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json
+  SCALE="${FERRITE_SCALE:-1.333333}"
+  if [ -n "${FERRITE_MODE:-}" ]; then
+    printf 'output * mode %s scale %s\n' "$FERRITE_MODE" "$SCALE" > "$XDG_RUNTIME_DIR/sway-output.conf"
+  else
+    # Let NVKMS / Sway pick the monitor's EDID preferred mode (e.g. 7680x2160@120Hz)
+    printf 'output * scale %s\n' "$SCALE" > "$XDG_RUNTIME_DIR/sway-output.conf"
+  fi
+  exec sway --unsupported-gpu "$@" 2>"$SWAY_LOG"
+else
+  # Firmware framebuffer / simpledrm software fallback (QEMU or nvidia.noprobe)
+  SIZE=$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null || echo 1280,800)
+  W=${SIZE%,*}
+  H=${SIZE#*,}
+  if [ -n "${FERRITE_SCALE:-}" ]; then
+    SCALE="$FERRITE_SCALE"
+  elif [ "$W" -ge 3200 ]; then
+    SCALE=1.333333
+  else
+    SCALE=1
+  fi
+  HZ=${FERRITE_HZ:-120}
+  MODE=${FERRITE_MODE:-${W}x${H}@${HZ}Hz}
+  printf 'output * mode %s scale %s\n' "$MODE" "$SCALE" > "$XDG_RUNTIME_DIR/sway-output.conf"
+  export WLR_BACKENDS=drm WLR_DRM_DEVICES=/dev/dri/card0 WLR_RENDERER=pixman WLR_NO_HARDWARE_CURSORS=1
+  exec sway "$@" 2>"$SWAY_LOG"
+fi
